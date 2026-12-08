@@ -8104,30 +8104,50 @@ impl Host {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        let buf_barriers = if list7.is_some() {
+            buffer_copy_barriers(owned.iter().map(|send| &send.copy.buffer), crate::barriers::ACCESS_COPY_DEST, true)
+        } else {
+            Vec::new()
+        };
+        let legacy_barriers = if list7.is_none() {
+            uav_barriers(owned.iter().map(|send| &send.copy.buffer))
+        } else {
+            Vec::new()
+        };
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                if let Some(list7) = &list7 {
+                    crate::barriers::record_buffers(list7, &buf_barriers);
+                } else if !legacy_barriers.is_empty() {
+                    list.ResourceBarrier(&legacy_barriers);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
+                if let Some(list7) = &list7 {
+                    let after = buffer_copy_barriers(
+                        owned.iter().map(|send| &send.copy.buffer),
+                        crate::barriers::ACCESS_COPY_DEST,
+                        false,
+                    );
+                    crate::barriers::record_buffers(list7, &after);
+                }
                 crate::cardzones::layer_close(&list);
+                list.Close()?;
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
+                self.card_sent(crate::queues::GRAPHICS);
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -8183,29 +8203,52 @@ impl Host {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        let buf_barriers = if list7.is_some() {
+            buffer_copy_barriers(owned.iter().map(|send| &send.copy.buffer), crate::barriers::ACCESS_COPY_DEST, true)
+        } else {
+            Vec::new()
+        };
+        let legacy_barriers = if list7.is_none() {
+            uav_barriers(owned.iter().map(|send| &send.copy.buffer))
+        } else {
+            Vec::new()
+        };
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                if let Some(list7) = &list7 {
+                    crate::barriers::record_buffers(list7, &buf_barriers);
+                } else if !legacy_barriers.is_empty() {
+                    list.ResourceBarrier(&legacy_barriers);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
+                if let Some(list7) = &list7 {
+                    let after = buffer_copy_barriers(
+                        owned.iter().map(|send| &send.copy.buffer),
+                        crate::barriers::ACCESS_COPY_DEST,
+                        false,
+                    );
+                    crate::barriers::record_buffers(list7, &after);
+                }
                 crate::cardzones::layer_close(&list);
+                list.Close()?;
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
+                self.card_sent(crate::queues::GRAPHICS);
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -9297,16 +9340,20 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote to the compared copies, first.
+                    let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                    if let Some(list7) = &list7 {
+                        let pre = deduplicated_buffers(
+                            plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer),
+                            crate::barriers::Buffer::shader_uav_to_compute_srv,
+                        );
+                        crate::barriers::record_buffers(list7, &pre);
+                    } else {
+                        let pre = uav_barriers(plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer));
+                        if !pre.is_empty() {
+                            list.ResourceBarrier(&pre);
+                        }
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -9326,15 +9373,11 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        if let Some(list7) = &list7 {
+                            crate::barriers::record_buffers(list7, &[crate::barriers::Buffer::compute_uav(&work.differs.0)]);
+                        } else {
+                            list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
+                        }
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -12294,16 +12337,34 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                if let Some(list7) = &list7 {
+                    let bufs = buffer_copy_barriers(
+                        fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                        true,
+                    );
+                    crate::barriers::record_buffers(list7, &bufs);
+                } else {
+                    let uavs = uav_barriers(fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(&uavs);
+                    }
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
                     if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
                         chunks.push(chunk);
                     }
+                }
+                if let Some(list7) = &list7 {
+                    let after = buffer_copy_barriers(
+                        fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                        false,
+                    );
+                    crate::barriers::record_buffers(list7, &after);
                 }
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
@@ -18009,6 +18070,55 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
+            }),
+        },
+    }
+}
+
+pub(crate) fn uav_barriers<'a>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    deduplicated_buffers(resources, uav_barrier_for)
+}
+
+pub(crate) fn deduplicated_buffers<'a, R>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+    mut make: impl FnMut(&ID3D12Resource) -> R,
+) -> Vec<R> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for res in resources {
+        let raw = res.as_raw() as usize;
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            out.push(make(res));
+        }
+    }
+    out
+}
+
+pub(crate) fn buffer_copy_barriers<'a>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+    access: u32,
+    before: bool,
+) -> Vec<crate::barriers::Buffer> {
+    deduplicated_buffers(resources, |res| {
+        if before {
+            crate::barriers::Buffer::copy_before(res, access)
+        } else {
+            crate::barriers::Buffer::copy_after(res, access)
+        }
+    })
 }
 
 pub(crate) fn transition(

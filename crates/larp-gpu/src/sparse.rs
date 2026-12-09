@@ -490,8 +490,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     // Read VRAM pressure outside `registry()` lock to preserve lock ordering.
+    // Only shorten the idle unmap timeout when strictly over target so normal
+    // streaming doesn't churn UpdateTileMappings.
     let idle_us = idle_us_for(
-        crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()),
+        crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() > f.target()),
     );
     {
         let mut r = registry();
@@ -514,8 +516,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        // Cap idle unmaps per submission so streaming turns don't trigger a
+        // single-frame WDDM UpdateTileMappings stall; remaining idle chunks
+        // keep PENDING=true and drain smoothly on the next submission.
+        const MAX_IDLE_UNMAPS_PER_SEND: usize = 24;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_us > now {
+            if unmaps.len() >= MAX_IDLE_UNMAPS_PER_SEND || at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -661,5 +667,11 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn idle_us_shortens_only_when_vram_tight() {
+        assert_eq!(super::idle_us_for(false), super::IDLE_US);
+        assert_eq!(super::idle_us_for(true), super::IDLE_US_TIGHT);
     }
 }

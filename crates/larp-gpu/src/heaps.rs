@@ -232,6 +232,9 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    // Check VRAM pressure outside `pools()` to preserve lock ordering.
+    let release_empty_card = kind == Kind::Card as usize
+        && crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -250,7 +253,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if should_release_empty_heap(pool.heaps[heap].as_ref().is_some_and(Heap::empty), release_empty_card, other_empty) {
             pool.heaps[heap].take()
         } else {
             None
@@ -463,4 +466,21 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+fn should_release_empty_heap(is_empty: bool, release_empty_card: bool, other_empty: impl FnOnce() -> bool) -> bool {
+    is_empty && (release_empty_card || other_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_release_empty_heap;
+
+    #[test]
+    fn empty_card_heap_releases_under_pressure_without_other_empty() {
+        assert!(!should_release_empty_heap(false, true, || true));
+        assert!(!should_release_empty_heap(true, false, || false));
+        assert!(should_release_empty_heap(true, false, || true));
+        assert!(should_release_empty_heap(true, true, || false));
+    }
 }

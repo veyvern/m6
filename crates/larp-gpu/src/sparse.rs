@@ -78,6 +78,12 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Faster unmap delay under VRAM pressure (`used + reserve >= target`), in microseconds.
+const IDLE_US_TIGHT: u64 = 500_000;
+
+const fn idle_us_for(vram_tight: bool) -> u64 {
+    if vram_tight { IDLE_US_TIGHT } else { IDLE_US }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,6 +489,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    // Read VRAM pressure outside `registry()` lock to preserve lock ordering.
+    let idle_us = idle_us_for(
+        crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()),
+    );
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -505,7 +515,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();

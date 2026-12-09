@@ -146,6 +146,96 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// Detects the standard DXC RDNA2 mesh output-allocation pattern: a single
+/// `s_sendmsg(GS_ALLOC_REQ)` block `alloc_b` with single predecessor `pred_b`
+/// that strictly dominates all `exp` blocks, where `alloc_b` packs
+/// `m0 = (sP << 12) | sV` from scalar values `val_v` and `val_p` already live
+/// at the end of `pred_b`. Returns `Some((pred_b, val_v, val_p))`.
+fn find_mesh_exact_counts(p: &Program) -> Option<(usize, Value, Value)> {
+    let mut alloc_blks = Vec::new();
+    let mut exp_blks = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                alloc_blks.push(b);
+            } else if inst.name() == "exp" && !exp_blks.contains(&b) {
+                exp_blks.push(b);
+            }
+        }
+    }
+    if alloc_blks.len() != 1 || exp_blks.is_empty() {
+        return None;
+    }
+    let alloc_b = alloc_blks[0];
+    if p.blocks[alloc_b].preds.len() != 1 {
+        return None;
+    }
+    let pred_b = p.blocks[alloc_b].preds[0];
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        index[b] = n;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| -> bool {
+        while b != a {
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
+        true
+    };
+    if !exp_blks.iter().all(|&e| dominates(pred_b, e)) {
+        return None;
+    }
+    // Match in `alloc_b`: s_lshl_b32 sP_sh, sP, 12; s_or_b32 sM, sP_sh, sV; s_mov_b32 m0, sM; s_sendmsg(9).
+    let insts = &p.blocks[alloc_b].insts;
+    let send_i = insts.iter().position(|i| {
+        i.name() == "s_sendmsg"
+            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+    })?;
+    let mut m0_val = None;
+    for inst in insts[..send_i].iter().rev() {
+        if inst.name() == "s_mov_b32"
+            && inst.writes.iter().any(|&(r, _)| r == Reg::S(crate::ir::M0))
+            && let Some(&(_, v)) = inst.reads.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+        {
+            m0_val = Some(v);
+            break;
+        }
+    }
+    let m0_val = m0_val?;
+    let or_inst = insts[..send_i].iter().find(|i| {
+        i.name() == "s_or_b32" && i.writes.iter().any(|&(_, v)| v == m0_val)
+    })?;
+    let s_reads: Vec<Value> = or_inst
+        .reads
+        .iter()
+        .filter_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))
+        .collect();
+    if s_reads.len() != 2 {
+        return None;
+    }
+    for (idx, &cand) in s_reads.iter().enumerate() {
+        if let Some(shl_inst) = insts[..send_i].iter().find(|i| {
+            i.name() == "s_lshl_b32"
+                && i.writes.iter().any(|&(_, v)| v == cand)
+                && matches!(&i.fields, Fields::Sop { src, .. } if src.get(1) == Some(&Operand::Const(140)))
+        }) {
+            let val_p = shl_inst
+                .reads
+                .iter()
+                .find_map(|&(r, v)| matches!(r, Reg::S(_)).then_some(v))?;
+            let val_v = s_reads[1 - idx];
+            return Some((pred_b, val_v, val_p));
+        }
+    }
+    None
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -3747,8 +3837,16 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
+        let mesh_exact = if self.s.mesh.is_some()
+            && std::env::var_os("LARP_OPT_MESH_EXACT").is_some_and(|v| v == "1")
+        {
+            find_mesh_exact_counts(p)
+        } else {
+            None
+        };
         if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+            self.mesh_prologue(mesh, mesh_exact.is_some())
+                .map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
@@ -3814,6 +3912,12 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if let Some((pred_b, val_v, val_p)) = mesh_exact
+                && b == pred_b
+                && let Some(mesh) = self.s.mesh
+            {
+                self.emit_mesh_exact_counts(mesh, val_v, val_p);
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -6336,7 +6440,7 @@ impl<'a> Lower<'a> {
     // program's count are culled and vertices past it unused; this costs
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
-    fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
+    fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh, defer_counts: bool) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -6360,6 +6464,9 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
+        }
+        if defer_counts {
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -6398,6 +6505,44 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Emits exact dynamic `setMeshOutputCounts(UMin(v, max_v), UMin(p, max_p))`
+    /// in the uniform predecessor block that dominates all `exp` blocks, then
+    /// pre-culls only `index < p` so unused primitive slots are never allocated
+    /// or written.
+    fn emit_mesh_exact_counts(&mut self, mesh: super::shader::Mesh, val_v: Value, val_p: Value) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let v_raw = match self.vals.get(&val_v).copied() {
+            Some(Val::I32(v)) => v,
+            _ => max_v,
+        };
+        let p_raw = match self.vals.get(&val_p).copied() {
+            Some(Val::I32(p)) => p,
+            _ => max_p,
+        };
+        let v = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[v_raw, max_v]);
+        let p = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[p_raw, max_p]);
+        self.s.op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        for pass in 0..passes {
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(self.cur, Bin::Add, flat, past)
+            };
+            let guard = Some(self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let at = self.begin_guarded(guard);
+            self.s.op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            self.end_guarded(at, &[]);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -9072,10 +9217,22 @@ impl<'a> Lower<'a> {
         let (one, kv) = (k(self, 1), k(self, kk));
         let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
         if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
+            if r == 4 && std::env::var_os("LARP_OPT_MESH_EXACT").is_some_and(|v| v == "1") {
+                // For d = (1 << w) - 1 and r = 4 (w = 10, 15): floor(4*a / d)
+                // == (a >> (w - 2)) + zext(a == d) bit-exact for all 0 <= a <= d.
+                let sh = k(self, u64::from(w - 2));
+                let base = self.s.m.bin(c, Bin::LShr, a, sh);
+                let dv = k(self, d);
+                let eq = self.s.m.cmp(c, pred::EQ, a, dv);
+                let eq_i = self.s.m.cast(c, Cast::ZExt, eq, self.s.t.i32);
+                let more = self.s.m.bin(c, Bin::Add, base, eq_i);
+                q = self.s.m.bin(c, Bin::Add, q, more);
+            } else {
+                let (rv, dv) = (k(self, r), k(self, d));
+                let t = self.s.m.bin(c, Bin::Mul, a, rv);
+                let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+                q = self.s.m.bin(c, Bin::Add, q, more);
+            }
         }
         // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
         // converts exactly (fewer than 25 bits); none when `q` fits.

@@ -8009,7 +8009,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    fn small_and_heap_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8139,11 +8139,7 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                self.card_sent(crate::queues::GRAPHICS);
+                pre_lists.push(Some(list.cast()?));
                 Ok(())
             })()
         };
@@ -8166,7 +8162,7 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    fn small_send(&self, number: u64) {
+    fn small_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -8240,11 +8236,7 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                self.card_sent(crate::queues::GRAPHICS);
+                pre_lists.push(Some(list.cast()?));
                 Ok(())
             })()
         };
@@ -8523,13 +8515,13 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, pre_lists);
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, pre_lists);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -8559,7 +8551,12 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(
+        &self,
+        number: u64,
+        drained: crate::texevents::Drained,
+        pre_lists: &mut Vec<Option<ID3D12CommandList>>,
+    ) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8625,7 +8622,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        pre_lists.push(Some(list.cast()?));
                         Ok(())
                     })?;
                     Ok(())
@@ -8638,7 +8635,6 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -8665,7 +8661,7 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -8772,7 +8768,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    pre_lists.push(Some(list.cast()?));
                     Ok(())
                 })?;
                 Ok(())
@@ -8795,7 +8791,6 @@ impl Host {
             crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -9076,7 +9071,13 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        _runs: &[&HostList],
+        back: &[Declared],
+        flown: bool,
+        pre_lists: &mut Vec<Option<ID3D12CommandList>>,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -9235,7 +9236,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        pre_lists.push(Some(list.cast()?));
                         Ok(())
                     })?;
                     Ok(())
@@ -9244,7 +9245,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
@@ -9273,7 +9273,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        pre_lists.push(Some(list.cast()?));
                         Ok(())
                     })?;
                     Ok(())
@@ -9282,7 +9282,6 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
         // The copies' buffers live until the flight lands.
@@ -11187,10 +11186,14 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
+        // Coalesce pre-submission GRAPHICS command lists (texevents, mips_send,
+        // readback copies, card_before) into send_groups (or one batched call)
+        // to eliminate up to 4-5 standalone WDDM ExecuteCommandLists kicks.
+        let mut pre_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, &mut pre_lists);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11228,10 +11231,10 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, &mut pre_lists);
         } else {
             if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
+                self.small_send(this_submission, &mut pre_lists);
             }
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
@@ -11250,11 +11253,26 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(runs, &back, flown, &mut pre_lists);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        let deferred_sends_signal = if queue == crate::queues::GRAPHICS && late {
+            if !pre_lists.is_empty() {
+                prepend_pre_lists(&mut pre_lists, &mut lists, &mut ends);
+            }
+            self.sends_made.swap(false, Ordering::Relaxed)
+        } else {
+            if !pre_lists.is_empty() {
+                crate::submitzones::host(|| {
+                    // SAFETY: closed host lists and our graphics queue.
+                    unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&pre_lists) };
+                });
+                self.card_sent(crate::queues::GRAPHICS);
+            }
+            self.sends_signal(&mut submitted, late);
+            false
+        };
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -11322,6 +11340,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if deferred_sends_signal {
+                self.sends_at.store(fence, Ordering::Release);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -19442,5 +19463,31 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn prepend_pre_lists_preserves_order_and_group_ends() {
+        let mut pre = vec![10, 11];
+        let mut lists = vec![1, 2, 3];
+        let mut ends = vec![1, 3];
+        prepend_pre_lists(&mut pre, &mut lists, &mut ends);
+        assert!(pre.is_empty());
+        assert_eq!(lists, vec![10, 11, 1, 2, 3]);
+        assert_eq!(ends, vec![3, 5]);
+        ends.retain(|&end| end < lists.len());
+        assert_eq!(ends, vec![3]);
+    }
+}
+
+fn prepend_pre_lists<T>(pre: &mut Vec<T>, lists: &mut Vec<T>, ends: &mut [usize]) {
+    let shift = pre.len();
+    if shift == 0 {
+        return;
+    }
+    let mut combined = std::mem::take(pre);
+    combined.append(lists);
+    *lists = combined;
+    for end in ends {
+        *end += shift;
     }
 }

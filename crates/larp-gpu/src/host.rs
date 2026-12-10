@@ -3448,6 +3448,10 @@ pub(crate) struct HostList {
     notes: Mutex<Vec<Note>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
+    /// A logically closed title recording whose worker left the native list
+    /// open so the submitter can append trailing copyback/compare commands
+    /// before closing it once.
+    pending_close: std::sync::atomic::AtomicBool,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -3466,6 +3470,77 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+
+/// An open native list holds its allocator exclusively. Cap how many title
+/// lists stay pending-close waiting for submission.
+const MOST_PENDING_CLOSES: usize = 64;
+static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn try_reserve_pending_close(counter: &std::sync::atomic::AtomicUsize, limit: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Open command list at the tail of a graphics submission where trailing
+/// copyback and card-compare commands can be appended without launching
+/// extra command lists.
+pub(crate) enum SubmissionTail<'a> {
+    Title(&'a HostList),
+    CopyBack(&'a HostList, &'a ID3D12GraphicsCommandList),
+}
+
+impl SubmissionTail<'_> {
+    pub(crate) fn list(&self) -> &ID3D12GraphicsCommandList {
+        match self {
+            Self::Title(title) => &title.list,
+            Self::CopyBack(_, list) => list,
+        }
+    }
+
+    pub(crate) fn list7(&self) -> Option<ID3D12GraphicsCommandList7> {
+        match self {
+            Self::Title(title) => Some(title.list7.clone()),
+            Self::CopyBack(_, list) => list.cast().ok(),
+        }
+    }
+
+    pub(crate) fn mark(&self, name: &'static str) {
+        match self {
+            Self::Title(title) => crate::cardzones::own(title, name),
+            Self::CopyBack(_, list) => crate::cardzones::layer(list, false, name),
+        }
+    }
+
+    pub(crate) fn finish_mark(&self) {
+        if let Self::CopyBack(_, list) = self {
+            crate::cardzones::layer_close(list);
+        }
+    }
+
+    pub(crate) fn close(self, lists: &mut Vec<Option<ID3D12CommandList>>) {
+        match self {
+            Self::Title(title) => title.finish_pending_close(),
+            Self::CopyBack(owner, list) => {
+                owner.close_behind(list);
+                lists.push(list.cast().ok());
+            }
+        }
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.finish_pending_close();
+    }
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -7965,6 +8040,7 @@ impl Host {
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
+                pending_close: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9183,12 +9259,13 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(
+    fn card_before<'a>(
         &self,
         _runs: &[&HostList],
         back: &[Declared],
         flown: bool,
         pre_lists: &mut Vec<Option<ID3D12CommandList>>,
+        tail: Option<&SubmissionTail<'a>>,
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
@@ -9441,20 +9518,10 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    crate::cardzones::layer(list, false, "layer: compare of card copies");
+            let record_compare = |list: &ID3D12GraphicsCommandList, list7: Option<ID3D12GraphicsCommandList7>, plan: &mut CardPlan| {
+                // SAFETY: open command list, live buffers, compare's own root signature.
+                unsafe {
                     // What the submission's shaders wrote to the compared copies, first.
-                    let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
                     if let Some(list7) = &list7 {
                         let pre = deduplicated_buffers(
                             plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer),
@@ -9512,16 +9579,38 @@ impl Host {
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
                     }
-                    crate::cardzones::layer_close(list);
-                    list.Close()?;
-                    list.cast()
-                })()
+                }
             };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            if let Some(tail) = tail {
+                tail.mark("layer: compare of card copies");
+                record_compare(tail.list(), tail.list7(), &mut plan);
+                tail.finish_mark();
+            } else {
+                let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
+                    fail(format_args!("no host list for the compare of host copies in the card's memory"));
+                };
+                let (allocator, list) = &check;
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that); live buffers; the
+                // compare's own root signature.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        crate::cardzones::layer(list, false, "layer: compare of card copies");
+                        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                        record_compare(list, list7, &mut plan);
+                        crate::cardzones::layer_close(list);
+                        list.Close()?;
+                        list.cast()
+                    })()
+                };
+                match recorded {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
+                plan.lists.push((true, check));
             }
-            plan.lists.push((true, check));
         }
         work.out += 1;
         Some(plan)
@@ -11179,6 +11268,7 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut tail: Option<SubmissionTail<'_>> = None;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -11227,6 +11317,7 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
+                list.finish_pending_close();
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -11239,6 +11330,7 @@ impl Host {
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
                 // in `runs` for normal allocator reset.
+                list.finish_pending_close();
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
@@ -11247,6 +11339,17 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                let is_last = i + 1 == runs.len();
+                let can_tail = is_last
+                    && !own
+                    && queue == crate::queues::GRAPHICS
+                    && !(late && list.ends_at_write())
+                    && list.is_pending_close();
+                if can_tail {
+                    tail = Some(SubmissionTail::Title(*list));
+                } else {
+                    list.finish_pending_close();
+                }
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -11264,9 +11367,7 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
-                lists.push(Some(behind));
-            }
+            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -11366,7 +11467,10 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown, &mut pre_lists);
+        let card = self.card_before(runs, &back, flown, &mut pre_lists, tail.as_ref());
+        if let Some(tail) = tail {
+            tail.close(&mut lists);
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -12055,12 +12159,34 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
-        crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
             unsafe { self.list.EndEvent() };
         }
+        if self.title
+            && !crate::pix::capturing()
+            && try_reserve_pending_close(&PENDING_CLOSES, MOST_PENDING_CLOSES)
+        {
+            self.pending_close.store(true, Ordering::Release);
+            return;
+        }
+        self.close_native();
+    }
+
+    pub(crate) fn is_pending_close(&self) -> bool {
+        self.pending_close.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn finish_pending_close(&self) {
+        if self.pending_close.swap(false, Ordering::AcqRel) {
+            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+            self.close_native();
+        }
+    }
+
+    fn close_native(&self) {
+        crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -12084,6 +12210,7 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.finish_pending_close();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
@@ -12099,6 +12226,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.finish_pending_close();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -12110,6 +12238,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.finish_pending_close();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -13050,22 +13179,20 @@ impl HostList {
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    pub(crate) fn open_behind(&self) -> Option<SubmissionTail<'_>> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
-        // SAFETY: as above; the caller records commands on live objects.
-        let recorded = unsafe {
-            self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host list of texture copies back did not record ({e})"));
+        if let Err(e) = self.open_side(LEASE_BEHIND, list) {
+            fail(format_args!("a host list of texture copies back did not open ({e})"));
+        }
+        Some(SubmissionTail::CopyBack(self, list))
+    }
+
+    fn close_behind(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: opened by `open_behind` on this thread.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("a host list of texture copies back did not close ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -19516,6 +19643,7 @@ pub(crate) mod pix_test_support {
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
+            pending_close: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
@@ -19924,5 +20052,16 @@ mod layouts_for_read_copy_tests {
                 ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
         );
+    }
+
+    #[test]
+    fn pending_close_reservation_respects_cap() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        assert!(super::try_reserve_pending_close(&count, 2));
+        assert!(super::try_reserve_pending_close(&count, 2));
+        assert!(!super::try_reserve_pending_close(&count, 2));
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::try_reserve_pending_close(&count, 2));
     }
 }

@@ -27,6 +27,39 @@ const LIVE: u8 = 2;
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 const MIN_WEIGHT: u64 = 256;
 
+fn min_weight() -> u64 {
+    static WEIGHT: OnceLock<u64> = OnceLock::new();
+    *WEIGHT.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&w| w > 0)
+            .unwrap_or(MIN_WEIGHT)
+    })
+}
+
+/// Fast weight-only pass over `hosts` (matches [`summary`] weight exactly)
+/// so small calls bail before locking `host.submitted` or allocating summaries.
+fn quick_weight(hosts: &[Vec<&super::HostList>]) -> u64 {
+    use super::Step;
+    let mut weight = 0u64;
+    for list_hosts in hosts {
+        for h in list_hosts {
+            let d = h.deferred();
+            weight += 1 + d.copies.len() as u64;
+            for step in &d.copies {
+                match step {
+                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                        weight += (len >> 16) as u64;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    weight
+}
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
@@ -44,7 +77,7 @@ fn mode() -> u8 {
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
-                min_weight = MIN_WEIGHT,
+                min_weight = min_weight(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -307,7 +340,7 @@ fn plan(lists: &[This]) -> Plan {
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < min_weight() {
         add(SMALL, 1);
         return vec![0, n];
     }
@@ -396,6 +429,16 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
+    // Bail before locking `host.submitted` or cloning line/summary buffers
+    // when the call's total weight is below `min_weight()`.
+    let pre_hosts: Vec<Vec<&super::HostList>> =
+        lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    if quick_weight(&pre_hosts) < min_weight() {
+        add(SMALL, 1);
+        add(PLAN_US, planning.elapsed().as_micros() as u64);
+        return false;
+    }
+    drop(pre_hosts);
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan(lists);
     add(PLAN_US, planning.elapsed().as_micros() as u64);

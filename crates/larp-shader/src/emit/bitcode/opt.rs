@@ -471,9 +471,123 @@ impl Module {
                 }
             }
         }
+        if std::env::var_os("LARP_OPT_FOLD_UMIN").is_some_and(|v| v == "1") {
+            self.fold_umin_clamps();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Eliminates provably redundant `dx.op.binary.i32(40, v, C)` (`UMin`) clamps
+    /// whenever conservative unsigned upper-bound propagation proves `umax(v) <= C`.
+    /// Strictly deletes instructions with zero live-range / VGPR growth.
+    pub(crate) fn fold_umin_clamps(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let Some(binary_fn) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.binary.i32")
+            .map(|i| i as u32)
+        else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        let mut umax = vec![u32::MAX; self.insts.len()];
+        let val_umax = |v: V, umax: &[u32]| -> u32 {
+            match v {
+                V::Const(_) => self
+                    .int_k(v)
+                    .filter(|&(bits, _)| bits <= 32)
+                    .map_or(u32::MAX, |(_, k)| k as u32),
+                V::Inst(idx) => umax[idx as usize],
+                _ => u32::MAX,
+            }
+        };
+        for _ in 0..2 {
+            for &b in &tree.order {
+                for &i in &self.blocks[b].body {
+                    let ty = self.insts[i as usize].ty;
+                    if self.int_bits(ty) != Some(32) {
+                        continue;
+                    }
+                    let bound = match &self.insts[i as usize].op {
+                        Op::Bin(Bin::And, a, b) => val_umax(*a, &umax).min(val_umax(*b, &umax)),
+                        Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                            Some((_, s)) if s < 32 => val_umax(*a, &umax) >> (s as u32),
+                            _ => u32::MAX,
+                        },
+                        Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                            Some((_, s)) if s < 32 => {
+                                let ma = u64::from(val_umax(*a, &umax));
+                                u32::try_from(ma << s).unwrap_or(u32::MAX)
+                            }
+                            _ => u32::MAX,
+                        },
+                        Op::Bin(Bin::Add, a, b) => {
+                            let sum = u64::from(val_umax(*a, &umax)) + u64::from(val_umax(*b, &umax));
+                            u32::try_from(sum).unwrap_or(u32::MAX)
+                        }
+                        Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                            Some(bw) if bw < 32 => ((1u64 << bw) - 1) as u32,
+                            _ => val_umax(*x, &umax),
+                        },
+                        Op::Select(_, t, f) => val_umax(*t, &umax).max(val_umax(*f, &umax)),
+                        Op::Call(f, args)
+                            if *f == binary_fn
+                                && args.len() == 3
+                                && self.int_k(args[0]).is_some_and(|k| k.1 == 40) =>
+                        {
+                            val_umax(args[1], &umax).min(val_umax(args[2], &umax))
+                        }
+                        _ => u32::MAX,
+                    };
+                    umax[i as usize] = umax[i as usize].min(bound);
+                }
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && *f == binary_fn
+                    && args.len() == 3
+                    && self.int_k(args[0]).is_some_and(|k| k.1 == 40)
+                {
+                    let (a, b) = (args[1], args[2]);
+                    if let Some((32, cb)) = self.int_k(b)
+                        && val_umax(a, &umax) <= cb as u32
+                    {
+                        repl[i as usize] = Some(a);
+                        changed = true;
+                    } else if let Some((32, ca)) = self.int_k(a)
+                        && val_umax(b, &umax) <= ca as u32
+                    {
+                        repl[i as usize] = Some(b);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// Per function: what a call of it does.
@@ -1785,6 +1899,47 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn fold_umin_clamps_drops_bounded_table_offsets_and_keeps_unbounded() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_t252 = s.root_srv_handle(SLOT_TABLES);
+        let h_uav = s.root_uav_handle(1);
+        let c5 = s.m.i32(5);
+        let c2 = s.m.i32(2);
+        let undef = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let m15 = s.m.i8(15);
+        let a4 = s.m.i32(4);
+
+        let zero = s.m.i32(0);
+        // Unbounded runtime value from tid.
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        // Bounded t252 byte offset: (tid >> 5) << 2 <= 0x1fff_fffc < 0x7fff_ffc0.
+        let idx = s.m.bin(b, Bin::LShr, tid, c5);
+        let byte = s.m.bin(b, Bin::Shl, idx, c2);
+        let r_bounded = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_t252, byte, undef, m1, a4]);
+        let f0 = s.m.extract(b, r_bounded, 0);
+        let v0 = s.m.cast(b, Cast::Bitcast, f0, s.t.i32);
+        // Unbounded store offset: UMin MUST remain.
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, tid, undef, v0, v0, v0, v0, m15, a4]);
+        s.m.terminate(b, Term::Ret);
+
+        let count_umins = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 && m.int_k(args[0]).is_some_and(|k| k.1 == 40)))
+                .count()
+        };
+        assert_eq!(count_umins(&s.m), 2);
+        assert!(s.m.fold_umin_clamps());
+        s.m.drop_dead();
+        // Bounded t252 UMin removed; unbounded UAV store UMin preserved.
+        assert_eq!(count_umins(&s.m), 1);
     }
 
     #[test]

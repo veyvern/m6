@@ -8706,6 +8706,32 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                // Pre-batch initial copy-state transitions so all non-conflicting
+                // ops share one ResourceBarrier before their CopyTextureRegions.
+                let mut primed: Vec<bool> = Vec::new();
+                let mut prime = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    let Some(i) = find(seen, hosted) else { return };
+                    if primed.len() <= i {
+                        primed.resize(i + 1, false);
+                    }
+                    if !primed[i] {
+                        primed[i] = true;
+                        move_to(seen, i, state, barriers);
+                    }
+                };
+                for op in &ops {
+                    match op {
+                        Op::Upload { into, .. } => prime(&mut seen, into, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers),
+                        Op::Copy { from, into, .. } => {
+                            prime(&mut seen, from, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            prime(&mut seen, into, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        }
+                        Op::Shows { .. } => {}
+                    }
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                }
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {

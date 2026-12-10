@@ -14483,10 +14483,21 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+fn parse_swap_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(2, 4))
+        .unwrap_or(BUFFERS)
+}
+
+/// The swap chain's back buffers: `LARP_SWAP_BUFFERS` (`2..=4`, default [`BUFFERS`]),
+/// or Streamline's count where Streamline's frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else {
+        static COUNT: OnceLock<u32> = OnceLock::new();
+        *COUNT.get_or_init(|| parse_swap_buffers(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -19581,5 +19592,14 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn parse_swap_buffers_clamps_to_valid_range() {
+        assert_eq!(super::parse_swap_buffers(None), 2);
+        assert_eq!(super::parse_swap_buffers(Some("3")), 3);
+        assert_eq!(super::parse_swap_buffers(Some("1")), 2);
+        assert_eq!(super::parse_swap_buffers(Some("8")), 4);
+        assert_eq!(super::parse_swap_buffers(Some("bad")), 2);
     }
 }

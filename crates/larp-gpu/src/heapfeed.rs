@@ -1993,10 +1993,37 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+/// Returns a keep mask dropping any zero-length copy or earlier copy strictly
+/// covered by a later copy (`older.at >= newer.at && older.end <= newer.end`).
+/// Surviving entries (including partial overlaps and wider-older + narrower-newer)
+/// preserve their exact original FIFO order.
+fn keep_uncovered_mask(ranges: &[(u64, u64)]) -> Vec<bool> {
+    let mut order: Vec<(u64, u64, usize)> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, len))| *len > 0)
+        .map(|(idx, &(at, len))| (at, at.saturating_add(len), idx))
+        .collect();
+    order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    let mut keep = vec![false; ranges.len()];
+    let mut active: Vec<(u64, usize)> = Vec::new();
+    for (at, end, idx) in order {
+        active.retain(|&(e, _)| e > at);
+        if active.iter().any(|&(e, i)| e >= end && i > idx) {
+            continue;
+        }
+        keep[idx] = true;
+        active.retain(|&(e, i)| !(e <= end && i < idx));
+        active.push((end, idx));
+    }
+    keep
+}
+
+/// Drains queued fed-heap copies for submission `number`, trimming against
+/// `cards_own` and dropping earlier copies strictly covered by later overwrites.
+fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut dropped_own: Vec<ID3D12Resource> = Vec::new();
+    let result = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -2004,19 +2031,45 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         }
         // Against the card's own ranges as they are now: a flip since these
         // copies were queued may have given the card ranges they cross.
-        let queued = feed.trim_queued(number);
+        let mut queued = feed.trim_queued(number);
+        if queued.len() >= 2 {
+            let ranges: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.len)).collect();
+            let keep = keep_uncovered_mask(&ranges);
+            let mut kept = Vec::with_capacity(queued.len());
+            for (q, k) in queued.into_iter().zip(keep) {
+                if k {
+                    kept.push(q);
+                } else {
+                    for _ in 0..q.pieces {
+                        feed.staging.taken(q.arena, 0);
+                    }
+                    if q.arena.is_none() {
+                        dropped_own.push(q.buffer);
+                    }
+                }
+            }
+            queued = kept;
+        }
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         if queued.is_empty() {
             // Every copy was in the card's own ranges now: nothing is sent.
-            return None;
+            None
+        } else {
+            feed.heap.as_ref().map(|heap| (queued, heap.shadow.buffer.clone()))
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
     };
+    drop(dropped_own);
+    let (queued, buffer) = result?;
     if crate::cardzones::times() {
         lie(&queued);
     }
     Some((queued, buffer))
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    drain_for_send(number)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2024,26 +2077,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        // Against the card's own ranges as they are now: a flip since these
-        // copies were queued may have given the card ranges they cross.
-        let queued = feed.trim_queued(number);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        if queued.is_empty() {
-            // Every copy was in the card's own ranges now: nothing is sent.
-            return;
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some((queued, buffer)) = drain_for_send(number) else {
+        return;
     };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -2629,5 +2665,31 @@ mod tests {
         // Clear of it: one part, the whole copy.
         let parts: Vec<_> = copy_parts(0x100, 0x40, start, &own).into_iter().collect();
         assert_eq!(parts, vec![(0x100, 0x140)]);
+    }
+
+    #[test]
+    fn keep_uncovered_mask_drops_strictly_covered_and_preserves_order() {
+        // 0: [10, 20) covered by 3: [0, 32) -> drop
+        // 1: [0, 64) wider older than 2: [16, 24) -> keep both
+        // 2: [16, 24) covered by 3: [0, 32) -> drop
+        // 3: [0, 32) -> keep
+        // 4: [24, 48) partial overlap with 3 -> keep
+        // 5: [100, 116) identical to 6 -> drop
+        // 6: [100, 116) newest duplicate -> keep
+        // 7: [200, 200) empty -> drop
+        let ranges = [
+            (10, 10),
+            (0, 64),
+            (16, 8),
+            (0, 32),
+            (24, 24),
+            (100, 16),
+            (100, 16),
+            (200, 0),
+        ];
+        assert_eq!(
+            keep_uncovered_mask(&ranges),
+            vec![false, true, false, true, true, false, true, false],
+        );
     }
 }

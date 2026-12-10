@@ -471,12 +471,220 @@ impl Module {
                 }
             }
         }
-        if std::env::var_os("LARP_OPT_FOLD_UMIN").is_some_and(|v| v == "1") {
+        if passes & FOLD != 0 {
             self.fold_umin_clamps();
+        }
+        if passes & LOADS != 0 {
+            self.coalesce_raw_buffer_loads();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Coalesces same-basic-block scalar (`mask = 1`) 32-bit `rawBufferLoad`s
+    /// sharing `(func, handle, base)` at contiguous `+4`-byte offsets into a
+    /// single `Load2`/`Load3`/`Load4` (`mask = 3`/`7`/`15`). Strictly exact:
+    /// never crosses `Effect::Writes`, never moves instructions, caps distance
+    /// at 64 instructions to avoid VGPR live-range growth, and verifies every
+    /// merged load is only consumed by `Extract(_, 0)`.
+    pub(crate) fn coalesce_raw_buffer_loads(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let binary_fn = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.binary.i32")
+            .map(|i| i as u32);
+        let is_rbl32: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                f.name == "dx.op.rawBufferLoad.f32" || f.name == "dx.op.rawBufferLoad.i32"
+            })
+            .collect();
+        if !is_rbl32.iter().any(|&b| b) {
+            return false;
+        }
+
+        // Verify which instructions are ONLY referenced by `Op::Extract(V::Inst(i), 0)`.
+        let mut only_extract0 = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[i as usize].op {
+                    Op::Extract(V::Inst(src), lane) => {
+                        if *lane != 0 {
+                            only_extract0[*src as usize] = false;
+                        }
+                    }
+                    op => for_each_operand(op, |v| {
+                        if let V::Inst(src) = v {
+                            only_extract0[src as usize] = false;
+                        }
+                    }),
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                only_extract0[src as usize] = false;
+            }
+        }
+
+        let effects = self.effects();
+        // (func, handle, shift, base, clamped) -> Vec<(pos, inst_idx, byte_off)>
+        type GroupKey = (u32, V, Option<V>, Option<V>, bool);
+        let mut mask_updates: Vec<(u32, u8)> = Vec::new();
+        // merged_inst -> (anchor_inst, lane_index)
+        let mut merged: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
+        let mut groups: FxHashMap<GroupKey, Vec<(usize, u32, u32)>> = FxHashMap::default();
+
+        let flush_segment = |groups: &mut FxHashMap<GroupKey, Vec<(usize, u32, u32)>>,
+                             mask_updates: &mut Vec<(u32, u8)>,
+                             merged: &mut FxHashMap<u32, (u32, u32)>| {
+            for ((_, _, _, base, _), mut items) in groups.drain() {
+                if items.len() < 2 {
+                    continue;
+                }
+                items.sort_unstable_by_key(|&(pos, _, off)| (off, pos));
+                // Deduplicate identical offsets (keep earliest pos).
+                items.dedup_by_key(|item| item.2);
+                let mut i = 0;
+                while i < items.len() {
+                    let (anchor_pos, anchor_inst, start_off) = items[i];
+                    let mut run_len = 1usize;
+                    while run_len < 4 && i + run_len < items.len() {
+                        let (next_pos, next_inst, next_off) = items[i + run_len];
+                        let Some(expected_off) = start_off.checked_add((run_len as u32) * 4) else {
+                            break;
+                        };
+                        if next_off != expected_off {
+                            break;
+                        }
+                        if next_pos <= anchor_pos || next_pos - anchor_pos > 64 {
+                            break;
+                        }
+                        if !only_extract0[next_inst as usize] {
+                            break;
+                        }
+                        // Guard against u32 offset wrap or exceeding clamp ceiling.
+                        if base.is_none() && next_off > 0x7fff_ffc0 - 12 {
+                            break;
+                        }
+                        if base.is_some() && next_off > 0x0010_0000 {
+                            break;
+                        }
+                        run_len += 1;
+                    }
+                    if run_len >= 2 {
+                        let new_mask = ((1u8) << run_len) - 1;
+                        mask_updates.push((anchor_inst, new_mask));
+                        for lane in 1..run_len {
+                            let (_, m_inst, _) = items[i + lane];
+                            merged.insert(m_inst, (anchor_inst, lane as u32));
+                        }
+                        i += run_len;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        };
+
+        for b in 0..self.blocks.len() {
+            groups.clear();
+            let body_len = self.blocks[b].body.len();
+            for pos in 0..body_len {
+                let i = self.blocks[b].body[pos];
+                if self.class(&effects, i) == Effect::Writes {
+                    flush_segment(&mut groups, &mut mask_updates, &mut merged);
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !is_rbl32[*f as usize] || args.len() != 6 || !only_extract0[i as usize] {
+                    continue;
+                }
+                let is_undef = matches!(
+                    args[3],
+                    V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                );
+                if !is_undef
+                    || self.int_k(args[4]) != Some((8, 1))
+                    || self.int_k(args[5]) != Some((32, 4))
+                {
+                    continue;
+                }
+                let handle = args[1];
+                let mut addr = args[2];
+                let mut clamped = false;
+                if let (Some(bfn), V::Inst(ai)) = (binary_fn, addr)
+                    && let Op::Call(cf, cargs) = &self.insts[ai as usize].op
+                    && *cf == bfn
+                    && cargs.len() == 3
+                    && self.int_k(cargs[0]).is_some_and(|k| k.1 == 40)
+                    && self.int_k(cargs[2]) == Some((32, 0x7fff_ffc0))
+                {
+                    addr = cargs[1];
+                    clamped = true;
+                }
+                // Unwrap `lower::shifted`: `select (icmp ult (add off, shift), shift), off, (add off, shift)`.
+                let mut shift = None;
+                if let V::Inst(si) = addr
+                    && let Op::Select(V::Inst(ci), t_val, f_val) = self.insts[si as usize].op
+                    && let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op
+                    && p == pred::IULT
+                    && ca == f_val
+                    && let V::Inst(sum_i) = f_val
+                    && let Op::Bin(Bin::Add, sa, sb) = self.insts[sum_i as usize].op
+                    && ((sa == t_val && sb == cb) || (sb == t_val && sa == cb))
+                {
+                    addr = t_val;
+                    shift = Some(cb);
+                }
+                let (base, off) = if let Some((32, k)) = self.int_k(addr) {
+                    (None, k as u32)
+                } else if let V::Inst(ai) = addr
+                    && let Op::Bin(Bin::Add, a, b) = self.insts[ai as usize].op
+                {
+                    if let Some((32, k)) = self.int_k(b) {
+                        (Some(a), k as u32)
+                    } else if let Some((32, k)) = self.int_k(a) {
+                        (Some(b), k as u32)
+                    } else {
+                        (Some(addr), 0)
+                    }
+                } else {
+                    (Some(addr), 0)
+                };
+                groups
+                    .entry((*f, handle, shift, base, clamped))
+                    .or_default()
+                    .push((pos, i, off));
+            }
+            flush_segment(&mut groups, &mut mask_updates, &mut merged);
+        }
+
+        if mask_updates.is_empty() {
+            return false;
+        }
+
+        for (anchor_inst, new_mask) in mask_updates {
+            let mval = self.i8(new_mask);
+            if let Op::Call(_, args) = &mut self.insts[anchor_inst as usize].op {
+                args[4] = mval;
+            }
+        }
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Extract(V::Inst(src), 0) = self.insts[i as usize].op
+                    && let Some(&(anchor, lane)) = merged.get(&src)
+                {
+                    self.insts[i as usize].op = Op::Extract(V::Inst(anchor), lane);
+                }
+            }
+        }
+        true
     }
 
     /// Eliminates provably redundant `dx.op.binary.i32(40, v, C)` (`UMin`) clamps
@@ -1940,6 +2148,60 @@ mod tests {
         s.m.drop_dead();
         // Bounded t252 UMin removed; unbounded UAV store UMin preserved.
         assert_eq!(count_umins(&s.m), 1);
+    }
+
+    #[test]
+    fn coalesce_raw_buffer_loads_merges_contiguous_and_respects_writes() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let undef = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let m15 = s.m.i8(15);
+        let a4 = s.m.i32(4);
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let c4 = s.m.i32(4);
+        let c8 = s.m.i32(8);
+        let c12 = s.m.i32(12);
+        let o0 = tid;
+        let o1 = s.m.bin(b, Bin::Add, tid, c4);
+        let o2 = s.m.bin(b, Bin::Add, tid, c8);
+        let o3 = s.m.bin(b, Bin::Add, tid, c12);
+
+        // 3 contiguous scalar loads before a store -> must coalesce into 1 mask=7 load.
+        let r0 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, o0, undef, m1, a4]);
+        let r1 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, o1, undef, m1, a4]);
+        let r2 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, o2, undef, m1, a4]);
+        let v0 = s.m.extract(b, r0, 0);
+        let v1 = s.m.extract(b, r1, 0);
+        let v2 = s.m.extract(b, r2, 0);
+        // Intervening store -> blocks coalescing r3 with r0..r2.
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, zero, undef, v0, v1, v2, v0, m15, a4]);
+        let r3 = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, o3, undef, m1, a4]);
+        let v3 = s.m.extract(b, r3, 0);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, c4, undef, v3, v3, v3, v3, m15, a4]);
+        s.m.terminate(b, Term::Ret);
+
+        let rbl_masks = |m: &Module| -> Vec<u64> {
+            m.blocks[0]
+                .body
+                .iter()
+                .filter_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => {
+                        m.int_k(args[4]).map(|(_, k)| k)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(rbl_masks(&s.m), vec![1, 1, 1, 1]);
+        assert!(s.m.coalesce_raw_buffer_loads());
+        s.m.drop_dead();
+        // First 3 merged to mask=7; post-store load stays mask=1.
+        assert_eq!(rbl_masks(&s.m), vec![7, 1]);
     }
 
     #[test]

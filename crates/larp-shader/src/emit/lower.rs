@@ -3343,8 +3343,7 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        let wide = std::env::var_os("LARP_OPT_WIDE_SRV").is_some_and(|v| v == "1");
-        if wide && sub.is_none() && n >= 2 && let Some(h) = h {
+        if sub.is_none() && n >= 2 && let Some(h) = h {
             let mut k = 0u32;
             while k < n {
                 let chunk = (n - k).min(4);
@@ -3837,9 +3836,7 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
-        let mesh_exact = if self.s.mesh.is_some()
-            && std::env::var_os("LARP_OPT_MESH_EXACT").is_some_and(|v| v == "1")
-        {
+        let mesh_exact = if self.s.mesh.is_some() {
             find_mesh_exact_counts(p)
         } else {
             None
@@ -8440,9 +8437,8 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let wide = std::env::var_os("LARP_OPT_WIDE_SRV").is_some_and(|v| v == "1");
             let mut raw = Vec::new();
-            if wide && count >= 2 {
+            if count >= 2 {
                 let mut k = 0u32;
                 while k < count {
                     let b = self.cur;
@@ -8516,8 +8512,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let wide = std::env::var_os("LARP_OPT_WIDE_SRV").is_some_and(|v| v == "1");
-            if wide && count >= 2 {
+            if count >= 2 {
                 let mut k = 0u32;
                 while k < count {
                     let n = (count - k).min(4);
@@ -8581,8 +8576,7 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let wide = std::env::var_os("LARP_OPT_WIDE_SRV").is_some_and(|v| v == "1");
-            if wide && constant.is_none() && count >= 2 {
+            if constant.is_none() && count >= 2 {
                 let whole = self.s.m.i32(!3);
                 let base_a = self.s.m.bin(c, Bin::And, addr, whole);
                 let mut k = 0u32;
@@ -9217,7 +9211,7 @@ impl<'a> Lower<'a> {
         let (one, kv) = (k(self, 1), k(self, kk));
         let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
         if r != 1 {
-            if r == 4 && std::env::var_os("LARP_OPT_MESH_EXACT").is_some_and(|v| v == "1") {
+            if r == 4 {
                 // For d = (1 << w) - 1 and r = 4 (w = 10, 15): floor(4*a / d)
                 // == (a >> (w - 2)) + zext(a == d) bit-exact for all 0 <= a <= d.
                 let sh = k(self, u64::from(w - 2));

@@ -433,7 +433,8 @@ void main(
     uint subMeshletP = (packShift != 0u) ? (meshletSlotP % meshletCount) : subMeshlet;
 
     uint totalPacked = 0u;
-    if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
+    bool hasTotalPacked = ((packedCmd & 0x08000000u) != 0u);
+    if (hasTotalPacked && (packShift != 0u))
     {
         RawBuf listBuf = open_raw(tab0, 2752u);
         uint   listWord = listBuf.buf.Load(min(listBuf.base + ((packedCmd << 2) & 0x1ffffffcu), RAW_MAX_OFFSET));
@@ -466,8 +467,8 @@ void main(
 
     if (packShift != 0u)
     {
-        uint packCount = (totalPacked != 0u)
-            ? (min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet)
+        uint packCount = hasTotalPacked
+            ? ((baseMeshlet < totalPacked) ? min(1u << packShift, totalPacked - baseMeshlet) : 0u)
             : (1u << packShift);
         totalVerts   = packCount * packV;
         totalPrims   = packCount * packP;

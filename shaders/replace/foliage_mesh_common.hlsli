@@ -845,6 +845,7 @@ void main(
     }
 
     uint totalPacked = 0u;
+    bool hasTotalPacked = ((packedCmd & 0x08000000u) != 0u);
     uint subMeshlet;
     uint subMeshletP;
     uint instSlot;
@@ -967,8 +968,8 @@ void main(
 
     if (packShift != 0u)
     {
-        uint packCount = (totalPacked != 0u)
-            ? (min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet)
+        uint packCount = hasTotalPacked
+            ? ((baseMeshlet < totalPacked) ? min(1u << packShift, totalPacked - baseMeshlet) : 0u)
             : (1u << packShift);
         totalVerts   = packCount * packV;
         totalPrims   = packCount * packP;

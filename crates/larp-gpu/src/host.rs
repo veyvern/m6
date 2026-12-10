@@ -3471,10 +3471,17 @@ const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
 
-/// An open native list holds its allocator exclusively. Cap how many title
-/// lists stay pending-close waiting for submission.
+/// An open native list holds its allocator exclusively. Opt-in via
+/// `M6_PENDING_CLOSE=1` (`LARP_PENDING_CLOSE=1`): keeping it off by default
+/// preserves parallel `list.Close()` across worker threads while
+/// `SubmissionTail::CopyBack` still coalesces copyback + card-compare.
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn pending_close_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PENDING_CLOSE").is_some_and(|v| v == "1"))
+}
 
 fn try_reserve_pending_close(counter: &std::sync::atomic::AtomicUsize, limit: usize) -> bool {
     let mut cur = counter.load(Ordering::Relaxed);
@@ -12164,7 +12171,8 @@ impl HostList {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
             unsafe { self.list.EndEvent() };
         }
-        if self.title
+        if pending_close_enabled()
+            && self.title
             && !crate::pix::capturing()
             && try_reserve_pending_close(&PENDING_CLOSES, MOST_PENDING_CLOSES)
         {

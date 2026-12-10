@@ -190,11 +190,24 @@ pub(crate) struct Queued {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
+    /// Mapped address at the start of this piece, writable under the feed
+    /// lock only while the copy is still queued.
+    data: usize,
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+}
+
+/// A later upload can update the last staged snapshot in place if it
+/// starts inside it or directly after it and fits its staging reservation
+/// (for a single unpadded arena cut, `Staging::piece(len)`). A gap would
+/// copy unannounced bytes over the card's data.
+fn staged_offset(at: u64, len: u64, single_arena: bool, next: u64, bytes: u64) -> Option<u64> {
+    let offset = next.checked_sub(at)?;
+    let room = if single_arena { Staging::piece(len) } else { len };
+    (offset <= len && bytes <= room - offset).then_some(offset)
 }
 
 /// The card buffer and what it is of.
@@ -468,7 +481,7 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, data: *mut u8, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -479,7 +492,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, data: data as usize, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -494,7 +507,25 @@ impl Feed {
     /// drop with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, end: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
+        if let Some(last) = self.queued.last_mut()
+            && let Some(offset) = staged_offset(last.at, last.len, last.arena.is_some() && last.pieces == 1, at, len)
+        {
+            last.len = last.len.max(offset + len);
+            let data = (last.data + offset as usize) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `data` is mapped upload memory of `to - from` bytes
+                // inside `last`'s reservation, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                return Ok(());
+            }
+            take(from, data, to - from);
+            return Ok(());
+        }
         // The gap before this copy is cut first, so that its upload and its
         // destination both continue the copy queued before it: kept only if
         // the announced piece's cut then joins it ([`gap_joins`]) and it
@@ -568,7 +599,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
             // `queued` at most (`pad` is the cut's pad), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, queued as usize) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+            self.push_queued(buffer, offset, data, arena, (from - start) as u64, queued);
             return;
         }
         take(from, data, len);
@@ -577,7 +608,7 @@ impl Feed {
             // what lies of it past `len`.
             take(to, unsafe { data.add(len) }, pad);
         }
-        self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+        self.push_queued(buffer, offset, data, arena, (from - start) as u64, queued);
     }
 
     /// The queued copies, cut to what the card does not write now
@@ -604,6 +635,7 @@ impl Feed {
                     buffer: q.buffer.clone(),
                     offset: q.offset + (a as u64 - q.at),
                     arena: q.arena,
+                    data: q.data + (a - q.at as usize),
                     at: a as u64,
                     len: (b - a) as u64,
                     pieces: std::mem::take(&mut pieces),
@@ -2691,5 +2723,17 @@ mod tests {
             keep_uncovered_mask(&ranges),
             vec![false, true, false, true, true, false, true, false],
         );
+    }
+
+    #[test]
+    fn last_staged_upload_absorbs_overwrites_and_adjacent_bytes_without_crossing_gaps() {
+        assert_eq!(staged_offset(100, 23, true, 105, 4), Some(5));
+        assert_eq!(staged_offset(100, 23, true, 118, 14), Some(18));
+        assert_eq!(staged_offset(100, 23, true, 123, 9), Some(23));
+        assert_eq!(staged_offset(100, 23, true, 124, 1), None);
+        assert_eq!(staged_offset(100, 23, true, 123, 10), None);
+        assert_eq!(staged_offset(100, 23, true, 99, 8), None);
+        assert_eq!(staged_offset(100, 23, false, 123, 1), None);
+        assert_eq!(staged_offset(100, 23, false, 120, 3), Some(20));
     }
 }

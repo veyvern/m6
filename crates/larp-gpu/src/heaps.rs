@@ -62,6 +62,8 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Let buffers made every frame keep reusing the spare under pressure.
+const SPARE_IDLE_MS: u64 = 5_000;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When a DEFAULT heap became completely free, cleared on reuse.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -160,6 +164,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -206,7 +211,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -252,20 +257,51 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        let is_empty = h.empty();
+        if is_empty && kind == Kind::Card as usize {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if should_release_empty_heap(pool.heaps[heap].as_ref().is_some_and(Heap::empty), release_empty_card, other_empty) {
+        if should_release_empty_heap(is_empty, release_empty_card, other_empty) {
             pool.heaps[heap].take()
         } else {
             None
         }
     };
     // Dropped outside the lock: the host's release of the heap.
+    release_heap(kind == Kind::Card as usize, released);
+}
+
+fn release_heap(is_card: bool, released: Option<Heap>) {
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+/// The pool lock covers the age check and removal, so a racing allocation
+/// either gets the heap and clears its age or searches for another one.
+pub(crate) fn trim_idle_card_spare() {
+    if !crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    release_heap(true, released);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -474,7 +510,7 @@ fn should_release_empty_heap(is_empty: bool, release_empty_card: bool, other_emp
 
 #[cfg(test)]
 mod tests {
-    use super::should_release_empty_heap;
+    use super::{SPARE_IDLE_MS, should_release_empty_heap, spare_idle};
 
     #[test]
     fn empty_card_heap_releases_under_pressure_without_other_empty() {
@@ -482,5 +518,14 @@ mod tests {
         assert!(!should_release_empty_heap(true, false, || false));
         assert!(should_release_empty_heap(true, false, || true));
         assert!(should_release_empty_heap(true, true, || false));
+    }
+
+    #[test]
+    fn trim_requires_a_continuously_empty_spare() {
+        assert!(!spare_idle(None, 20_000));
+        assert!(!spare_idle(Some(1_000), 999));
+        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
+        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(6_001), 6_001));
     }
 }

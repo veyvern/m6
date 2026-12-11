@@ -492,6 +492,12 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of single-slot SRV/UAV/CBV views created by [`State::view_entry`]
+    /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
+    byte_views: crate::host::FastMap<(usize, [u32; 3], u8), u32>,
+    /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
+    /// `(heap_key, staged_here)`.
+    last_staged_heap: (usize, bool),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -884,6 +890,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2560,6 +2567,8 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
+            last_staged_heap,
             tables_gone,
             upload_blocks,
             part,
@@ -2631,6 +2640,8 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        byte_views.reuse();
+        *last_staged_heap = (0, false);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3120,6 +3131,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.byte_views.clear();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -3585,6 +3597,31 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        // Hoist per-draw invariant view-heap and live-serial setup once across
+        // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+        let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
+            match self.heaps[0] {
+                0 => None,
+                h => {
+                    let heap = crate::descriptor::heap(h as This);
+                    heap.host().map(|host| {
+                        let heap_key = std::ptr::from_ref(heap) as usize;
+                        let staged_here = if self.last_staged_heap.0 == heap_key {
+                            self.last_staged_heap.1
+                        } else {
+                            let here = crate::descriptor::stage::region_in(&host.heap);
+                            self.last_staged_heap = (heap_key, here);
+                            here
+                        };
+                        let live = self.live.begin();
+                        self.seen.begin(list, live);
+                        (heap, host, heap_key, staged_here)
+                    })
+                }
+            }
+        } else {
+            None
+        };
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3617,7 +3654,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute, list_ctx, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -5446,6 +5483,7 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -5458,7 +5496,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, list_ctx, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5485,32 +5523,25 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
+    #[allow(clippy::too_many_arguments)]
     fn stage_lists(
         &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let Some(heap) = (match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        }) else {
-            once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
+        let Some((heap, host, heap_key, staged_here)) = list_ctx else {
+            if self.heaps[0] == 0 {
+                once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
+            }
             return None;
         };
-        let host = heap.host()?;
-        let heap_key = std::ptr::from_ref(heap) as usize;
-        let staged_here = crate::descriptor::stage::region_in(&host.heap);
-        // Live from here, before any look at a staged view
-        // (`crate::descriptor::stage::Live`): what the lists name and made
-        // readable stands while the state stays live.
-        let live = self.live.begin();
-        self.seen.begin(list, live);
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind.
@@ -6487,6 +6518,17 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let words = crate::descriptor::record_words(handle);
+        let kind_tag = match kind {
+            ResourceType::Srv => 0u8,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        };
+        let key = (heap_key, words, kind_tag);
+        if let Some(&cached) = self.byte_views.get(&key) {
+            return Some(cached);
+        }
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -6496,6 +6538,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        self.byte_views.insert(key, index);
         Some(index)
     }
 

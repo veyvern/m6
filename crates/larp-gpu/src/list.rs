@@ -275,11 +275,17 @@ pub(crate) struct Detached {
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
+    /// Whether the originating title list recorded a setup sync.
+    setup_sync: bool,
 }
 
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
+    }
+
+    pub(crate) fn has_setup_sync(&self) -> bool {
+        self.setup_sync
     }
 }
 
@@ -373,7 +379,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut to_idle = Vec::with_capacity(lists.len());
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
-        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
                 states.push(state);
@@ -418,7 +424,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { host, _uploads, _state, .. }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
@@ -734,6 +740,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: None,
+                        setup_sync: list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0,
                     },
                 )
             })
@@ -744,6 +751,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 host,
                 _uploads: uploads,
                 _state: Some(state),
+                setup_sync: list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0,
             },
         ));
         let mut places = Vec::new();
@@ -819,12 +827,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
+        let setup_sync = list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0;
         for part in earlier {
             places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
+                setup_sync,
             });
         }
         places.push(taken.len());
@@ -832,6 +842,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host,
             _uploads: uploads,
             _state: Some(state),
+            setup_sync,
         });
         order.extend_from_slice(&places);
         seen.push((this, places));

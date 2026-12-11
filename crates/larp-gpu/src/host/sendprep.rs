@@ -510,6 +510,114 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     true
 }
 
+/// Fast weight-only pass over detached lists (matches [`summary`] weight exactly).
+fn quick_weight_detached(taken: &[crate::list::Detached]) -> u64 {
+    use super::Step;
+    let mut weight = 0u64;
+    for d in taken {
+        let copies = &d.host().deferred().copies;
+        weight += 1 + copies.len() as u64;
+        for step in copies {
+            match step {
+                &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                    weight += (len >> 16) as u64;
+                }
+                _ => {}
+            }
+        }
+    }
+    weight
+}
+
+/// From `crate::queue::Ahead::run` (`LARP_SUBMIT_AHEAD=1`), splits already-detached
+/// lists at dependency-closed boundaries so early groups reach the GPU while later
+/// groups prepare on `larp-submit-ahead`. Falls back to a single `execute_late`
+/// call when disabled, too small, non-identity `order`, or unsplit.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    mut taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    queue: usize,
+) {
+    let m = mode();
+    if m == OFF {
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    line_due();
+    add(CALLS, 1);
+    if taken.len() < 2
+        || order.len() != taken.len()
+        || !order.iter().enumerate().all(|(i, &o)| i == o)
+    {
+        add(SMALL, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let planning = Instant::now();
+    if quick_weight_detached(&taken) < min_weight() {
+        add(SMALL, 1);
+        add(PLAN_US, planning.elapsed().as_micros() as u64);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let sums: Vec<Summary> = taken
+        .iter()
+        .map(|d| {
+            let mut s = summary(&[d.host()], Some((&written, &by_copy)));
+            s.run |= d.has_setup_sync();
+            s
+        })
+        .collect();
+    let bounds = cut_bounds(&sums, parts());
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    let groups = bounds.len() - 1;
+    if groups == 1 || m == REPORT {
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        return;
+    }
+    let _clear = Clear;
+    CALL.with(|c| {
+        *c.borrow_mut() = Some(Call {
+            mode: m,
+            bounds: bounds.clone(),
+            summaries: sums,
+            run_ends: Vec::new(),
+            group: 0,
+            last_sent: None,
+            sends: Vec::new(),
+            begun: None,
+            prepared: Vec::new(),
+        })
+    });
+    for g in 0..groups {
+        CALL.with(|c| {
+            if let Some(call) = c.borrow_mut().as_mut() {
+                call.group = g;
+            }
+        });
+        let chunk_len = bounds[g + 1] - bounds[g];
+        let group_taken: Vec<_> = taken.drain(..chunk_len).collect();
+        let group_order: Vec<usize> = (0..chunk_len).collect();
+        submitted = host.execute_late_group(group_taken, group_order, queue, [0; 2], submitted);
+    }
+    drop(submitted);
+    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+    add(GROUPS, sends.len() as u64);
+    if sends.len() > 1 {
+        add(SPLIT, 1);
+        add(EARLY, (sends.len() - 1) as u64);
+        let last = sends[sends.len() - 1];
+        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+        add(ADVANCE_US, advance);
+    }
+}
+
 /// `Host::submit`, on entry.
 pub(super) fn begin() {
     if mode() == OFF {

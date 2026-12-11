@@ -1469,6 +1469,13 @@ pub(crate) fn named(handle: u64) -> Named {
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
+pub(crate) fn record_words(handle: u64) -> [u32; 3] {
+    if handle == 0 {
+        return [0; 3];
+    }
+    read_record::<3>(handle)
+}
+
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;

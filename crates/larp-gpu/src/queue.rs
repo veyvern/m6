@@ -1475,7 +1475,7 @@ impl Ahead {
             (Vec::new(), self.head)
         };
         for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+            crate::host::sendprep::execute_detached(host, taken, order, self.to);
         }
         let mut pushed = false;
         {

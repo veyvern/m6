@@ -392,6 +392,14 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    /// Graphics fixed-function state (topology, targets, viewports, scissors,
+    /// blend factor, stencil ref, depth bounds) is deferred until the next
+    /// graphics draw (`State::flush_replay`), avoiding COM calls and RTV/DSV
+    /// creation on empty, trailing `end_at_write`, or compute-only lists.
+    pending_replay: bool,
+    /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
+    /// non-null targets bound on the host list; cleared by `flush_replay`.
+    dirty_targets: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -478,7 +486,7 @@ pub(crate) struct State {
     lent: Option<Box<Built>>,
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
-    singles: (usize, Vec<u32>),
+    singles: SingleSlots,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -781,6 +789,22 @@ struct Scratch {
     selected: Vec<u32>,
 }
 
+#[derive(Default)]
+struct SingleSlots {
+    heap: usize,
+    remaining: std::ops::Range<u32>,
+}
+
+impl SingleSlots {
+    fn take(&mut self, heap: usize) -> Option<u32> {
+        if self.heap != heap {
+            *self = Self::default();
+            return None;
+        }
+        self.remaining.next()
+    }
+}
+
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
@@ -858,7 +882,7 @@ impl State {
             }
         }
         crate::host::Reuse::reuse(&mut self.persistent);
-        self.singles.1.clear();
+        self.singles = SingleSlots::default();
         self.list_views.clear();
         self.tables_gone = true;
     }
@@ -2500,6 +2524,8 @@ impl State {
             targets_noted,
             topology,
             topology_set,
+            pending_replay,
+            dirty_targets,
             target_handles,
             depth_handle,
             targets_set,
@@ -2560,6 +2586,8 @@ impl State {
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
+        *pending_replay = true;
+        *dirty_targets = false;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -2601,8 +2629,7 @@ impl State {
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
-        singles.0 = 0;
-        singles.1.reuse();
+        *singles = SingleSlots::default();
         list_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -2661,7 +2688,7 @@ impl State {
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        if self.cache_topology(topology) {
+        if self.cache_topology(topology) && !self.pending_replay {
             emit_topology(list, topology);
         }
     }
@@ -2915,6 +2942,10 @@ impl State {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
+        if self.pending_replay {
+            self.targets_noted = None;
+            return;
+        }
         self.targets_viewed(list);
     }
 
@@ -3004,7 +3035,7 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.cache_viewports(viewports) {
+        if self.cache_viewports(viewports) && !self.pending_replay {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3019,7 +3050,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
+        if self.cache_scissors(rects) && !self.pending_replay {
             crate::draw::scissors(list, rects);
         }
     }
@@ -3035,7 +3066,7 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if self.cache_blend_factor(factor) {
+        if self.cache_blend_factor(factor) && !self.pending_replay {
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -3049,7 +3080,7 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.cache_stencil_ref(reference) {
+        if self.cache_stencil_ref(reference) && !self.pending_replay {
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -3065,7 +3096,7 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if self.cache_depth_bounds(min, max) {
+        if self.cache_depth_bounds(min, max) && !self.pending_replay {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -3092,31 +3123,45 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.set_again(list);
+        self.mark_replay_needed(false);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
     /// the next draw or dispatch sets the heaps, root signatures and
-    /// pipeline, and the fixed-function state the title set is set again.
-    pub(crate) fn after_foreign(&mut self, list: &HostList) {
-        self.set_again(list);
+    /// pipeline, and graphics fixed-function state is replayed before the next
+    /// graphics draw.
+    pub(crate) fn after_foreign(&mut self, _list: &HostList) {
+        self.mark_replay_needed(true);
     }
 
-    fn set_again(&mut self, list: &HostList) {
+    /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
+    /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
+    fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.pending_replay = true;
+        self.dirty_targets |= dirty_targets;
+    }
+
+    /// Replays deferred graphics fixed-function state onto `list` just before
+    /// a graphics draw or mesh dispatch.
+    fn flush_replay(&mut self, list: &HostList) {
+        if !self.pending_replay {
+            return;
+        }
+        self.pending_replay = false;
         if self.targets_set {
             self.targets_viewed(list);
-        } else {
-            // The title set none: none of ours stays set (the depth target
-            // of the pass that draws a twin into its depth plane).
+        } else if self.dirty_targets {
+            // The title set none: clear any foreign/plane-pass depth target.
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        self.dirty_targets = false;
         if self.topology_set {
             emit_topology(list, self.topology);
         }
@@ -3483,7 +3528,10 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.set_again(list);
+            self.mark_replay_needed(true);
+        }
+        if !compute {
+            self.flush_replay(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -6522,10 +6570,7 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
-        }
-        if let Some(index) = self.singles.1.pop() {
+        if let Some(index) = self.singles.take(heap_key) {
             return Some(index);
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
@@ -6535,7 +6580,7 @@ impl State {
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles.1.extend((first + 1..first + n).rev());
+        self.singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
         Some(first)
     }
 
@@ -8640,5 +8685,40 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+
+    #[test]
+    fn single_slots_are_taken_in_order_from_the_current_heap() {
+        let mut slots = crate::draw::SingleSlots { heap: 4, remaining: 12..14 };
+        assert_eq!(slots.take(4), Some(12));
+        assert_eq!(slots.take(4), Some(13));
+        assert_eq!(slots.take(4), None);
+        let mut slots = crate::draw::SingleSlots { heap: 4, remaining: 14..16 };
+        assert_eq!(slots.take(5), None);
+        assert_eq!(slots.take(4), None);
+    }
+
+    #[test]
+    fn state_clear_and_replay_flags_behave_consistently() {
+        let mut s = crate::draw::State::default();
+        s.topology = 4;
+        s.topology_set = true;
+        s.host_pipeline = 0x1234;
+        s.host_roots = [0x11, 0x22];
+        s.host_heaps = [0x33, 0x44];
+
+        s.mark_replay_needed(true);
+        assert!(s.pending_replay);
+        assert!(s.dirty_targets);
+        assert_eq!(s.host_pipeline, 0);
+        assert_eq!(s.host_roots, [0; 2]);
+        assert_eq!(s.host_heaps, [0; 2]);
+        assert!(s.topology_set);
+
+        s.clear();
+        assert!(s.pending_replay);
+        assert!(!s.dirty_targets);
+        assert!(!s.topology_set);
+        assert_eq!(s.topology, 0);
     }
 }

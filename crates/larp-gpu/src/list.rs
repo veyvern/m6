@@ -931,7 +931,7 @@ fn new_list(
         }),
         state: {
             let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
+            state.reset(pipeline);
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),

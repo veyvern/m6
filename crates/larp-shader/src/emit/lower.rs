@@ -5345,16 +5345,15 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even,
+    /// using only D3D-exact operations (integers, bit casts, `Round_ne`/`Round_z`,
+    /// `fptoui` of an integer < 2^11): bit-identical to the 43-op emulation for every
+    /// f32 bit pattern (f32 denormals -> 0, overflow -> inf/0x7BFF, NaN payload quieted).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let (k13, k16) = (k(self, 13), k(self, 16));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
         let m = k(self, 0x8000);
         let sign = self.s.m.bin(c, Bin::And, t, m);
@@ -5374,45 +5373,30 @@ impl<'a> Lower<'a> {
             let up = self.s.m.bin(c, Bin::Add, up, lsb);
             self.s.m.bin(c, Bin::LShr, up, k13)
         };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
         let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
+        let normal = if rtz {
+            // An overflow is the largest half toward zero; an infinity stays one.
+            let big = k(self, 0x7BFF);
+            let normal = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, normal)
         } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
+            // (to nearest an infinity is past the largest half too)
+            self.s.m.select(c, over, inf, normal)
         };
+        // Below the smallest normal half: |x| * 2^24 (exact: the exponent field moved up by
+        // 24), rounded to an integer, is the half's bits; an f32 denormal gives 0.
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        // NaN: the top of its payload, quieted (as RDNA2 converts).
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));

@@ -402,6 +402,20 @@ struct RawRead {
     width: u32,
 }
 
+struct RawStore {
+    inst: u32,
+    pos: usize,
+    func: u32,
+    handle: V,
+    base: V,
+    shift: Option<V>,
+    clamped: bool,
+    align: V,
+    at: V,
+    val: V,
+    lane_offset: u32,
+}
+
 /// A value number for a draw-invariant expression.
 struct DescriptorValue {
     inst: u32,
@@ -565,7 +579,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_stage(passes, false);
+    }
+
+    /// Runs the clean-up passes named in `passes`; `compute` enables
+    /// compute-only wave optimizations (safe because compute has no pixel helper lanes).
+    pub(crate) fn optimise_stage(&mut self, passes: u32, compute: bool) {
         if passes & (MODULE & !DEAD) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -600,6 +621,10 @@ impl Module {
         }
         if passes & LOADS != 0 {
             self.coalesce_raw_reads();
+            self.coalesce_raw_stores();
+        }
+        if compute && passes & (FOLD | DEAD) == (FOLD | DEAD) {
+            self.aggregate_wave_atomics();
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
             // Retyping and widening can expose matches after the first walk.
@@ -1416,6 +1441,396 @@ impl Module {
         pending.clear();
     }
 
+    fn store_address(&self, at: V) -> Option<(V, Option<V>, bool, u32)> {
+        let mut cur = at;
+        let mut clamped = false;
+        while let Some(op) = self.op_of(cur)
+            && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
+        {
+            cur = inner;
+            clamped = true;
+        }
+        let mut shift = None;
+        if let Some(op) = self.op_of(cur)
+            && let Some((a, b)) = self.binary_i32_operands(op, 39)
+        {
+            for (addr, sum) in [(a, b), (b, a)] {
+                if let Some(&Op::Bin(Bin::Add, x, y)) = self.op_of(sum) {
+                    if x == addr {
+                        cur = addr;
+                        shift = Some(y);
+                        break;
+                    }
+                    if y == addr {
+                        cur = addr;
+                        shift = Some(x);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(&Op::Bin(Bin::Add | Bin::Or, a, b)) = self.op_of(cur) {
+            for (base, lit) in [(a, b), (b, a)] {
+                if let Some((32, k)) = self.int_k(lit)
+                    && matches!(k, 4 | 8 | 12)
+                    && self.low_bits_zero(base, 4, 6)
+                {
+                    return Some((base, shift, clamped, k as u32));
+                }
+            }
+        }
+        if self.low_bits_zero(cur, 4, 6) {
+            return Some((cur, shift, clamped, 0));
+        }
+        None
+    }
+
+    fn raw_store_1(&self, i: u32, pos: usize) -> Option<RawStore> {
+        let Op::Call(f, args) = self.op_of(V::Inst(i))? else {
+            return None;
+        };
+        if !matches!(
+            self.funcs[*f as usize].name.as_str(),
+            "dx.op.rawBufferStore.i32" | "dx.op.rawBufferStore.f32"
+        ) {
+            return None;
+        }
+        let [_, handle, at, element, v0, _, _, _, mask, align] = args[..] else {
+            return None;
+        };
+        if !self.undef_value(element)
+            || self.undef_value(at)
+            || self.int_k(mask) != Some((8, 1))
+            || !self
+                .int_k(align)
+                .is_some_and(|(bits, k)| bits == 32 && k >= 4)
+        {
+            return None;
+        }
+        let (base, shift, clamped, lane_offset) = self.store_address(at)?;
+        Some(RawStore {
+            inst: i,
+            pos,
+            func: *f,
+            handle,
+            base,
+            shift,
+            clamped,
+            align,
+            at,
+            val: v0,
+            lane_offset,
+        })
+    }
+
+    /// Coalesce adjacent same-block `mask = 1` raw buffer stores (including out-of-order
+    /// `+12/+4/+0/+8` 16-byte struct writes around a 16-byte aligned base) into a single
+    /// wide store at `max_pos`. Flushes on any intervening memory read or write.
+    pub(crate) fn coalesce_raw_stores(&mut self) {
+        let effects = self.effects();
+        let mut dead = vec![false; self.insts.len()];
+        let mut pending = Vec::<RawStore>::with_capacity(4);
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[n];
+                if let Some(store) = self.raw_store_1(i, n) {
+                    let conflict = pending.first().is_some_and(|first| {
+                        first.func != store.func
+                            || first.handle != store.handle
+                            || first.base != store.base
+                            || first.shift != store.shift
+                            || first.clamped != store.clamped
+                            || first.align != store.align
+                            || n - first.pos > 64
+                    }) || pending.iter().any(|p| p.lane_offset == store.lane_offset);
+                    if conflict {
+                        self.flush_raw_stores(&mut pending, &mut dead);
+                    }
+                    pending.push(store);
+                    if pending.len() == 4 {
+                        self.flush_raw_stores(&mut pending, &mut dead);
+                    }
+                } else if matches!(self.class(&effects, i), Effect::Writes | Effect::Reads) {
+                    self.flush_raw_stores(&mut pending, &mut dead);
+                }
+            }
+            self.flush_raw_stores(&mut pending, &mut dead);
+        }
+        if dead.iter().any(|&d| d) {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| !dead[i as usize]);
+            }
+        }
+    }
+
+    fn flush_raw_stores(&mut self, pending: &mut Vec<RawStore>, dead: &mut [bool]) {
+        if pending.len() < 2 {
+            pending.clear();
+            return;
+        }
+        pending.sort_by_key(|s| s.lane_offset);
+        if pending[0].lane_offset != 0 {
+            pending.clear();
+            return;
+        }
+        let mut k = 1usize;
+        while k < pending.len() && pending[k].lane_offset == (k as u32) * 4 {
+            k += 1;
+        }
+        if k < 2 {
+            pending.clear();
+            return;
+        }
+        let slice = &pending[..k];
+        let at0 = slice[0].at;
+        let max_inst = slice.iter().max_by_key(|s| s.pos).unwrap().inst;
+        let vals: [V; 4] = [
+            slice[0].val,
+            slice[1].val,
+            if k > 2 { slice[2].val } else { slice[0].val },
+            if k > 3 { slice[3].val } else { slice[0].val },
+        ];
+        let mask = self.i8(((1u32 << k) - 1) as u8);
+        let val_ty = self.type_of(slice[0].val);
+        let undef_val = self.undef(val_ty);
+        let Op::Call(_, args) = &mut self.insts[max_inst as usize].op else {
+            unreachable!()
+        };
+        args[2] = at0;
+        args[4] = vals[0];
+        args[5] = vals[1];
+        args[6] = if k > 2 { vals[2] } else { undef_val };
+        args[7] = if k > 3 { vals[3] } else { undef_val };
+        args[8] = mask;
+        for s in slice {
+            if s.inst != max_inst {
+                dead[s.inst as usize] = true;
+            }
+        }
+        pending.clear();
+    }
+
+    fn handle_is_uniform(&self, h: V, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let Some(Op::Call(f, args)) = self.op_of(h) else {
+            return false;
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            "dx.op.createHandleFromBinding" => true,
+            "dx.op.createHandleFromHeap" => {
+                args.get(3).and_then(|&v| self.int_k(v)) == Some((1, 0))
+            }
+            "dx.op.annotateHandle" => args
+                .get(1)
+                .is_some_and(|&inner| self.handle_is_uniform(inner, depth - 1)),
+            _ => false,
+        }
+    }
+
+    /// Compute-only wave aggregation for `dx.op.atomicBinOp.i32` (`Add`, opcode 0):
+    /// when all active lanes target the same byte offset (`WaveAllTrue(off == WaveReadLaneFirst(off))`),
+    /// collapses up to 32 contending atomics into 1 wave-leader atomic.
+    /// - Mode A (`uses == 0`): aggregates any non-negative `val` via `WaveActiveSum`.
+    /// - Mode B (`uses > 0 && val == 1`): aggregates via `WaveActiveSum(1)` + `WavePrefixSum(1)`.
+    pub(crate) fn aggregate_wave_atomics(&mut self) {
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] = uses[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term
+                && let V::Inst(u) = c
+            {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            }
+        }
+        let orig_blocks = self.blocks.len();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any_repl = false;
+
+        let mut b = 0usize;
+        while b < orig_blocks {
+            let mut cur_b = b;
+            loop {
+                let mut found = None;
+                for (pos, &inst_id) in self.blocks[cur_b].body.iter().enumerate() {
+                    let Op::Call(f, args) = &self.insts[inst_id as usize].op else {
+                        continue;
+                    };
+                    if self.funcs[*f as usize].name != "dx.op.atomicBinOp.i32" {
+                        continue;
+                    }
+                    let [opcode, handle, atomic_op, off0, off1, off2, val] = args[..] else {
+                        continue;
+                    };
+                    if self.int_k(opcode) != Some((32, 78))
+                        || self.int_k(atomic_op) != Some((32, 0))
+                        || !self.undef_value(off1)
+                        || !self.undef_value(off2)
+                        || !self.handle_is_uniform(handle, 4)
+                    {
+                        continue;
+                    }
+                    if let Some((32, k)) = self.int_k(val)
+                        && (k as i32) < 0
+                    {
+                        continue;
+                    }
+                    let n_uses = if (inst_id as usize) < uses.len() {
+                        uses[inst_id as usize]
+                    } else {
+                        1
+                    };
+                    let mode_a = n_uses == 0;
+                    let mode_b = n_uses > 0 && self.int_k(val) == Some((32, 1));
+                    if mode_a || mode_b {
+                        found = Some((pos, inst_id, *f, handle, off0, off1, off2, val, mode_b));
+                        break;
+                    }
+                }
+                let Some((pos, inst_id, atomic_fn, handle, off0, off1, off2, val, mode_b)) = found
+                else {
+                    break;
+                };
+
+                // Split cur_b at `pos`: keep [0..pos] in cur_b, move [pos+1..] to merge_b.
+                let tail: Vec<u32> = self.blocks[cur_b].body.split_off(pos);
+                let orig_term = self.blocks[cur_b].term.take();
+                let merge_b = self.new_block();
+                self.blocks[merge_b].body.extend_from_slice(&tail[1..]);
+                self.blocks[merge_b].term = orig_term;
+                // Rewrite successor PHIs that referenced cur_b -> merge_b.
+                for &succ in successors(orig_term).iter() {
+                    for &phi_id in &self.blocks[succ].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi_id as usize].op {
+                            for (_, from) in incoming {
+                                if *from == cur_b {
+                                    *from = merge_b;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let i32t = self.int(32);
+                let i8t = self.int(8);
+                let i1t = self.int(1);
+                let k0_32 = self.i32(0);
+                let k0_8 = self.i8(0);
+                let k78 = self.i32(78);
+                let k110 = self.i32(110);
+                let k114 = self.i32(114);
+                let k118 = self.i32(118);
+                let k119 = self.i32(119);
+
+                let fn_read_first = {
+                    let fty = self.func_ty(i32t, vec![i32t, i32t]);
+                    self.ptr(fty);
+                    self.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false)
+                };
+                let fn_all_true = {
+                    let fty = self.func_ty(i1t, vec![i32t, i1t]);
+                    self.ptr(fty);
+                    self.function("dx.op.waveAllTrue", fty, Some(Attr::NoUnwind), false)
+                };
+                let fn_is_first = {
+                    let fty = self.func_ty(i1t, vec![i32t]);
+                    self.ptr(fty);
+                    self.function("dx.op.waveIsFirstLane", fty, Some(Attr::NoUnwind), false)
+                };
+                let fn_active_op = {
+                    let fty = self.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+                    self.ptr(fty);
+                    self.function("dx.op.waveActiveOp.i32", fty, Some(Attr::NoUnwind), false)
+                };
+                let atomic_fn_v = V::Func(atomic_fn);
+
+                let fast_b = self.new_block();
+                let fast_exec_b = self.new_block();
+                let slow_b = self.new_block();
+
+                let first_off = self.call(cur_b, fn_read_first, vec![k118, off0]);
+                let eq = self.cmp(cur_b, pred::EQ, off0, first_off);
+                let all_same = self.call(cur_b, fn_all_true, vec![k114, eq]);
+                self.terminate(cur_b, Term::CondBr(all_same, fast_b, slow_b));
+
+                if !mode_b {
+                    let sum = self.call(fast_b, fn_active_op, vec![k119, val, k0_8, k0_8]);
+                    let is_first = self.call(fast_b, fn_is_first, vec![k110]);
+                    self.terminate(fast_b, Term::CondBr(is_first, fast_exec_b, merge_b));
+
+                    let _ = self.call(
+                        fast_exec_b,
+                        atomic_fn_v,
+                        vec![k78, handle, k0_32, first_off, off1, off2, sum],
+                    );
+                    self.terminate(fast_exec_b, Term::Br(merge_b));
+
+                    let _ = self.call(
+                        slow_b,
+                        atomic_fn_v,
+                        vec![k78, handle, k0_32, off0, off1, off2, val],
+                    );
+                    self.terminate(slow_b, Term::Br(merge_b));
+                } else {
+                    let k121 = self.i32(121);
+                    let fn_prefix_op = {
+                        let fty = self.func_ty(i32t, vec![i32t, i32t, i8t, i8t]);
+                        self.ptr(fty);
+                        self.function("dx.op.wavePrefixOp.i32", fty, Some(Attr::NoUnwind), false)
+                    };
+                    let fast_join_b = self.new_block();
+
+                    let lane_off = self.call(fast_b, fn_prefix_op, vec![k121, val, k0_8, k0_8]);
+                    let sum = self.call(fast_b, fn_active_op, vec![k119, val, k0_8, k0_8]);
+                    let is_first = self.call(fast_b, fn_is_first, vec![k110]);
+                    self.terminate(fast_b, Term::CondBr(is_first, fast_exec_b, fast_join_b));
+
+                    let base_first = self.call(
+                        fast_exec_b,
+                        atomic_fn_v,
+                        vec![k78, handle, k0_32, first_off, off1, off2, sum],
+                    );
+                    self.terminate(fast_exec_b, Term::Br(fast_join_b));
+
+                    let base_phi = self.phi(fast_join_b, i32t);
+                    self.set_phi(base_phi, vec![(base_first, fast_exec_b), (k0_32, fast_b)]);
+                    let base = self.call(fast_join_b, fn_read_first, vec![k118, base_phi]);
+                    let fast_res = self.bin(fast_join_b, Bin::Add, base, lane_off);
+                    self.terminate(fast_join_b, Term::Br(merge_b));
+
+                    let slow_res = self.call(
+                        slow_b,
+                        atomic_fn_v,
+                        vec![k78, handle, k0_32, off0, off1, off2, val],
+                    );
+                    self.terminate(slow_b, Term::Br(merge_b));
+
+                    let res_phi = self.phi(merge_b, i32t);
+                    self.set_phi(res_phi, vec![(fast_res, fast_join_b), (slow_res, slow_b)]);
+                    if (inst_id as usize) < repl.len() {
+                        repl[inst_id as usize] = Some(res_phi);
+                        any_repl = true;
+                    }
+                }
+
+                // Continue scanning the remainder of the split block.
+                cur_b = merge_b;
+            }
+            b += 1;
+        }
+        if any_repl {
+            repl.resize(self.insts.len(), None);
+            self.rewrite_values(&repl);
+        }
+    }
+
     fn uniform_value(&self, v: V, uniform: &[bool]) -> bool {
         match v {
             V::Const(c) => self.consts[c as usize].1 != Const::Undef,
@@ -2123,6 +2538,15 @@ impl Module {
             }),
             Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
             | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
+            Some(&Op::Bin(Bin::Mul, a, b)) => {
+                if let Some((_, k)) = self.int_k(a) {
+                    self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else if let Some((_, k)) = self.int_k(b) {
+                    self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else {
+                    false
+                }
+            }
             Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
             _ => false,
         }
@@ -3659,5 +4083,85 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    #[test]
+    fn coalesce_raw_stores_merges_out_of_order_16b_struct_writes() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_uav = s.root_uav_handle(0);
+        let k0 = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+        let k16 = s.m.i32(16);
+        let base = s.m.bin(b, Bin::Mul, tid, k16);
+        let shift = s.m.i32(64);
+        let clamp = s.m.i32(0x7fff_ffc0);
+        let undef = s.m.undef(s.t.i32);
+        let mask1 = s.m.i8(1);
+        let four = s.m.i32(4);
+
+        for (off_k, val_k) in [(12u32, 103u32), (4, 101), (0, 100), (8, 102)] {
+            let addr = if off_k == 0 {
+                base
+            } else {
+                let koff = s.m.i32(off_k);
+                s.m.bin(b, Bin::Add, base, koff)
+            };
+            let sum = s.m.bin(b, Bin::Add, addr, shift);
+            let umax = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[addr, sum]);
+            let umin = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[umax, clamp]);
+            let v = s.m.i32(val_k);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, umin, undef, v, undef, undef, undef, mask1, four],
+            );
+        }
+        s.m.terminate(b, Term::Ret);
+        s.m.coalesce_raw_stores();
+        let stores: Vec<_> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &s.m.insts[i as usize].op {
+                Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" => {
+                    Some((s.m.int_k(args[8]), s.m.int_k(args[4]), s.m.int_k(args[5]), s.m.int_k(args[6]), s.m.int_k(args[7])))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0], (Some((8, 15)), Some((32, 100)), Some((32, 101)), Some((32, 102)), Some((32, 103))));
+    }
+
+    #[test]
+    fn aggregate_wave_atomics_rewrites_mode_a_and_mode_b() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_uav = s.root_uav_handle(0);
+        let k0 = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+        let k2 = s.m.i32(2);
+        let off = s.m.bin(b, Bin::Shl, tid, k2);
+        let k1 = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        // Mode A: unused return
+        let _dead = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[h_uav, k0, off, undef, undef, tid]);
+        // Mode B: used return with val == 1
+        let idx = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[h_uav, k0, off, undef, undef, k1]);
+        let four = s.m.i32(4);
+        let mask1 = s.m.i8(1);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, off, undef, idx, undef, undef, undef, mask1, four]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise_stage(ALL, true);
+        let used = s.m.usage();
+        assert!(used.wave_ops);
+        assert!(s.m.funcs.iter().any(|f| f.name == "dx.op.waveAllTrue"));
+        assert!(s.m.funcs.iter().any(|f| f.name == "dx.op.waveIsFirstLane"));
+        assert!(s.m.funcs.iter().any(|f| f.name == "dx.op.wavePrefixOp.i32"));
     }
 }

@@ -300,6 +300,17 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement sends them to the copy queue
+/// at once, ahead of the next submission (`crate::host::heap_early`).
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -482,6 +493,7 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, data: *mut u8, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -953,7 +965,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            if early_due(QUEUED_BYTES.load(Ordering::Relaxed)) {
+                crate::host::heap_early();
+            }
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -2058,6 +2075,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let result = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         if feed.queued.is_empty() {
             return None;
         }

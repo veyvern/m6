@@ -142,6 +142,13 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of a small taken buffer's or buffer object's copy: its slot in a buffer
+    /// shared with other such copies (`crate::wcslots`), at `base`.
+    slot: Option<crate::wcslots::Slot>,
+    /// Where the copy's bytes begin in `buffer`: the slot's place, else 0.
+    /// `gpu` is the slot's already; [`Shadow::offset`] and [`Shadow::offset_in`]
+    /// count from the buffer's first byte.
+    base: u64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1610,18 +1617,22 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(
+                self.slot.as_ref().map_or(self.len.next_multiple_of(1 << 16), crate::wcslots::Slot::width),
+                Ordering::Relaxed,
+            );
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            let size = self.slot.as_ref().map_or(self.len.next_multiple_of(1 << 16), crate::wcslots::Slot::width);
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(size, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -1914,7 +1925,13 @@ impl Shadow {
 
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base + at)
+    }
+
+    /// The copy's byte offset in `self.buffer` (0 unless slotted via `crate::wcslots`).
+    #[inline]
+    pub(crate) fn base(&self) -> u64 {
+        self.base
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -1927,7 +1944,11 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = match &self.slot {
+            Some(slot) => slot.width(),
+            None if self.owned => self.len.next_multiple_of(1 << 16),
+            None => self.len,
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -1993,7 +2014,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2094,7 +2115,9 @@ impl Shadow {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            // A slot's copy: the buffer up to the slot's end, so a view
+            // stays inside it.
+            (self.slot.as_ref().map_or(d.Width, |slot| self.base + slot.width()), d.Flags)
         })
     }
 
@@ -2135,6 +2158,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            slot: None,
+            base: 0,
         }
     }
 
@@ -2189,6 +2214,24 @@ impl Shadow {
             }
             buffer
         });
+        // A small taken buffer with no readback object: a slot of a 4 MiB shared
+        // buffer (`crate::wcslots`) instead of its own 64 KiB buffer.
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let mut slot = None;
+        let pooled = pooled.or_else(|| {
+            if !taken || readback.is_some() || len > crate::wcslots::MOST {
+                return None;
+            }
+            let (s, buffer, _data) = crate::wcslots::take(len, |bytes| {
+                if !crate::cardmem::may_place(bytes) {
+                    return None;
+                }
+                host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)
+            })?;
+            slot = Some(s);
+            Some(buffer)
+        });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2204,15 +2247,21 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
+        if slot.is_none() {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        }
+        let size = slot.as_ref().map_or(size, crate::wcslots::Slot::width);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.slot = slot;
+        shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2221,7 +2270,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2366,12 +2415,32 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        let slotted = if len <= crate::wcslots::MOST {
+            crate::wcslots::take(len, |bytes| {
+                if !crate::cardmem::may_place(bytes) {
+                    return None;
+                }
+                host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)
+            })
+        } else {
+            None
+        };
+        let (buffer, slot) = match slotted {
+            Some((slot, buffer, _data)) => (buffer, Some(slot)),
+            None => {
+                let size = len.next_multiple_of(1 << 16);
+                let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+                (buffer, None)
+            }
+        };
+        let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
+        let size = slot.as_ref().map_or(len.next_multiple_of(1 << 16), crate::wcslots::Slot::width);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.slot = slot;
+        shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -4065,6 +4134,11 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                // Enough waits: to the copy queue now, ahead of the next
+                // submission (`crate::host::heap_early`).
+                if OWNED_BYTES.load(Ordering::Relaxed) >= crate::heapfeed::EARLY_BYTES {
+                    crate::host::heap_early();
+                }
                 return;
             }
             Err(want) => {
@@ -4155,8 +4229,36 @@ fn owned_upload_held(
             }
         }
     }
+    if shadow.readback.is_none() {
+        OWNED_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of the uploads waiting that go up on the copy queue (no
+/// readback object's), since they were last taken.
+static OWNED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Of the uploads waiting, those that go up on the copy queue (no readback
+/// object's, which go on the graphics queue), in the order they were made,
+/// taken by submission `number` ahead of it (`crate::host::heap_early`).
+pub(crate) fn owned_sends_up(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    OWNED_BYTES.store(0, Ordering::Relaxed);
+    if s.sends.is_empty() {
+        return Vec::new();
+    }
+    let (up, rest): (Vec<OwnedSend>, Vec<OwnedSend>) =
+        std::mem::take(&mut s.sends).into_iter().partition(|send| send.copy.readback.is_none());
+    s.sends = rest;
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+    }
+    for send in &up {
+        s.staging.taken(send.arena, number);
+    }
+    up
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4173,6 +4275,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
+    OWNED_BYTES.store(0, Ordering::Relaxed);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);

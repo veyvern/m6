@@ -511,12 +511,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
 }
 
 /// Fast weight-only pass over detached lists (matches [`summary`] weight exactly).
-fn quick_weight_detached(taken: &[crate::list::Detached]) -> u64 {
+/// Includes draw/dispatch ops weight (`ops / 8`) when `with_ops` is true (`taken.len() >= 6`).
+fn quick_weight_detached(taken: &[crate::list::Detached], with_ops: bool) -> u64 {
     use super::Step;
     let mut weight = 0u64;
     for d in taken {
-        let copies = &d.host().deferred().copies;
+        let h = d.host();
+        let copies = &h.deferred().copies;
         weight += 1 + copies.len() as u64;
+        if with_ops {
+            weight += u64::from(h.ops_count() / 8);
+        }
         for step in copies {
             match step {
                 &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
@@ -555,7 +560,8 @@ pub(crate) fn execute_detached(
         return;
     }
     let planning = Instant::now();
-    if quick_weight_detached(&taken) < min_weight() {
+    let with_ops = taken.len() >= 6;
+    if quick_weight_detached(&taken, with_ops) < min_weight() {
         add(SMALL, 1);
         add(PLAN_US, planning.elapsed().as_micros() as u64);
         host.execute_late(taken, order, queue, [0; 2]);
@@ -570,6 +576,9 @@ pub(crate) fn execute_detached(
         .iter()
         .map(|d| {
             let mut s = summary(&[d.host()], Some((&written, &by_copy)));
+            if with_ops {
+                s.weight += u64::from(d.host().ops_count() / 8);
+            }
             s.run |= d.has_setup_sync();
             s
         })

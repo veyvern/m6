@@ -492,9 +492,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     // Read VRAM pressure outside `registry()` lock to preserve lock ordering.
     // Only shorten the idle unmap timeout when strictly over target so normal
     // streaming doesn't churn UpdateTileMappings.
-    let idle_us = idle_us_for(
-        crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() > f.target()),
-    );
+    let (idle_us, max_idle_unmaps) = match crate::cardmem::figures() {
+        Some(f) if f.used > f.budget => (150_000, 48usize),
+        Some(f) if f.used + f.reserve() > f.target() => (idle_us_for(true), 24usize),
+        _ => (idle_us_for(false), 24usize),
+    };
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -519,9 +521,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         // Cap idle unmaps per submission so streaming turns don't trigger a
         // single-frame WDDM UpdateTileMappings stall; remaining idle chunks
         // keep PENDING=true and drain smoothly on the next submission.
-        const MAX_IDLE_UNMAPS_PER_SEND: usize = 24;
         while let Some(&(at, id, c)) = idle.front() {
-            if unmaps.len() >= MAX_IDLE_UNMAPS_PER_SEND || at + idle_us > now {
+            if unmaps.len() >= max_idle_unmaps || at + idle_us > now {
                 break;
             }
             idle.pop_front();

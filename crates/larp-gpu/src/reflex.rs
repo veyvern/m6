@@ -372,21 +372,16 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
 /// allowing one queued frame ahead so copy-queue work can overlap with graphics
 /// work instead of waiting behind the pre-tick sleep.
 fn sleep_enabled() -> bool {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        let raw = std::env::var("LARP_REFLEX_SLEEP").ok()?;
-        let on = parse_sleep_enabled(Some(raw.as_str()));
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
                 "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
             );
         }
-        Some(on)
-    });
-    match env {
-        Some(on) => on,
-        None => !(crate::submitahead::on() && !crate::slfg::live() && crate::dlssfg::asked_count() == 0),
-    }
+        on
+    })
 }
 
 /// The title's update thread is about to run a game tick: the driver's

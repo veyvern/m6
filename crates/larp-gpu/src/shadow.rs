@@ -2224,7 +2224,7 @@ impl Shadow {
                 return None;
             }
             let (s, buffer, _data) = crate::wcslots::take(len, |bytes| {
-                if !crate::cardmem::may_place(bytes) {
+                if crate::cardmem::figures().is_some_and(|f| f.used > f.budget + (128 << 20)) {
                     return None;
                 }
                 host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)
@@ -2417,7 +2417,7 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let slotted = if len <= crate::wcslots::MOST {
             crate::wcslots::take(len, |bytes| {
-                if !crate::cardmem::may_place(bytes) {
+                if crate::cardmem::figures().is_some_and(|f| f.used > f.budget + (128 << 20)) {
                     return None;
                 }
                 host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)

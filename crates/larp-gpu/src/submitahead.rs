@@ -59,12 +59,39 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether `LARP_ASYNC_PRESENT` is active (default on when `LARP_SUBMIT_AHEAD=1`,
+/// opt-out via `LARP_ASYNC_PRESENT=0|off|false`).
+pub(crate) fn async_present_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !on() {
+            return false;
+        }
+        let enabled = match std::env::var("LARP_ASYNC_PRESENT") {
+            Ok(v) => {
+                let v = v.trim();
+                !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+            }
+            Err(_) => true,
+        };
+        if enabled {
+            tracing::info!(
+                "submit ahead (LARP_ASYNC_PRESENT=1): steady presents run in FIFO order on \
+                 larp-submit-ahead (max 1 in flight) without blocking the title thread"
+            );
+        }
+        enabled
+    })
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
+    /// A frame `PresentX` body run in FIFO order behind that frame's submissions.
+    Present(Box<dyn FnOnce() + Send>),
 }
 
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
@@ -72,9 +99,17 @@ struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    presents_pushed: u64,
+    presents_done: u64,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
+static LINE: Mutex<Line> = Mutex::new(Line {
+    queue: VecDeque::new(),
+    pushed: 0,
+    done: 0,
+    presents_pushed: 0,
+    presents_done: 0,
+});
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
@@ -182,6 +217,39 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     push(Work::Call(Box::new(call)));
 }
 
+/// Enqueues a frame `PresentX` behind pending submissions on `larp-submit-ahead`.
+/// Caps in-flight async presents at 1 so the title never runs more than one frame ahead.
+pub(crate) fn push_present(call: impl FnOnce() + Send + 'static) {
+    if !started() {
+        call();
+        return;
+    }
+    let mut line = lock();
+    if line.presents_pushed > line.presents_done {
+        let began = Instant::now();
+        while line.presents_pushed > line.presents_done {
+            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        add(DRAINS + 2 * Drain::Present as usize, 1);
+        add(DRAINS + 2 * Drain::Present as usize + 1, began.elapsed().as_micros() as u64);
+    }
+    if line.queue.len() >= MOST_QUEUED {
+        let began = Instant::now();
+        while line.queue.len() >= MOST_QUEUED {
+            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        add(FULL, 1);
+        add(FULL_US, began.elapsed().as_micros() as u64);
+    }
+    line.queue.push_back((Work::Present(Box::new(call)), Instant::now()));
+    line.pushed += 1;
+    line.presents_pushed += 1;
+    PUSHED.store(line.pushed, SeqCst);
+    STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    drop(line);
+    GIVEN.notify_one();
+}
+
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
@@ -206,10 +274,20 @@ fn wait_all(why: Drain) {
     add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
 }
 
-fn run(work: Work) {
+fn run(work: Work) -> bool {
     match work {
-        Work::Lists(ahead) => ahead.run(),
-        Work::Call(call) => call(),
+        Work::Lists(ahead) => {
+            ahead.run();
+            false
+        }
+        Work::Call(call) => {
+            call();
+            false
+        }
+        Work::Present(call) => {
+            call();
+            true
+        }
     }
 }
 
@@ -240,15 +318,21 @@ fn worker() {
             add(LATE, 1);
         }
         let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
-            // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
-            std::process::abort();
-        }
+        let is_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))) {
+            Ok(p) => p,
+            Err(_) => {
+                // Mirror the title-thread FFI boundary where unwinding is impossible.
+                tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
+                std::process::abort();
+            }
+        };
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
             line.done += 1;
+            if is_present {
+                line.presents_done += 1;
+            }
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
@@ -329,5 +413,46 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    /// Async presents preserve strict FIFO order with surrounding calls and cap in-flight presents at 1.
+    #[test]
+    fn async_present_preserves_fifo_and_caps_inflight_at_one() {
+        use super::push_present;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let p1_done = Arc::new(AtomicBool::new(false));
+        {
+            let log = Arc::clone(&log);
+            push(Work::Call(Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                log.lock().unwrap().push("c1");
+            })));
+        }
+        {
+            let log = Arc::clone(&log);
+            let p1_done = Arc::clone(&p1_done);
+            push_present(move || {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                log.lock().unwrap().push("p1");
+                p1_done.store(true, Ordering::SeqCst);
+            });
+        }
+        {
+            let log = Arc::clone(&log);
+            push(Work::Call(Box::new(move || {
+                log.lock().unwrap().push("c2");
+            })));
+        }
+        // Second present must wait until p1 has completed before enqueuing p2.
+        {
+            let log = Arc::clone(&log);
+            push_present(move || {
+                log.lock().unwrap().push("p2");
+            });
+        }
+        assert!(p1_done.load(Ordering::SeqCst), "second push_present must wait for first present");
+        wait_all(Drain::Present);
+        assert_eq!(*log.lock().unwrap(), vec!["c1", "p1", "c2", "p2"]);
     }
 }

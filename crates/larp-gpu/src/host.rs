@@ -17928,6 +17928,11 @@ fn title_window() -> Option<HWND> {
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
+/// True once a swap chain has been created and is still alive (lock-free).
+pub(crate) fn has_presenter() -> bool {
+    SHOWN_IN.load(Ordering::Acquire) != 0
+}
+
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.

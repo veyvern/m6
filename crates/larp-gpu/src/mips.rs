@@ -506,10 +506,29 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static PENDING_SENT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static HAS_PENDING_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn drain_sent_locked(m: &mut Mips) {
+    if !HAS_PENDING_SENT.swap(false, std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let handles = std::mem::take(&mut *PENDING_SENT.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in handles {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
+        }
+    }
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    drain_sent_locked(m);
+    f(m)
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -2260,19 +2279,47 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+/// The drain sent the uploads queued ahead of `handles`' exchanges
+/// (`Host::mips_send`, after its list is on the graphics queue): never blocks
+/// the submission thread if `MIPS` is held by streaming/detile workers.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    match MIPS.try_lock() {
+        Ok(mut g) => {
+            let m = g.get_or_insert_with(Mips::default);
+            drain_sent_locked(m);
+            for &handle in handles {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.unsent = None;
+                    l.sent = true;
+                }
+            }
         }
-    });
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut g = e.into_inner();
+            let m = g.get_or_insert_with(Mips::default);
+            drain_sent_locked(m);
+            for &handle in handles {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.unsent = None;
+                    l.sent = true;
+                }
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            PENDING_SENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(handles);
+            HAS_PENDING_SENT.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle

@@ -266,6 +266,19 @@ impl Buffer {
         Self::whole(resource, sync, access)
     }
 
+    /// Scoped buffer-copy barriers for card/shadow buffers: excludes color/depth
+    /// ROP and resolve stages while preserving all shading, index, indirect,
+    /// clear-UAV, copy, and RTAS build stages.
+    const BUFFER_COPY_SYNC: u32 = SYNC_ALL_SHADING | 0x4 | SYNC_EXECUTE_INDIRECT | 0x8000 | SYNC_COPY | 0x80_0000;
+
+    pub(crate) fn copy_before_scoped(resource: &ID3D12Resource, access_after: u32) -> Self {
+        Self::whole(resource, [Self::BUFFER_COPY_SYNC, SYNC_COPY], [ACCESS_COMMON, access_after])
+    }
+
+    pub(crate) fn copy_after_scoped(resource: &ID3D12Resource, access_before: u32) -> Self {
+        Self::whole(resource, [SYNC_COPY, Self::BUFFER_COPY_SYNC], [access_before, ACCESS_COMMON])
+    }
+
     pub(crate) fn shader_uav_to_compute_srv(resource: &ID3D12Resource) -> Self {
         Self::whole(resource, [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE])
     }

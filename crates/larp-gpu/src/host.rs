@@ -9058,9 +9058,6 @@ impl Host {
             // the handle's entry: it is the entry from here on, before the
             // handle's slots are made again below.
             crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
@@ -9068,6 +9065,10 @@ impl Host {
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`), without blocking
+        // the submission thread when `MIPS` is contended.
+        crate::mips::sent_batch(&handles);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
@@ -18586,9 +18587,9 @@ pub(crate) fn buffer_copy_barriers<'a>(
 ) -> Vec<crate::barriers::Buffer> {
     deduplicated_buffers(resources, |res| {
         if before {
-            crate::barriers::Buffer::copy_before(res, access)
+            crate::barriers::Buffer::copy_before_scoped(res, access)
         } else {
-            crate::barriers::Buffer::copy_after(res, access)
+            crate::barriers::Buffer::copy_after_scoped(res, access)
         }
     })
 }

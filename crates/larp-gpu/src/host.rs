@@ -3216,7 +3216,7 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            Type: crate::queues::compute_type(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3430,6 +3430,8 @@ pub(crate) struct HostList {
     has_barrier: std::sync::atomic::AtomicBool,
     /// Number of draw/dispatch binds recorded on this list (for `sendprep` weight).
     ops: std::sync::atomic::AtomicU32,
+    /// True when this list runs on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`LARP_ASYNC_COMPUTE=1`).
+    pub(crate) compute: bool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -3475,6 +3477,10 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// True once `card_budget` was zeroed at the close of a prior submitted recording.
+    card_budget_primed: std::sync::atomic::AtomicBool,
+    /// True when the current recording zeroed `card_budget` at close (promoted to `card_budget_primed` on submit).
+    card_budget_zero_at_close: std::sync::atomic::AtomicBool,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -5103,6 +5109,8 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Current state of `card_budget` in this recording: `0` = `COMMON`, `1` = `UNORDERED_ACCESS`.
+    budget_state: u8,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -5160,6 +5168,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_state,
             indirect_used,
             open_uses,
             at_close,
@@ -5187,6 +5196,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_state = 0;
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -8060,24 +8070,30 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.counted_list(true, false)
+    }
+
+    /// A new list for the title's graphics (`compute == false`) or compute (`compute == true`) queue.
+    #[track_caller]
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(true, compute)
     }
 
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.counted_list(false, false)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -8137,20 +8153,22 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude or list behind,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list_for(&self, compute: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(crate::queues::allocator_kind(compute))
     }
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
+        let kind = crate::queues::allocator_kind(compute);
+        let is_compute = kind == crate::allocators::COMPUTE;
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -8169,6 +8187,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
             ops: std::sync::atomic::AtomicU32::new(0),
+                compute: is_compute,
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -8181,6 +8200,8 @@ impl Host {
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+                card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -11582,6 +11603,7 @@ impl Host {
                     list.finish_pending_close();
                 }
                 lists.push(list.list.cast().ok());
+                list.card_budget_submitted();
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -12492,7 +12514,8 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let kind = crate::queues::allocator_kind(self.compute);
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
@@ -12893,7 +12916,7 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_for(self.compute))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -13424,7 +13447,7 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn open_behind(&self) -> Option<SubmissionTail<'_>> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list_for(self.compute))).as_ref()?;
         if let Err(e) = self.open_side(LEASE_BEHIND, list) {
             fail(format_args!("a host list of texture copies back did not open ({e})"));
         }
@@ -13636,11 +13659,29 @@ impl HostList {
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                if crate::bubbles::zero_at_begin(
+                    crate::bubbles::budget_zero_at_close(),
+                    self.card_budget_primed.load(Ordering::Relaxed),
+                ) {
+                    self.zero_card_budget(card);
+                    self.deferred().budget_state = 1;
+                }
             }
         }
         // SAFETY: a live buffer.
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// Marks that an indirect clamp `Dispatch` promoted a primed `COMMON`
+    /// `card_budget` buffer to `UNORDERED_ACCESS`.
+    pub(crate) fn budget_charged(&self) {
+        self.deferred().budget_state = 1;
+    }
+
+    /// Promotes `card_budget_zero_at_close` to `card_budget_primed` once submitted.
+    fn card_budget_submitted(&self) {
+        self.card_budget_primed
+            .store(self.card_budget_zero_at_close.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -13690,7 +13731,11 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        let (budget_zeroed, budget_state) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_state)
+        };
+        if !budget_zeroed {
             return;
         }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
@@ -13698,6 +13743,12 @@ impl HostList {
         else {
             return;
         };
+        if budget_state == 0 {
+            let primed = self.card_budget_primed.load(Ordering::Relaxed);
+            self.card_budget_zero_at_close
+                .store(crate::bubbles::budget_zero_at_close() && primed, Ordering::Relaxed);
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13708,11 +13759,33 @@ impl HostList {
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if crate::bubbles::budget_zero_at_close()
+                && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>()
+            {
+                let at = card.GetGPUVirtualAddress();
+                let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| {
+                    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + offset, Value: 0 }
+                });
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                self.card_budget_zero_at_close.store(true, Ordering::Relaxed);
+            } else {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                self.card_budget_zero_at_close.store(false, Ordering::Relaxed);
+            }
         }
     }
 
@@ -20017,6 +20090,7 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             ops: std::sync::atomic::AtomicU32::new(0),
+            compute: false,
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -20029,6 +20103,8 @@ pub(crate) mod pix_test_support {
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
+            card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+            card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),

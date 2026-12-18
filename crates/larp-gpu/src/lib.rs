@@ -26,6 +26,7 @@ mod keptagain;
 mod card_pool;
 mod texheap;
 mod barriers;
+mod bubbles;
 mod byteviews;
 mod pix;
 mod made;

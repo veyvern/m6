@@ -4073,6 +4073,7 @@ impl<'a> Lower<'a> {
                 && b == pred_b
                 && let Some(mesh) = self.s.mesh
             {
+                self.s.m.exact_mesh_counts = true;
                 self.emit_mesh_exact_counts(mesh, val_v, val_p);
             }
             self.mask_ok = self.mask_data == MaskData::Console;
@@ -5547,7 +5548,9 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let sel = self.s.m.select(c, z, zero, m);
+        self.s.m.mark_legacy_mul_guard(sel);
+        sel
     }
 
     // ---- lane booleans ----
@@ -13062,7 +13065,21 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if super::interphigh::interp_high_half() == super::interphigh::InterpHigh::Live
+                        && let Fields::Valu(v) = &inst.fields
+                    {
+                        if v.omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod & 3)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                        let lo = to_f16(self, f);
+                        return self.write_half(inst, lo, None);
+                    }
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {

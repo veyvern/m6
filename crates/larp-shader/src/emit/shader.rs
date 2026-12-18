@@ -801,8 +801,61 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.set_pixel(self.pixel);
             let is_compute = self.threads.is_some() && self.mesh.is_none();
             self.m.optimise_stage(passes, is_compute);
+            let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::FOLD != 0
+                && super::mesh_guard_merge()
+                && self.m.merge_mesh_guards()
+                && cleanup != 0
+            {
+                self.m.optimise_stage(cleanup, false);
+            }
+            let mesh_folded = if passes & super::bitcode::opt::FOLD != 0
+                && super::w14_mesh_workgroup_fold_enabled()
+                && let Some(mesh) = self.mesh
+                && mesh.topology == 2
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && !self.wave_size.is_some_and(|w| w != 32)
+                && let Some([threads, 1, 1]) = self.threads
+                && threads > 32
+                && threads % 32 == 0
+                && threads <= 128
+            {
+                let fold_passes = threads / 32;
+                if self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32).is_some() {
+                    if super::mesh_fold_dyn() {
+                        let post = passes
+                            & (super::bitcode::opt::FOLD
+                                | super::bitcode::opt::DEAD
+                                | super::bitcode::opt::LOADS);
+                        if post != 0 {
+                            self.m.optimise_stage(post, false);
+                        }
+                    }
+                    self.threads = Some([32, 1, 1]);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if self.m.exact_mesh_counts
+                && !mesh_folded
+                && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+                && passes & super::bitcode::opt::FOLD != 0
+                && self.threads == Some([128, 1, 1])
+                && self.lds_dwords == 0
+                && super::mesh_early_counts()
+                && self.m.early_mesh_counts()
+                && cleanup != 0
+            {
+                self.m.optimise_stage(cleanup, false);
+            }
             let used = self.m.usage();
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;

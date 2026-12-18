@@ -108,6 +108,7 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+pub(crate) mod interphigh;
 mod lower;
 mod made;
 mod own_bits;
@@ -115,6 +116,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tile_balance;
 pub mod validator;
 mod wave;
 
@@ -394,13 +396,33 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
+pub(crate) fn mesh_fold_dyn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_FOLD_DYN").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_GUARD_MERGE").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn w14_mesh_workgroup_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_WORKGROUP_FOLD").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn mesh_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EARLY_COUNTS").is_none_or(|v| v != "0"))
+}
+
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -411,7 +433,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    tile_balance::apply(c.raw, &mut native);
+    Ok(native)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the

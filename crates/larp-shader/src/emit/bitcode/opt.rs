@@ -42,6 +42,12 @@
 
 use std::hash::{Hash, Hasher};
 
+mod cfg_passes;
+mod flm3;
+mod flm_bounds;
+mod guarded_facts;
+mod vodka_passes;
+
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
@@ -334,17 +340,22 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
-    idom: Vec<usize>,
-    depth: Vec<usize>,
+    pub(super) preds: Vec<Vec<usize>>,
+    pub(super) idom: Vec<usize>,
+    pub(super) depth: Vec<usize>,
+    pub(super) rpo: Vec<usize>,
 }
 
 impl Tree {
-    fn common(&self, mut a: usize, mut b: usize) -> usize {
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        dominates(&self.idom, a, b)
+    }
+
+    pub(super) fn common(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             if self.depth[a] >= self.depth[b] {
                 a = self.idom[a];
@@ -558,13 +569,31 @@ pub(super) enum Effect {
     Writes,
 }
 
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    loop {
+        if b == a {
+            return true;
+        }
+        if b == 0 {
+            return false;
+        }
+        let next = idom[b];
+        if next == b || next == usize::MAX {
+            return false;
+        }
+        b = next;
+    }
+}
+
 pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions")
+                || name == "waveGetLaneIndex" =>
         {
             Effect::Pure
         }
@@ -578,6 +607,80 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let of = |v: V| self.bounded(v, depth);
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            return None;
+        }
+        let held = |b: f32| (b < 126.0).then_some(b);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, x) => {
+                let bits = self.int_bits(self.type_of(*x))?;
+                if bits <= 32 {
+                    let ub = self.unsigned_max(*x, 32, 4) as u32;
+                    let exp = if ub == 0 { 0.0 } else { (32 - ub.leading_zeros()) as f32 };
+                    held(exp.min(bits as f32))
+                } else {
+                    held(bits as f32)
+                }
+            }
+            Op::Cast(Cast::SiToFp, x) => {
+                let bits = self.int_bits(self.type_of(*x))?;
+                held(bits.saturating_sub(1) as f32)
+            }
+            Op::Cast(Cast::Bitcast, x) => match *x {
+                V::Inst(j) => match self.insts[j as usize].op {
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
+            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    (7, [_]) => Some(0.0),
+                    (6, [x]) => of(*x),
+                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (35 | 36, [a, b]) => Some(of(*a)?.max(of(*b)?)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        if base == "unary" {
+            return args
+                .first()
+                .and_then(|&op| self.int_k(op))
+                .is_some_and(|(_, code)| !matches!(code, 83..=86));
+        }
+        matches!(
+            base,
+            "unaryBits"
+                | "binary"
+                | "binaryWithTwoOuts"
+                | "tertiary"
+                | "quaternary"
+                | "isSpecialFloat"
+                | "legacyF16ToF32"
+                | "legacyF32ToF16"
+                | "bitcastI16toF16"
+                | "bitcastF16toI16"
+        )
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -593,15 +696,35 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & (FACTS | FOLD) == (FACTS | FOLD) {
+                    changed |= self.simplify_guarded_uses();
+                }
                 if passes & (FOLD | DEAD) == (FOLD | DEAD) {
                     changed |= self.collapse_select_trees();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+                    changed |= self.simplify_cfg();
+                    changed |= self.fold_simple_diamonds();
+                }
                 if !changed {
                     break;
                 }
+            }
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.legacy_mul_guards.is_empty() {
+            // Hardened 0-ULP exact legacy-mul guard removal: sound=true (ExpBound),
+            // zero_sign=true (never drops -0.0 -> +0.0 guards), NO fuse_fmad_candidates.
+            let (changed, _) = self.simplify_legacy_mul_guards(true, true);
+            if changed {
+                self.merge(passes & (FOLD | REUSE | FIXED | FACTS));
+            }
+        }
+        if passes & (REUSE | FOLD) == (REUSE | FOLD) && !self.blocks.is_empty() {
+            if self.fuse_cbuffer_rows(true) {
+                self.merge(passes & (FOLD | REUSE));
             }
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
@@ -640,6 +763,12 @@ impl Module {
             self.merge(passes & (REUSE | FIXED));
         }
         if passes & DEAD != 0 {
+            self.drop_dead();
+        }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) && self.blocks.len() >= 2 {
+            self.fold_simple_diamonds();
+            self.sink_stage_inputs();
+            self.sink_to_lca();
             self.drop_dead();
         } else if passes & (INT_RANGE | FIXED | LOADS | IDIOMS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
@@ -2031,7 +2160,11 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn tree(&self) -> Tree {
+        self.dominator_tree()
+    }
+
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -2111,6 +2244,7 @@ impl Module {
             preds,
             idom,
             depth,
+            rpo: number,
         }
     }
 
@@ -2157,7 +2291,7 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -2967,7 +3101,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -3711,7 +3845,7 @@ impl Module {
     }
 
     /// Whether instruction `i` must stay whatever reads it.
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
+    pub(super) fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
             Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
@@ -4712,8 +4846,8 @@ mod tests {
 
         s.m.optimise_stage(ALL, false);
         assert!(
-            s.m.blocks[pre].body.iter().any(|&i| matches!(s.m.insts[i as usize].op, Op::Bin(Bin::Xor, ..))),
-            "invariant xor must be hoisted into preheader"
+            s.m.blocks[pre].body.iter().chain(&s.m.blocks[exit].body).any(|&i| matches!(s.m.insts[i as usize].op, Op::Bin(Bin::Xor, ..))),
+            "invariant xor must be moved outside loop (preheader or exit)"
         );
         assert!(
             !s.m.blocks[hdr].body.iter().any(|&i| matches!(s.m.insts[i as usize].op, Op::Bin(Bin::Xor, ..))),

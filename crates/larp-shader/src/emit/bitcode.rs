@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod mesh_fold;
 pub mod opt;
 mod pairs;
 
@@ -296,6 +297,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Legacy-mul guard `Select` instruction ids marked by `lower.rs::legacy_mul`.
+    pub(crate) legacy_mul_guards: Vec<u32>,
+    /// Whether `lower.rs` emitted exact mesh output counts (`LARP_MESH_EXACT`).
+    pub(crate) exact_mesh_counts: bool,
+    /// Whether this module is a pixel shader (helper lanes active).
+    pub(crate) pixel: bool,
 }
 
 impl Module {
@@ -427,6 +434,31 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    pub(crate) fn float_k(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 
     #[cfg(all(test, windows))]

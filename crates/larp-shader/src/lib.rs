@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub(crate) mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -48,11 +49,18 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/cfg_passes.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/opt/vodka_passes.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
@@ -60,6 +68,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/perm.rs"),
@@ -72,6 +81,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tile_balance.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),

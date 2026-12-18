@@ -890,20 +890,18 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-const REFUSAL_YIELD_THRESHOLD: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefusalBackoff {
     Spin,
     Yield,
-    Sleep(std::time::Duration),
 }
 
 fn refusal_backoff(streak: u32) -> RefusalBackoff {
-    match streak {
-        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
-        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
-        _ => RefusalBackoff::Sleep(std::time::Duration::from_millis(1)),
+    if streak <= REFUSAL_SPIN_THRESHOLD {
+        RefusalBackoff::Spin
+    } else {
+        RefusalBackoff::Yield
     }
 }
 
@@ -953,15 +951,14 @@ fn note_refusal(epoch: u64) -> u32 {
 }
 
 /// Bounded backoff on consecutive pager refusals, called AFTER releasing all locks.
-/// Short bursts spin at full speed; sustained 6 GB budget pressure yields then sleeps 1 ms.
+/// Short bursts spin at full speed; sustained pressure yields without ever sleeping
+/// (sleeping inside `alloc_map` causes multi-second freezes on Windows during fast driving).
 fn backoff_refusal() {
     if !pager_backoff_on() {
         return;
     }
-    match refusal_backoff(note_refusal(FREE_EPOCH.load(std::sync::atomic::Ordering::Acquire))) {
-        RefusalBackoff::Spin => {}
-        RefusalBackoff::Yield => std::thread::yield_now(),
-        RefusalBackoff::Sleep(d) => std::thread::sleep(d),
+    if refusal_backoff(note_refusal(FREE_EPOCH.load(std::sync::atomic::Ordering::Acquire))) == RefusalBackoff::Yield {
+        std::thread::yield_now();
     }
 }
 

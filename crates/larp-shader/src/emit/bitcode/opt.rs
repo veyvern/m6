@@ -764,6 +764,9 @@ impl Module {
             self.coalesce_raw_reads();
             self.optimize_raw_loads_and_alignment(passes);
             self.coalesce_raw_stores();
+            if self.sink_t253_shifts() != 0 && passes & DEAD != 0 {
+                self.drop_dead();
+            }
         }
         if compute && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.aggregate_wave_atomics();
@@ -3636,6 +3639,11 @@ impl Module {
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        // `i1` boolean bitwise ops (`And`/`Or`/`Xor`) kept block-local (`LARP_CSE_LOCAL_BOOLS`,
+        // default ON, Vodka PR #4113) so Wave32 does not carry lane-mask predicates across blocks.
+        let cse_local_bools = !std::env::var("LARP_CSE_LOCAL_BOOLS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let mut local_bools = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
@@ -3682,6 +3690,7 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            local_bools.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -3755,25 +3764,43 @@ impl Module {
                     uniform[i as usize] = self.uniform_inst(i, uniform, immutable_reads);
                 }
                 let class = self.class(&effects, i);
-                let unchanging = match class {
-                    Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed.as_ref().is_some_and(|(every, ff)| {
-                        let every_here = *every
-                            || (!after_buf_write[b]
-                                && first_buf_write[b].is_none_or(|w| pos < w));
-                        self.fixed_read(i, every_here, ff)
-                    }),
-                    _ => false,
-                };
-                if unchanging {
-                    match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
-                            repl[i as usize] = Some(first);
-                            changed = true;
-                            continue;
+                let is_local_bool = cse_local_bools
+                    && class == Effect::Pure
+                    && matches!(
+                        self.insts[i as usize].op,
+                        Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _)
+                    )
+                    && self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Int(1);
+                if is_local_bool {
+                    if passes & REUSE != 0
+                        && let Lookup::Hit(first) =
+                            local_bools.get_or_insert(&self.insts, &self.types, i)
+                    {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                } else {
+                    let unchanging = match class {
+                        Effect::Pure => passes & REUSE != 0,
+                        Effect::Reads => fixed.as_ref().is_some_and(|(every, ff)| {
+                            let every_here = *every
+                                || (!after_buf_write[b]
+                                    && first_buf_write[b].is_none_or(|w| pos < w));
+                            self.fixed_read(i, every_here, ff)
+                        }),
+                        _ => false,
+                    };
+                    if unchanging {
+                        match known.get_or_insert(&self.insts, &self.types, i) {
+                            Lookup::Hit(first) => {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                            Lookup::Unkeyable => {}
                         }
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
-                        Lookup::Unkeyable => {}
                     }
                 }
                 // Reads of memory, and wave operations (the same lanes run
@@ -3880,7 +3907,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    pub(super) fn drop_dead(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];

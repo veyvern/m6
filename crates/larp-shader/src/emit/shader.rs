@@ -802,8 +802,18 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.set_pixel(self.pixel);
+            if passes & super::bitcode::opt::LOADS != 0 {
+                self.m.join_table_words();
+            }
             let is_compute = self.threads.is_some() && self.mesh.is_none();
             self.m.optimise_stage(passes, is_compute);
+            if is_compute && !self.pixel && self.lds_dwords > 0 {
+                let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+                self.lds_dwords = new_lds;
+                if new_lds == 0 {
+                    self.lds = None;
+                }
+            }
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
             if self.mesh.is_some()
                 && passes & super::bitcode::opt::FOLD != 0

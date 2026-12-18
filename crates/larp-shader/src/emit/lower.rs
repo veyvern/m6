@@ -10441,17 +10441,22 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
-        let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
-        addr = self.s.m.bin(c, Bin::Add, addr, k);
+        let base_addr = self.i32_of(base)?;
+        let displacement = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let k = self.s.m.i32(displacement);
+        let mut addr = self.s.m.bin(c, Bin::Add, base_addr, k);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler))
+        let slot = self.heap_slot(root, addr, sampler);
+        if root == RootType::Table
+            && !sampler
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+        {
+            self.s.m.note_table_word(c, base_addr, displacement, slot);
+        }
+        Ok(slot)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root

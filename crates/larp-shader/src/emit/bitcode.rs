@@ -13,6 +13,7 @@ mod mesh_fold;
 pub mod opt;
 mod pairs;
 mod reuse;
+mod structural;
 mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup

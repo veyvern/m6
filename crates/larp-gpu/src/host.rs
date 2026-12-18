@@ -17490,6 +17490,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        reflex_frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -17540,6 +17541,11 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Strict DXGI gate: ensure any prior offloaded `swap_chain.Present` has
+        // returned before checking `window_alive`, `ResizeBuffers`, or
+        // `GetCurrentBackBufferIndex`. In steady state the prior present
+        // finished ~40 ms ago, so this wait is ~0 ms.
+        wait_present_thread();
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -17610,6 +17616,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            crate::reflex::present_end(reflex_frame);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -17725,6 +17732,26 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            if crate::submitahead::async_present_on() && !streamline && !read_now && slot.is_some() {
+                let swap_chain = SendSwapChain(p.swap_chain.clone());
+                let flags = present_flags();
+                p.meter.frame(p.hwnd);
+                drop(presenter);
+                send_to_present_thread(move || {
+                    let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
+                    let called = std::time::Instant::now();
+                    // SAFETY: DXGI 1.2+ FLIP_DISCARD Present is free-threaded;
+                    // `wait_present_thread()` serializes it before the next
+                    // `GetCurrentBackBufferIndex` / `ResizeBuffers` / teardown.
+                    let hr = swap_chain.0.Present(0, flags);
+                    presented(hr);
+                    crate::reflex::present_end(reflex_frame);
+                    if flown != 0 {
+                        present_ahead(flown, air, called.elapsed());
+                    }
+                });
+                return Some(false);
+            }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -17735,6 +17762,7 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                crate::reflex::present_end(reflex_frame);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -17928,6 +17956,75 @@ fn title_window() -> Option<HWND> {
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
+/// `IDXGISwapChain3` wrapper for offloading `Present(0, flags)` to `larp-present`.
+/// SAFETY: DXGI 1.2+ `FLIP_DISCARD` `Present` is free-threaded, and
+/// `wait_present_thread()` strictly serializes completion before any subsequent
+/// `GetCurrentBackBufferIndex`, `ResizeBuffers`, or swapchain teardown.
+struct SendSwapChain(IDXGISwapChain3);
+unsafe impl Send for SendSwapChain {}
+
+struct PresentSlot {
+    pending: Option<Box<dyn FnOnce() + Send>>,
+    busy: bool,
+}
+
+static PRESENT_SLOT: std::sync::Mutex<PresentSlot> =
+    std::sync::Mutex::new(PresentSlot { pending: None, busy: false });
+static PRESENT_GIVEN: std::sync::Condvar = std::sync::Condvar::new();
+static PRESENT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn start_present_thread() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        match std::thread::Builder::new().name("larp-present".into()).spawn(|| {
+            loop {
+                let job = {
+                    let mut slot = PRESENT_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+                    while slot.pending.is_none() {
+                        slot = PRESENT_GIVEN.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    }
+                    slot.pending.take().unwrap()
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    tracing::error!("larp-present: offloaded swap chain Present panicked; aborting");
+                    std::process::abort();
+                }
+                let mut slot = PRESENT_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+                slot.busy = false;
+                PRESENT_DONE.notify_all();
+            }
+        }) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "larp-present: failed to spawn worker; running Present inline");
+                false
+            }
+        }
+    })
+}
+
+fn wait_present_thread() {
+    let mut slot = PRESENT_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    while slot.busy || slot.pending.is_some() {
+        slot = PRESENT_DONE.wait(slot).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn send_to_present_thread(job: impl FnOnce() + Send + 'static) {
+    if !start_present_thread() {
+        job();
+        return;
+    }
+    let mut slot = PRESENT_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    while slot.busy || slot.pending.is_some() {
+        slot = PRESENT_DONE.wait(slot).unwrap_or_else(|e| e.into_inner());
+    }
+    slot.pending = Some(Box::new(job));
+    slot.busy = true;
+    drop(slot);
+    PRESENT_GIVEN.notify_one();
+}
+
 /// True once a swap chain has been created and is still alive (lock-free).
 pub(crate) fn has_presenter() -> bool {
     SHOWN_IN.load(Ordering::Acquire) != 0
@@ -20369,5 +20466,18 @@ mod layouts_for_read_copy_tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
         count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         assert!(super::try_reserve_pending_close(&count, 2));
+    }
+
+    #[test]
+    fn present_thread_runs_async_and_wait_serializes() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        super::send_to_present_thread(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            flag.store(true, Ordering::SeqCst);
+        });
+        super::wait_present_thread();
+        assert!(done.load(Ordering::SeqCst), "wait_present_thread must wait until Present finishes");
     }
 }

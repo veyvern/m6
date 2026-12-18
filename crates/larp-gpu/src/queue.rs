@@ -1385,8 +1385,10 @@ extern "system" fn present(
                 tracing::debug!(frame, resource = ?(resource_addr as This), layouts = ?texture.layouts(), "present: a captured frame's picture");
             }
             let reflex = crate::reflex::present_begin();
-            let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_end(reflex);
+            let shown = host.present(&texture, &over, frame, reflex);
+            if shown.is_none() {
+                crate::reflex::present_end(reflex);
+            }
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource_addr as This, shown);
             #[cfg(not(feature = "diagnostics"))]

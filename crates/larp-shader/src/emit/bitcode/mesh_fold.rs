@@ -578,10 +578,21 @@ use crate::det::HashMap;
                 return None;
             }
             if !u_all.contains(&ob) {
-                // Must be pure, non-phi, non-wave so hoisting to cut_blk is unconditionally safe.
-                if matches!(self.insts[i as usize].op, Op::Phi(_))
-                    || wave_insts.contains(&i)
-                    || self.class(&effects, i) != opt::Effect::Pure
+                // Allow wave-uniform `waveReadLaneFirst` (e.g. from `emit_mesh_exact_counts`)
+                // alongside pure non-phi ops: `cut_blk` is uniform with all 32 lanes active,
+                // and `tid_tainted[i]` was already ruled out above.
+                let is_uniform_rlf = matches!(
+                    &self.insts[i as usize].op,
+                    Op::Call(f, args)
+                        if args.len() == 2
+                            && self.funcs[*f as usize]
+                                .name
+                                .starts_with("dx.op.waveReadLaneFirst")
+                );
+                if !is_uniform_rlf
+                    && (matches!(self.insts[i as usize].op, Op::Phi(_))
+                        || wave_insts.contains(&i)
+                        || self.class(&effects, i) != opt::Effect::Pure)
                 {
                     return None;
                 }

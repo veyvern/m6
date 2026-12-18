@@ -289,6 +289,7 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
+    crate::detile_gpu::trim_idle();
     if !crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()) {
         return;
     }

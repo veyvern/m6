@@ -18587,9 +18587,9 @@ pub(crate) fn buffer_copy_barriers<'a>(
 ) -> Vec<crate::barriers::Buffer> {
     deduplicated_buffers(resources, |res| {
         if before {
-            crate::barriers::Buffer::copy_before_scoped(res, access)
+            crate::barriers::Buffer::copy_before(res, access)
         } else {
-            crate::barriers::Buffer::copy_after_scoped(res, access)
+            crate::barriers::Buffer::copy_after(res, access)
         }
     })
 }

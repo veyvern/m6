@@ -57,8 +57,15 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// committed, as before). On tight cards (`< 10 GiB` dedicated VRAM), card
+/// buffer heaps shrink from 128 MiB to 32 MiB (`SMALL_CARD_HEAP`) and streamed
+/// geometry tiles live in dedicated 16 MiB heaps (`CardGeometryTiles`) so
+/// transient frame buffers empty and return VRAM sooner (Vodka `7132b81`).
 const HEAP: u64 = 128 << 20;
+const SMALL_CARD_HEAP: u64 = 32 << 20;
+const SMALL_HOST_HEAP: u64 = 64 << 20;
+const GEOMETRY_TILE_HEAP: u64 = 32 << 20;
+const GEOMETRY_TILE_HEAP_TIGHT: u64 = 16 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -78,17 +85,41 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Streamed geometry sparse chunks kept apart from transient frame heaps.
+    CardGeometryTiles = 4,
 }
 
+const KINDS: usize = 5;
+
 impl Kind {
+    /// Whether its heaps are in the card's own memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardGeometryTiles)
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+}
+
+fn heap_size_for(kind: Kind, dedicated_vram: u64) -> u64 {
+    let tight = crate::texheap::compacting_card(dedicated_vram);
+    match kind {
+        Kind::Card => if tight { SMALL_CARD_HEAP } else { HEAP },
+        Kind::CardGeometryTiles => if tight { GEOMETRY_TILE_HEAP_TIGHT } else { GEOMETRY_TILE_HEAP },
+        Kind::Upload | Kind::ReadBack | Kind::Shared => if tight { SMALL_HOST_HEAP } else { HEAP },
+    }
+}
+
+fn heap_size(kind: Kind) -> u64 {
+    heap_size_for(kind, crate::texheap::card_vram().unwrap_or(0))
 }
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Byte size of this heap (varies by `Kind` and adapter VRAM).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -99,7 +130,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -113,7 +144,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -124,7 +156,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -171,10 +203,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let size = heap_size(kind).max(len);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardGeometryTiles => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -199,19 +234,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -237,8 +272,9 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    let is_card = kind == Kind::Card as usize || kind == Kind::CardGeometryTiles as usize;
     // Check VRAM pressure outside `pools()` to preserve lock ordering.
-    let release_empty_card = kind == Kind::Card as usize
+    let release_empty_card = is_card
         && crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
     let released = {
         let mut pools = pools();
@@ -258,7 +294,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let is_empty = h.empty();
-        if is_empty && kind == Kind::Card as usize {
+        if is_empty && is_card {
             h.empty_since = Some(crate::host::now_ms());
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -269,13 +305,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    release_heap(kind == Kind::Card as usize, released);
+    release_heap(is_card, released);
 }
 
 fn release_heap(is_card: bool, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -294,15 +330,23 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    let mut released = Vec::new();
+    {
         let mut pools = pools();
-        pools[Kind::Card as usize]
-            .heaps
-            .iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release_heap(true, released);
+        for kind in [Kind::Card, Kind::CardGeometryTiles] {
+            if let Some(h) = pools[kind as usize]
+                .heaps
+                .iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .and_then(Option::take)
+            {
+                released.push(h);
+            }
+        }
+    }
+    for h in released {
+        release_heap(true, Some(h));
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -511,7 +555,22 @@ fn should_release_empty_heap(is_empty: bool, release_empty_card: bool, other_emp
 
 #[cfg(test)]
 mod tests {
-    use super::{SPARE_IDLE_MS, should_release_empty_heap, spare_idle};
+    use super::{
+        GEOMETRY_TILE_HEAP, GEOMETRY_TILE_HEAP_TIGHT, HEAP, Kind, SMALL_CARD_HEAP, SMALL_HOST_HEAP,
+        SPARE_IDLE_MS, heap_size_for, should_release_empty_heap, spare_idle,
+    };
+
+    #[test]
+    fn tight_vram_cards_use_32m_card_and_16m_geometry_heaps() {
+        let rtx4050 = 6141 << 20;
+        assert_eq!(heap_size_for(Kind::Card, rtx4050), SMALL_CARD_HEAP);
+        assert_eq!(heap_size_for(Kind::CardGeometryTiles, rtx4050), GEOMETRY_TILE_HEAP_TIGHT);
+        assert_eq!(heap_size_for(Kind::Upload, rtx4050), SMALL_HOST_HEAP);
+        let big = 12 << 30;
+        assert_eq!(heap_size_for(Kind::Card, big), HEAP);
+        assert_eq!(heap_size_for(Kind::CardGeometryTiles, big), GEOMETRY_TILE_HEAP);
+        assert_eq!(heap_size_for(Kind::Upload, big), HEAP);
+    }
 
     #[test]
     fn empty_card_heap_releases_under_pressure_without_other_empty() {

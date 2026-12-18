@@ -46,6 +46,7 @@ mod cfg_passes;
 mod flm3;
 mod flm_bounds;
 mod guarded_facts;
+mod nnz_mul;
 mod vodka_passes;
 
 use super::{
@@ -520,7 +521,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -531,7 +532,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -717,10 +718,14 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.legacy_mul_guards.is_empty() {
             // Hardened 0-ULP exact legacy-mul guard removal: sound=true (ExpBound),
             // zero_sign=true (never drops -0.0 -> +0.0 guards), NO fuse_fmad_candidates.
-            let (changed, _) = self.simplify_legacy_mul_guards(true, true);
+            let (mut changed, _) = self.simplify_legacy_mul_guards(true, true);
+            changed |= self.fold_nnz_legacy_mul_guards();
             if changed {
                 self.merge(passes & (FOLD | REUSE | FIXED | FACTS));
             }
+        }
+        if passes & REUSE != 0 && !self.blocks.is_empty() && super::reuse::descriptors(self) {
+            self.merge(passes & (FOLD | REUSE | FIXED));
         }
         if passes & (REUSE | FOLD) == (REUSE | FOLD) && !self.blocks.is_empty() {
             if self.fuse_cbuffer_rows(true) {
@@ -752,7 +757,12 @@ impl Module {
             self.fold_umin_clamps();
         }
         if passes & LOADS != 0 {
+            super::reuse::raw_loads(self);
+            if passes & (FOLD | REUSE) != 0 {
+                self.merge(passes & (FOLD | REUSE));
+            }
             self.coalesce_raw_reads();
+            self.optimize_raw_loads_and_alignment(passes);
             self.coalesce_raw_stores();
         }
         if compute && passes & (FOLD | DEAD) == (FOLD | DEAD) {
@@ -3554,7 +3564,21 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    pub(super) fn even_low_bits(&self, v: V, depth: u32) -> u32 {
+        for bits in [4u32, 3, 2, 1] {
+            if self.low_bits_zero(v, bits, depth) {
+                return bits;
+            }
+        }
+        0
+    }
+
+    pub(super) fn u32_max_bound(&self, v: V, depth: u32) -> Option<u32> {
+        let m = self.unsigned_max(v, 32, depth);
+        (m < u64::from(u32::MAX)).then_some(m as u32)
+    }
+
+    pub(super) fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }

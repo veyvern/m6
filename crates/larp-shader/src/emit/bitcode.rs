@@ -8,9 +8,12 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod load_vec;
 mod mesh_fold;
 pub mod opt;
 mod pairs;
+mod reuse;
+mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -130,7 +133,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -303,6 +306,10 @@ pub(crate) struct Module {
     pub(crate) exact_mesh_counts: bool,
     /// Whether this module is a pixel shader (helper lanes active).
     pub(crate) pixel: bool,
+    /// Table word accesses recorded for `load_vec::join_table_words`.
+    pub(crate) table_words: Vec<(usize, V, u32, V)>,
+    /// Whole-quad blocks (empty unless quad-emulation marks one).
+    pub(crate) whole_quad: Vec<usize>,
 }
 
 impl Module {
@@ -680,6 +687,24 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    pub(super) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }

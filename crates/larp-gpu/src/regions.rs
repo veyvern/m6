@@ -406,6 +406,37 @@ impl OwnedIndex {
             .is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
     }
 
+    fn taken_gap(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+        let end = address.saturating_add(len.max(1));
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 {
+                return Some((0, usize::MAX));
+            }
+            if end <= snap.taken_min {
+                return Some((0, snap.taken_min));
+            }
+            if address >= snap.taken_max {
+                return Some((snap.taken_max, usize::MAX));
+            }
+        }
+        let map = &self.read().map;
+        if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        let lo = map
+            .range(..address)
+            .rev()
+            .find(|(_, v)| v.1 == Owner::Taken)
+            .map(|(_, v)| v.0)
+            .unwrap_or(0);
+        let hi = map
+            .range(address..)
+            .find(|(_, v)| v.1 == Owner::Taken)
+            .map(|(&s, _)| s)
+            .unwrap_or(usize::MAX);
+        Some((lo, hi))
+    }
+
     fn taken_meeting(&self, at: usize, len: usize) -> Vec<usize> {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
@@ -890,6 +921,18 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     OWNED.in_taken(at, len)
+}
+
+/// Sample before looking up a [`taken_gap`], then compare on each reuse.
+#[inline]
+pub(crate) fn taken_epoch() -> u64 {
+    OWNED.fast.seq.load(Acquire)
+}
+
+/// The taken-free gap holding `[address, address + len)`, bounded by the
+/// taken buffers around it: `None` if the range itself touches a taken buffer.
+pub(crate) fn taken_gap(address: usize, len: usize) -> Option<(usize, usize)> {
+    OWNED.taken_gap(address, len)
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.

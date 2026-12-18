@@ -1231,6 +1231,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle_card_spare();
     crate::card_pool::trim(2);
+    trim_idle_bind_spares();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -4428,6 +4429,75 @@ impl<T> Spare<T> {
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+    /// Drains cold entries from the front until `self.bytes <= floor`.
+    fn trim_to(&mut self, floor: u64) -> Vec<T> {
+        let mut removed = Vec::new();
+        while self.bytes > floor && !self.kept.is_empty() {
+            let (thing, size) = self.kept.remove(0);
+            self.bytes -= size;
+            removed.push(thing);
+        }
+        removed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindTrimPressure {
+    Target,
+    OverBudget,
+}
+
+fn trim_idle_bind_spares() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_BIND_SPARE_TRIM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if !on {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    if f.budget == 0 || f.used <= f.target() {
+        return;
+    }
+    let pressure = if f.used > f.budget {
+        BindTrimPressure::OverBudget
+    } else {
+        BindTrimPressure::Target
+    };
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<BindTrimPressure>>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BindTrimPressure>(1);
+        std::thread::Builder::new()
+            .name("larp-bind-trim".into())
+            .spawn(move || {
+                while let Ok(p) = rx.recv() {
+                    let floor = if p == BindTrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+                    let (removed, freed) = {
+                        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                        let before = spare.bytes;
+                        let removed = spare.trim_to(floor);
+                        let freed = before - spare.bytes;
+                        if !removed.is_empty() {
+                            for i in [1, 3] {
+                                ALIVE[i].fetch_sub(removed.len() as u64, Ordering::Relaxed);
+                                ALIVE[i + 1].fetch_sub(freed, Ordering::Relaxed);
+                            }
+                        }
+                        (removed, freed)
+                    };
+                    drop(removed);
+                    if freed != 0 {
+                        tracing::debug!(freed_mb = freed >> 20, "larp-bind-trim: released idle Bind scratch chunks");
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.try_send(pressure);
     }
 }
 
@@ -14310,7 +14380,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
+    if !taken_gap_clean(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
@@ -14565,12 +14635,30 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
 }
 
+#[inline]
+fn taken_gap_clean(src: usize, len: usize) -> bool {
+    thread_local! {
+        static GAP: std::cell::Cell<Option<(u64, usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+    let epoch = crate::regions::taken_epoch();
+    if let Some((g, lo, hi)) = GAP.with(|c| c.get())
+        && g == epoch
+        && src >= lo
+        && src.saturating_add(len) <= hi
+    {
+        return true;
+    }
+    let gap = crate::regions::taken_gap(src, len);
+    GAP.with(|c| c.set(gap.map(|(lo, hi)| (epoch, lo, hi))));
+    gap.is_some()
+}
+
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
-    if crate::regions::touches_taken(src as usize, dst.len()) {
+    if !taken_gap_clean(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
     }
     read_title(src, dst)

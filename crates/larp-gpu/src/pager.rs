@@ -889,6 +889,82 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(std::time::Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(std::time::Duration::from_millis(1)),
+    }
+}
+
+fn pager_backoff_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PAGER_BACKOFF")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Bumped whenever `free_map` releases memory so spinning allocators reset immediately.
+static FREE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::Cell<RefusalSpin> = const { std::cell::Cell::new(RefusalSpin { epoch: 0, streak: 0 }) };
+}
+
+fn reset_refusal_spin() {
+    REFUSAL_SPIN.with(|c| {
+        let mut s = c.get();
+        if s.streak != 0 {
+            s.streak = 0;
+            c.set(s);
+        }
+    });
+}
+
+fn note_refusal(epoch: u64) -> u32 {
+    REFUSAL_SPIN.with(|c| {
+        let mut s = c.get();
+        if s.streak == 0 || s.epoch != epoch {
+            s.epoch = epoch;
+            s.streak = 1;
+        } else {
+            s.streak = s.streak.saturating_add(1);
+        }
+        c.set(s);
+        s.streak
+    })
+}
+
+/// Bounded backoff on consecutive pager refusals, called AFTER releasing all locks.
+/// Short bursts spin at full speed; sustained 6 GB budget pressure yields then sleeps 1 ms.
+fn backoff_refusal() {
+    if !pager_backoff_on() {
+        return;
+    }
+    match refusal_backoff(note_refusal(FREE_EPOCH.load(std::sync::atomic::Ordering::Acquire))) {
+        RefusalBackoff::Spin => {}
+        RefusalBackoff::Yield => std::thread::yield_now(),
+        RefusalBackoff::Sleep(d) => std::thread::sleep(d),
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -920,6 +996,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     let mut g = state();
@@ -956,6 +1034,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     for i in 0..count {
@@ -969,6 +1050,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     t.peak();
+    reset_refusal_spin();
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -1034,6 +1116,7 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    FREE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots

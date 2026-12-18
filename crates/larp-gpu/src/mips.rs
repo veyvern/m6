@@ -1621,6 +1621,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    again: crate::keptagain::Guard,
+    passes: (u64, usize),
 }
 
 impl Store {
@@ -1630,6 +1632,10 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if self.again.active() {
+                let limit = crate::keptagain::limit(self.kept.len());
+                self.again.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), limit);
+            }
             return None;
         };
         if s.key != *key {
@@ -1652,7 +1658,12 @@ impl Store {
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        let found = (s.hosted.clone(), s.hashes.clone());
+        if self.again.active() {
+            self.again.found((name.path, name.index, name.first), crate::keptagain::now_ms());
+        }
+        self.hold_share();
+        Some(found)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1671,6 +1682,7 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.hold_share();
         true
     }
 
@@ -1706,6 +1718,10 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        if self.again.active() {
+            self.hold_share();
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+        }
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -1748,6 +1764,10 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let (&since, &name) = self.kept.first_key_value()?;
+        if self.again.active() && self.pass_over(name, since, frame) {
+            return Some(0);
+        }
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1756,7 +1776,45 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        if self.again.active() {
+            self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
+            self.hold_share();
+        }
         Some(s.bytes)
+    }
+
+    fn hold_share(&mut self) {
+        if self.again.active() {
+            self.again.hold_to(crate::keptagain::limit(self.kept.len()));
+        }
+    }
+
+    fn pass_over(&mut self, name: Name, since: u64, frame: u64) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        if self.passes.0 != frame {
+            self.passes = (frame, 0);
+        }
+        if self.passes.1 >= self.kept.len() {
+            return false;
+        }
+        self.hold_share();
+        let Some(bytes) = self.by_name.get(&name).map(|s| s.bytes) else {
+            return false;
+        };
+        if !self.again.pass_over((name.path, name.index, name.first), bytes, crate::keptagain::now_ms()) {
+            return false;
+        }
+        self.passes.1 += 1;
+        self.kept.remove(&since);
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(s) = self.by_name.get_mut(&name) {
+            s.since = tick;
+        }
+        self.kept.insert(tick, name);
+        true
     }
 }
 
@@ -1840,6 +1898,7 @@ pub(crate) fn submission() {
         return;
     }
     with_mips(|m| m.store.trim());
+    crate::keptagain::second();
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

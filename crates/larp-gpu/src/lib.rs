@@ -22,6 +22,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod keptagain;
+mod card_pool;
 mod texheap;
 mod barriers;
 mod byteviews;

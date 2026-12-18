@@ -66,7 +66,16 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_TIGHT: u64 = 16 << 20;
+const SMALL_CARD: u64 = 10 << 30;
 static BLOCK_BYTES: AtomicU64 = AtomicU64::new(BLOCK);
+
+pub(crate) fn compacting_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < SMALL_CARD
+}
+
+pub(crate) fn card_vram() -> Option<u64> {
+    crate::host::host_if_initialized().map(|h| h.adapter_memory()).filter(|&v| v > 0)
+}
 
 /// Heap block size chosen for a card's dedicated VRAM: 16 MiB on <=6 GiB cards
 /// to prevent 64 MiB pool fragmentation slack, 64 MiB on larger cards.

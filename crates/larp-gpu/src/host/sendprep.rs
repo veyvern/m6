@@ -47,7 +47,7 @@ fn split_max_inflight() -> u64 {
         std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(0)
     })
 }
 

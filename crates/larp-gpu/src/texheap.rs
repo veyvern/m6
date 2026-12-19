@@ -46,6 +46,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
+    fn larp_d3d12ma_set_narrow_search(enabled: i32);
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
@@ -109,6 +110,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let vram = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
                     let chosen = block_for_vram(vram);
                     BLOCK_BYTES.store(chosen, Relaxed);
+                    let fast_search = !std::env::var("LARP_TEXHEAP_FAST_SEARCH")
+                        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+                    larp_d3d12ma_set_narrow_search(i32::from(fast_search));
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), chosen, &mut allocator).ok()?;
                     Ok(Allocator(allocator))

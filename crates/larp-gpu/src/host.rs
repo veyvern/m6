@@ -110,6 +110,13 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Dedicated normal-priority DIRECT queue for swapchain presentation and
+    /// present-copy isolation (`LARP_PRESENT_QUEUE`, default on for native NO-FG).
+    present_queue: Option<ID3D12CommandQueue>,
+    present_ready_fence: ID3D12Fence,
+    present_ready_sent: std::sync::atomic::AtomicU64,
+    present_fence: ID3D12Fence,
+    present_sent: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -3227,6 +3234,25 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_queue = if present_queue_on() && crate::slfg::device_made(&device).is_none() {
+            match device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }) {
+                Ok(pq) => {
+                    name(&pq, || "host present queue".into());
+                    Some(pq)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host device: dedicated present queue unavailable; using graphics queue");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let present_ready_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -3253,6 +3279,11 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            present_queue,
+            present_ready_fence,
+            present_ready_sent: std::sync::atomic::AtomicU64::new(0),
+            present_fence,
+            present_sent: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -11277,6 +11308,130 @@ impl Host {
         number
     }
 
+    /// Runs the present copy list on the dedicated `present_queue` so DXGI
+    /// `Present(0)` never stalls subsequent rendering on `queues[GRAPHICS]`:
+    /// `Graphics Signal(ready)` -> `Present Wait(ready) + Execute(copy) + Signal(done)`
+    /// -> `Graphics Wait(done) + Signal(flight_fence)`.
+    fn execute_own_present(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        let Some(pq) = self.present_queue.as_ref() else {
+            return self.execute_own(list, textures);
+        };
+        late_threads();
+        let active = enter_submit_guard();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let was_working = working(true);
+        submitting(1, 1);
+        self.sweep(&mut submitted, true);
+        let number = active.advance_started();
+        crate::queues::submitted(crate::queues::GRAPHICS);
+        self.object_send(number, None);
+        let from = submitted[crate::queues::GRAPHICS];
+        let mut touch = Touch { from, ..Touch::default() };
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            for key in textures {
+                touch.textures.insert(key, TexUse { write: false, bracket: true });
+            }
+            self.graphics_lists(&touch, 0);
+        }
+        let fence = crate::submitzones::host(|| -> windows::core::Result<u64> {
+            let gq = &self.queues[crate::queues::GRAPHICS];
+            let ready_val = self.present_ready_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            let done_val = self.present_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: live queues, fences, and closed command list; ordering guarantees
+            // `copy` runs strictly after prior graphics work and `GRAPHICS` waits for
+            // `copy_done` before overwriting the source texture or retiring the flight.
+            unsafe {
+                gq.Signal(&self.present_ready_fence, ready_val)?;
+                pq.Wait(&self.present_ready_fence, ready_val)?;
+                pq.ExecuteCommandLists(&[list.list.cast().ok()]);
+                pq.Signal(&self.present_fence, done_val)?;
+                gq.Wait(&self.present_fence, done_val)?;
+                let next = submitted[crate::queues::GRAPHICS] + 1;
+                gq.Signal(&self.fences[crate::queues::GRAPHICS], next)?;
+                submitted[crate::queues::GRAPHICS] = next;
+                self.signalled[crate::queues::GRAPHICS].store(next, Ordering::Release);
+                Ok(next)
+            }
+        });
+        self.card_sent(crate::queues::GRAPHICS);
+        let fence = match fence {
+            Ok(fence) => fence,
+            Err(e) => fail(format_args!("present queue copy could not be sent ({e})")),
+        };
+        let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
+        let sent_at = crate::cardzones::sent_at();
+        submitting(0, 0);
+        working(was_working);
+        {
+            let mut line = line();
+            line.lists += 1;
+            line.line.push(Late::Run(Flight {
+                number,
+                queue: crate::queues::GRAPHICS,
+                fence,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: Some(FlightTouch::Ready(Box::new(touch))),
+                layers,
+                sent_at,
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        number
+    }
+
+    /// Synchronous present-copy execution on `present_queue` (captures / non-late path).
+    fn execute_present_sync(&self, list: &HostList) {
+        let Some(pq) = self.present_queue.as_ref() else {
+            self.execute(&[list]);
+            return;
+        };
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let gq = &self.queues[crate::queues::GRAPHICS];
+        let ready_val = self.present_ready_sent.fetch_add(1, Ordering::Relaxed) + 1;
+        let done_val = self.present_sent.fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: live queues, fences, closed list; CPU waits for `done_val` before returning.
+        unsafe {
+            let _ = gq.Signal(&self.present_ready_fence, ready_val);
+            let _ = pq.Wait(&self.present_ready_fence, ready_val);
+            pq.ExecuteCommandLists(&[list.list.cast().ok()]);
+            let _ = pq.Signal(&self.present_fence, done_val);
+        }
+        drop(submitted);
+        self.wait_present_queue_idle();
+    }
+
+    /// Waits on the CPU until all work signalled on `present_queue` has completed.
+    fn wait_present_queue_idle(&self) {
+        let target = self.present_sent.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        // SAFETY: live fence; blocks until GPU reaches `target`.
+        unsafe {
+            if self.present_fence.GetCompletedValue() >= target {
+                return;
+            }
+            if let Ok(ev) = CreateEventW(None, false, false, None) {
+                if self.present_fence.SetEventOnCompletion(target, ev).is_ok() {
+                    WaitForSingleObject(ev, INFINITE);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            } else {
+                while self.present_fence.GetCompletedValue() < target {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// Runs [`sweep`] under the submission lock (`_submitted`) before a
     /// submission counts as started: immediately when no flights are in the
     /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
@@ -15145,6 +15300,16 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    uses_present_queue: bool,
+}
+
+/// `LARP_PRESENT_QUEUE` (default on for native NO-FG; `0`/`off`/`false`/`no` disables).
+fn present_queue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PRESENT_QUEUE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17643,6 +17808,7 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
+            self.wait_present_queue_idle();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
@@ -17663,6 +17829,7 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            self.wait_present_queue_idle();
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -17797,12 +17964,20 @@ impl Host {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
+                    let flown = if p.uses_present_queue {
+                        self.execute_own_present(copy, textures)
+                    } else {
+                        self.execute_own(copy, textures)
+                    };
                     p.ahead[i].1 = flown;
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    if p.uses_present_queue {
+                        self.execute_present_sync(copy);
+                    } else {
+                        self.execute(&[copy]);
+                    }
                     0
                 }
             };
@@ -17933,20 +18108,31 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
+            let (swap_chain, uses_present_queue) = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+                    (swap_chain, false)
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    (
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                        false,
+                    )
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => {
+                    let pq = (crate::dlssfg::asked_count() == 0).then_some(self.present_queue.as_ref()).flatten();
+                    let queue = pq.unwrap_or(&self.queues[crate::queues::GRAPHICS]);
+                    let sc = factory
+                        .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?;
+                    if pq.is_some() {
+                        tracing::info!("swap chain: using dedicated GPU presentation queue (LARP_PRESENT_QUEUE=1)");
+                    }
+                    (sc, pq.is_some())
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -18004,6 +18190,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                uses_present_queue,
             })
         }
     }

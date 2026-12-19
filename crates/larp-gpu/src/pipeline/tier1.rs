@@ -1,0 +1,272 @@
+//! Isolated Tier-1 Mode B shader binding specialization (`Cache: SELECTIVE`,
+//! `<= 64` PSOs, zero Tier-0 shader-cache invalidation).
+//!
+//! For the top 35 hot Compute and Pixel shaders, auto-discovers the busiest
+//! `(user_dword, [e0..e3])` `t252` descriptor-table family, pre-resolves those
+//! 4 words on the CPU and passes them in a newly appended 4-DWORD row of `b0`
+//! (`UserData`), eliminating those `t252` `rawBufferLoad`s while preserving
+//! 100% bit-exact Series S parity (`0` new CFG blocks, zero `t253` races).
+//!
+//! Compiled Tier-1 PSO blobs are cached in `<pipeline_cache>/m6-tier1-v1/`,
+//! completely isolated from Tier-0 `pipeline::blobs`.
+//!
+//! Toggle: `LARP_TIER1_SPEC=0` disables Tier-1 for A/B.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
+
+/// Top 35 hot Compute (12) + Pixel (23) shader hashes from Run 131 & Run 113.
+/// HLSL replacement shaders or shaders without eligible `t252` patterns skip safely.
+pub(crate) const TARGET_HASHES: [&str; 35] = [
+    // Compute (12)
+    "2fe078146e7045ff",
+    "1c4b3c0547e3e6fa",
+    "a53a7977fe762268",
+    "915ed81ea580a276",
+    "6d7fe7745ab9c6d8",
+    "2dc364df5d3278b8",
+    "55679a0547649d0b",
+    "4fb416369fc50b6e",
+    "ab5455fc6abb804f",
+    "8bbcbda6008eaa37",
+    "5a51983c7d66607b",
+    "bc6ca78d5425c179",
+    // Pixel (23)
+    "19acd330dacc8f32",
+    "3b8e20bfbc47af72",
+    "6318f669e4f17d65",
+    "2af15279e972b948",
+    "64ea0f3428db6a24",
+    "d9fcb8a4425fc59b",
+    "d4f7cbbbf181e452",
+    "3084ebdc38f9b9ec",
+    "6539386abadf88c7",
+    "43e24028d4a1faef",
+    "59b1ba494f18c894",
+    "43fc2af1f70920f1",
+    "e370f602fa0db9b2",
+    "47ec43235084505f",
+    "b0e293b1b8fa5a77",
+    "4b3d2c8f7a15e7a1",
+    "1cd9bc634417a981",
+    "d42a2d8a9d2c954a",
+    "60aa3af524b8e3d4",
+    "271a87c54ac648a5",
+    "26319e68357cef57",
+    "659fe9cae59dbd88",
+    "48e74d16cbfa45e3",
+];
+
+/// Hard cap on unique Tier-1 PSO creations per run.
+pub(crate) const MAX_TIER1_PSOS: u64 = 64;
+
+static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static USED: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
+static FALLBACK: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
+
+pub(crate) struct SpecializedDxil {
+    pub(crate) dxil: Vec<u8>,
+    pub(crate) user_dword: u32,
+    pub(crate) entries: [usize; 4],
+}
+
+pub(crate) struct Tier1Variant {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) stage_idx: usize,
+    pub(crate) target_idx: usize,
+    pub(crate) user_dword: u32,
+    pub(crate) entries: [usize; 4],
+}
+
+// SAFETY: D3D12 root signatures and pipeline state objects are immutable and free-threaded.
+unsafe impl Send for Tier1Variant {}
+unsafe impl Sync for Tier1Variant {}
+
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_TIER1_SPEC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        let on = !off;
+        tracing::info!(
+            on,
+            targets = TARGET_HASHES.len(),
+            max_psos = MAX_TIER1_PSOS,
+            "tier1 mode-b specialization (LARP_TIER1_SPEC)"
+        );
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn target_index(hash: &str) -> Option<usize> {
+    TARGET_HASHES.iter().position(|&h| h == hash)
+}
+
+/// Reserves one slot under `MAX_TIER1_PSOS`; returns `false` once the cap is reached.
+pub(crate) fn reserve_pso_slot() -> bool {
+    MADE_PSOS
+        .fetch_update(Relaxed, Relaxed, |cur| (cur < MAX_TIER1_PSOS).then_some(cur + 1))
+        .is_ok()
+}
+
+/// Auto-discovers, rewrites, and `dxil.dll`-validates a target shader's DXIL
+/// once per `(target_idx, blake3)`.
+pub(crate) fn specialized_dxil(
+    target_idx: usize,
+    baseline_dxil: &[u8],
+) -> Option<Arc<SpecializedDxil>> {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, [u8; 32]), Option<Arc<SpecializedDxil>>>>> =
+        OnceLock::new();
+    let key = (target_idx, *blake3::hash(baseline_dxil).as_bytes());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let hash = TARGET_HASHES[target_idx];
+    let built = match super::tier1_dxil::specialize_mode_b_auto(baseline_dxil) {
+        Ok((mut dxil, rep)) => match super::tier1_dxil::validate_dxil_in_place(&mut dxil) {
+            Ok(()) => {
+                tracing::info!(
+                    shader = hash,
+                    ud = rep.user_dword,
+                    entries = ?rep.entries,
+                    old_dwords = rep.old_ud_dwords,
+                    new_dwords = rep.new_ud_dwords,
+                    replaced_loads = rep.replaced_loads,
+                    matched = ?rep.matched_entries,
+                    "tier1 mode-b: specialized and dxil.dll-validated"
+                );
+                Some(Arc::new(SpecializedDxil {
+                    dxil,
+                    user_dword: rep.user_dword,
+                    entries: rep.entries,
+                }))
+            }
+            Err(e) => {
+                tracing::warn!(shader = hash, error = %e, "tier1 mode-b: dxil.dll validation failed, keeping Tier-0");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::debug!(shader = hash, reason = e, "tier1 mode-b: rewrite skipped, keeping Tier-0");
+            None
+        }
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
+    built
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    let dir = super::blobs::dir()?.join("m6-tier1-v1");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// Creates a Tier-1 PSO using an isolated on-disk cached-blob directory
+/// (`<pipeline_cache>/m6-tier1-v1/`). Falls back cleanly on driver mismatch.
+pub(crate) fn cached_create_pso(
+    kind: &str,
+    root_blob: &[u8],
+    shaders: &[&[u8]],
+    state: &str,
+    mut make: impl FnMut(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let path = cache_dir().map(|dir| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"m6-tier1-pso-v1\0");
+        h.update(kind.as_bytes());
+        h.update(&(root_blob.len() as u64).to_le_bytes());
+        h.update(root_blob);
+        for s in shaders {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s);
+        }
+        h.update(state.as_bytes());
+        dir.join(format!("{}.pso", h.finalize().to_hex()))
+    });
+
+    if let Some(p) = &path
+        && let Ok(bytes) = std::fs::read(p)
+        && !bytes.is_empty()
+        && let Ok(pso) = make(Some(&bytes))
+    {
+        CACHE_HITS.fetch_add(1, Relaxed);
+        return Ok(pso);
+    }
+
+    let pso = make(None)?;
+    CACHE_MISSES.fetch_add(1, Relaxed);
+
+    if let Some(p) = &path
+        // SAFETY: `GetCachedBlob` returns a valid `ID3DBlob` owned by the caller.
+        && let Ok(blob) = unsafe { pso.GetCachedBlob() }
+    {
+        // SAFETY: `blob` is non-null and valid for the duration of the slice.
+        let ptr = unsafe { blob.GetBufferPointer() } as *const u8;
+        let len = unsafe { blob.GetBufferSize() };
+        if !ptr.is_null() && len > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, p);
+            }
+        }
+    }
+    Ok(pso)
+}
+
+#[inline(always)]
+pub(crate) fn record_used(target_idx: usize) {
+    USED[target_idx].fetch_add(1, Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn record_fallback(target_idx: usize) {
+    FALLBACK[target_idx].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn report(frames: f64) {
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let mut active: Vec<(&str, u64, u64)> = Vec::new();
+    let mut total_used = 0u64;
+    let mut total_fb = 0u64;
+    for (i, &hash) in TARGET_HASHES.iter().enumerate() {
+        let u = USED[i].swap(0, Relaxed);
+        let fb = FALLBACK[i].swap(0, Relaxed);
+        if u == 0 && fb == 0 {
+            continue;
+        }
+        total_used += u;
+        total_fb += fb;
+        active.push((&hash[..8], u, fb));
+    }
+    if !active.is_empty() {
+        active.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let top: Vec<String> = active
+            .iter()
+            .take(10)
+            .map(|(h, u, fb)| format!("{h}({u}/{fb})"))
+            .collect();
+        tracing::info!(
+            "tier1 mode-b active (LARP_CARD_TIMES, psos={}, hit={}, miss={}, shaders={}, used={}, fb={}): {}",
+            MADE_PSOS.load(Relaxed),
+            CACHE_HITS.load(Relaxed),
+            CACHE_MISSES.load(Relaxed),
+            active.len(),
+            total_used,
+            total_fb,
+            top.join("; ")
+        );
+    }
+}

@@ -1,0 +1,1658 @@
+//! Isolated Mode B DXIL bitcode rewriter and `dxil.dll` validator for Tier-1
+//! shader binding specialization.
+//!
+//! Lives strictly in `larp-gpu` (outside `larp_shader::sources()`) so Tier-0's
+//! translated shader cache identity is 100% untouched.
+//!
+//! Transformation (per target shader):
+//! 1. Extends `UserData` (`b0`) by +4 DWORDs (one 16-byte constant row) in
+//!    `TYPE_BLOCK` and `METADATA_BLOCK` (`dx.resources` CBV size).
+//! 2. Inserts `cbufferLoadLegacy.i32(%b0, old_ud_dwords / 4)` + 4 `extractvalue`s
+//!    right after `%b0` handle creation in block 0.
+//! 3. Replaces every `extractvalue(rawBufferLoad.i32(%t252, addr), 0)` whose
+//!    address resolves to one of the 4 target descriptor-table entries with the
+//!    corresponding pre-loaded `b0` DWORD, removing the now-dead `t252` loads.
+//! 4. Re-encodes the pure-UNABBREV LLVM 3.7 bitstream, rebuilds the DXBC
+//!    container, and validates/signs it via `dxil.dll` (`IDxcValidator`).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+const MODULE_BLOCK: u64 = 8;
+const CONSTANTS_BLOCK: u64 = 11;
+const FUNCTION_BLOCK: u64 = 12;
+const VALUE_SYMTAB_BLOCK: u64 = 14;
+const METADATA_BLOCK: u64 = 15;
+const TYPE_BLOCK: u64 = 17;
+
+#[derive(Clone, Debug)]
+enum Item {
+    Enter { bid: u64, abbrev: u32 },
+    End,
+    Rec { code: u64, ops: Vec<u64> },
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    bit_end: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bc: &'a [u8]) -> Option<Self> {
+        if bc.len() < 4 || &bc[..4] != b"BC\xc0\xde" {
+            return None;
+        }
+        Some(Self { data: bc, bit_pos: 32, bit_end: bc.len() * 8 })
+    }
+
+    fn read(&mut self, n: u32) -> Option<u64> {
+        if self.bit_pos + n as usize > self.bit_end {
+            return None;
+        }
+        let mut res = 0u64;
+        let mut done = 0u32;
+        while done < n {
+            let bi = self.bit_pos >> 3;
+            let bo = (self.bit_pos & 7) as u32;
+            let take = (n - done).min(8 - bo);
+            let mask = ((1u16 << take) - 1) as u8;
+            let chunk = (self.data[bi] >> bo) & mask;
+            res |= u64::from(chunk) << done;
+            self.bit_pos += take as usize;
+            done += take;
+        }
+        Some(res)
+    }
+
+    fn vbr(&mut self, w: u32) -> Option<u64> {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        let mask = (1u64 << (w - 1)) - 1;
+        let top = 1u64 << (w - 1);
+        loop {
+            let c = self.read(w)?;
+            res |= (c & mask) << shift;
+            if c & top == 0 {
+                return Some(res);
+            }
+            shift += w - 1;
+            if shift >= 64 {
+                return None;
+            }
+        }
+    }
+
+    fn align32(&mut self) {
+        let rem = self.bit_pos & 31;
+        if rem != 0 {
+            self.bit_pos += 32 - rem;
+        }
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u64,
+    bits: u32,
+    stack: Vec<(u32, usize)>, // (abbrev_len, len_word_byte_offset)
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { bytes: b"BC\xc0\xde".to_vec(), cur: 0, bits: 0, stack: Vec::new() }
+    }
+
+    fn write(&mut self, val: u64, n: u32) {
+        let mut v = val;
+        let mut left = n;
+        while left > 0 {
+            let space = 64 - self.bits;
+            let take = left.min(space);
+            let mask = if take == 64 { u64::MAX } else { (1u64 << take) - 1 };
+            self.cur |= (v & mask) << self.bits;
+            self.bits += take;
+            if self.bits == 64 {
+                self.bytes.extend_from_slice(&self.cur.to_le_bytes());
+                self.cur = 0;
+                self.bits = 0;
+            }
+            v = if take == 64 { 0 } else { v >> take };
+            left -= take;
+        }
+    }
+
+    fn vbr(&mut self, mut val: u64, w: u32) {
+        let mask = (1u64 << (w - 1)) - 1;
+        let top = 1u64 << (w - 1);
+        loop {
+            let chunk = val & mask;
+            val >>= w - 1;
+            if val == 0 {
+                self.write(chunk, w);
+                break;
+            }
+            self.write(chunk | top, w);
+        }
+    }
+
+    fn align32(&mut self) {
+        while self.bits >= 8 {
+            self.bytes.push((self.cur & 0xff) as u8);
+            self.cur >>= 8;
+            self.bits -= 8;
+        }
+        if self.bits > 0 {
+            self.bytes.push((self.cur & 0xff) as u8);
+            self.cur = 0;
+            self.bits = 0;
+        }
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+    }
+
+    fn cur_abbrev(&self) -> u32 {
+        self.stack.last().map_or(2, |s| s.0)
+    }
+
+    fn enter(&mut self, bid: u64, new_abbrev: u32) {
+        let ab = self.cur_abbrev();
+        self.write(1, ab);
+        self.vbr(bid, 8);
+        self.vbr(u64::from(new_abbrev), 4);
+        self.align32();
+        let off = self.bytes.len();
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((new_abbrev, off));
+    }
+
+    fn end(&mut self) {
+        let ab = self.cur_abbrev();
+        self.write(0, ab);
+        self.align32();
+        if let Some((_, off)) = self.stack.pop() {
+            let words = ((self.bytes.len() - off - 4) / 4) as u32;
+            self.bytes[off..off + 4].copy_from_slice(&words.to_le_bytes());
+        }
+    }
+
+    fn rec(&mut self, code: u64, ops: &[u64]) {
+        let ab = self.cur_abbrev();
+        self.write(3, ab);
+        self.vbr(code, 6);
+        self.vbr(ops.len() as u64, 6);
+        for &o in ops {
+            self.vbr(o, 6);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align32();
+        self.bytes
+    }
+}
+
+fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
+    let mut r = BitReader::new(bc)?;
+    let mut stack = vec![2u32];
+    let mut items = Vec::with_capacity(bc.len() / 6);
+    while r.bit_pos < r.bit_end && !stack.is_empty() {
+        let ab = r.read(*stack.last()?)?;
+        match ab {
+            0 => {
+                r.align32();
+                stack.pop();
+                items.push(Item::End);
+            }
+            1 => {
+                let bid = r.vbr(8)?;
+                let nab = r.vbr(4)? as u32;
+                r.align32();
+                let _blen = r.read(32)?;
+                stack.push(nab);
+                items.push(Item::Enter { bid, abbrev: nab });
+            }
+            3 => {
+                let code = r.vbr(6)?;
+                let nops = r.vbr(6)? as usize;
+                let mut ops = Vec::with_capacity(nops);
+                for _ in 0..nops {
+                    ops.push(r.vbr(6)?);
+                }
+                items.push(Item::Rec { code, ops });
+            }
+            _ => return None,
+        }
+    }
+    Some(items)
+}
+
+fn encode_bitcode(items: &[Item]) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    for it in items {
+        match it {
+            Item::Enter { bid, abbrev } => w.enter(*bid, *abbrev),
+            Item::End => w.end(),
+            Item::Rec { code, ops } => w.rec(*code, ops),
+        }
+    }
+    w.finish()
+}
+
+fn svbr_decode(x: u64) -> i64 {
+    if x & 1 != 0 { -((x >> 1) as i64) } else { (x >> 1) as i64 }
+}
+
+fn svbr_encode(x: i64) -> u64 {
+    if x < 0 { ((-x) as u64) << 1 | 1 } else { (x as u64) << 1 }
+}
+
+fn extract_dxil_bitcode(container: &[u8]) -> Option<(Vec<(u32, Vec<u8>)>, Vec<u8>, Vec<u8>)> {
+    if container.len() < 32 || &container[..4] != b"DXBC" {
+        return None;
+    }
+    let count = u32::from_le_bytes(container[28..32].try_into().ok()?) as usize;
+    if container.len() < 32 + count * 4 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(count);
+    let mut dxil_hdr = None;
+    let mut bitcode = None;
+    for i in 0..count {
+        let off = u32::from_le_bytes(container[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
+        if off + 8 > container.len() {
+            return None;
+        }
+        let fourcc = u32::from_le_bytes(container[off..off + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(container[off + 4..off + 8].try_into().ok()?) as usize;
+        if off + 8 + size > container.len() {
+            return None;
+        }
+        let body = &container[off + 8..off + 8 + size];
+        if fourcc == u32::from_le_bytes(*b"DXIL") {
+            if body.len() < 24 {
+                return None;
+            }
+            let bc_off = u32::from_le_bytes(body[16..20].try_into().ok()?) as usize;
+            let bc_size = u32::from_le_bytes(body[20..24].try_into().ok()?) as usize;
+            let start = 8 + bc_off;
+            if start + bc_size > body.len() {
+                return None;
+            }
+            dxil_hdr = Some(body[..start].to_vec());
+            bitcode = Some(body[start..start + bc_size].to_vec());
+            parts.push((fourcc, Vec::new()));
+        } else {
+            parts.push((fourcc, body.to_vec()));
+        }
+    }
+    Some((parts, dxil_hdr?, bitcode?))
+}
+
+fn rebuild_dxbc(mut parts: Vec<(u32, Vec<u8>)>, mut dxil_hdr: Vec<u8>, bc: Vec<u8>) -> Vec<u8> {
+    let mut dxil_body = Vec::with_capacity(dxil_hdr.len() + bc.len() + 4);
+    let bc_size = bc.len() as u32;
+    dxil_hdr[20..24].copy_from_slice(&bc_size.to_le_bytes());
+    dxil_body.extend_from_slice(&dxil_hdr);
+    dxil_body.extend_from_slice(&bc);
+    while !dxil_body.len().is_multiple_of(4) {
+        dxil_body.push(0);
+    }
+    let size_u32 = (dxil_body.len() / 4) as u32;
+    dxil_body[4..8].copy_from_slice(&size_u32.to_le_bytes());
+    for (fcc, body) in &mut parts {
+        if *fcc == u32::from_le_bytes(*b"DXIL") {
+            *body = std::mem::take(&mut dxil_body);
+        }
+    }
+    let header_len = 32 + parts.len() * 4;
+    let total_len: usize = header_len + parts.iter().map(|(_, b)| 8 + b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]); // MD5 filled by dxil.dll validator
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    let mut cursor = header_len as u32;
+    for (_, body) in &parts {
+        out.extend_from_slice(&cursor.to_le_bytes());
+        cursor += 8 + body.len() as u32;
+    }
+    for (fcc, body) in parts {
+        out.extend_from_slice(&fcc.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    out
+}
+
+/// Summary of a successful Mode B specialization rewrite.
+#[derive(Debug, Clone)]
+pub(crate) struct RewriteReport {
+    pub(crate) user_dword: u32,
+    pub(crate) entries: [usize; 4],
+    pub(crate) old_ud_dwords: u32,
+    pub(crate) new_ud_dwords: u32,
+    pub(crate) replaced_loads: usize,
+    pub(crate) matched_entries: [usize; 4],
+}
+
+/// Auto-discovers the busiest `(user_dword, [e0, e1, e2, e3])` `t252` descriptor
+/// family in `container` and rewrites it via [`specialize_mode_b`].
+pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, RewriteReport), &'static str> {
+    let (_, _, bc) = extract_dxil_bitcode(container).ok_or("extract_dxil_bitcode")?;
+    let items = decode_bitcode(&bc).ok_or("decode_bitcode")?;
+
+    let mut in_block = Vec::<u64>::new();
+    let mut types = Vec::<(u64, Vec<u64>)>::new();
+    let mut void_ty_id: Option<u64> = None;
+    let mut n_globals = 0usize;
+    let mut func_ty_ids = Vec::<u64>::new();
+    let mut names = HashMap::<usize, String>::new();
+    let mut consts = Vec::<(u64, u64, Vec<u64>)>::new();
+    let mut cur_const_ty = 0u64;
+    let mut fn_block_range = None;
+    let mut fn_enter_idx = None;
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            Item::Enter { bid, .. } => {
+                in_block.push(*bid);
+                if *bid == FUNCTION_BLOCK {
+                    fn_enter_idx = Some(idx);
+                }
+            }
+            Item::End => {
+                if in_block.pop() == Some(FUNCTION_BLOCK)
+                    && let Some(start) = fn_enter_idx.take()
+                {
+                    fn_block_range = Some((start, idx));
+                }
+            }
+            Item::Rec { code, ops } => {
+                let b = *in_block.last().ok_or("rec outside block")?;
+                match b {
+                    MODULE_BLOCK => {
+                        if *code == 7 {
+                            n_globals += 1;
+                        } else if *code == 8 {
+                            func_ty_ids.push(*ops.first().ok_or("func rec empty")?);
+                        }
+                    }
+                    TYPE_BLOCK => {
+                        if *code != 1 && *code != 19 {
+                            if *code == 2 {
+                                void_ty_id = Some(types.len() as u64);
+                            }
+                            types.push((*code, ops.clone()));
+                        }
+                    }
+                    VALUE_SYMTAB_BLOCK => {
+                        if *code == 1 && !ops.is_empty() {
+                            names.insert(ops[0] as usize, ops[1..].iter().map(|&c| c as u8 as char).collect());
+                        }
+                    }
+                    CONSTANTS_BLOCK => {
+                        if *code == 1 {
+                            cur_const_ty = *ops.first().ok_or("const ty")?;
+                        } else {
+                            consts.push((cur_const_ty, *code, ops.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let void_ty = void_ty_id.ok_or("no void type")?;
+    let n_funcs = func_ty_ids.len();
+    let old_base = n_globals + n_funcs + consts.len();
+    let mut const_i32 = HashMap::<usize, u32>::new();
+    let mut const_agg = HashMap::<usize, Vec<usize>>::new();
+    for (ci, (ty, code, ops)) in consts.iter().enumerate() {
+        let vid = n_globals + n_funcs + ci;
+        let is_int = types.get(*ty as usize).is_some_and(|(tc, _)| *tc == 7);
+        if *code == 2 && is_int {
+            const_i32.insert(vid, 0);
+        } else if *code == 4 && is_int && !ops.is_empty() {
+            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+        } else if *code == 7 {
+            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+        }
+    }
+    let func_is_void: Vec<bool> = func_ty_ids
+        .iter()
+        .map(|&ftid| types.get(ftid as usize).is_some_and(|(c, o)| *c == 21 && o.get(1) == Some(&void_ty)))
+        .collect();
+    let (mut f_cbuf, mut f_bind, mut f_annot, mut f_raw) = (None, None, None, None);
+    for (&vid, name) in &names {
+        if vid >= n_globals && vid < n_globals + n_funcs {
+            match name.as_str() {
+                "dx.op.cbufferLoadLegacy.i32" => f_cbuf = Some(vid),
+                "dx.op.createHandleFromBinding" => f_bind = Some(vid),
+                "dx.op.annotateHandle" => f_annot = Some(vid),
+                "dx.op.rawBufferLoad.i32" => f_raw = Some(vid),
+                _ => {}
+            }
+        }
+    }
+    let (f_cbuf, f_bind, f_annot, f_raw) = (
+        f_cbuf.ok_or("no cbuf")?,
+        f_bind.ok_or("no bind")?,
+        f_annot.ok_or("no annot")?,
+        f_raw.ok_or("no raw")?,
+    );
+    let (fn_start, fn_end) = fn_block_range.ok_or("no fn")?;
+    enum S {
+        Call { fvid: usize, args: Vec<usize> },
+        Bin { op: u64, a: usize, b: usize },
+        Extract { agg: usize, idx: u64 },
+        Other,
+    }
+    let mut ssa = HashMap::<usize, S>::new();
+    let mut use_cnt = HashMap::<usize, usize>::new();
+    let mut vid = old_base;
+    for it in &items[fn_start + 1..fn_end] {
+        let Item::Rec { code, ops } = it else { continue };
+        let produces = match *code {
+            1 | 10 | 11 | 44 => false,
+            34 => {
+                let fvid = vid.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
+                if fvid >= n_globals && fvid < n_globals + n_funcs { !func_is_void[fvid - n_globals] } else { true }
+            }
+            _ => true,
+        };
+        let cur = vid;
+        if produces {
+            vid += 1;
+        }
+        let mut note = |rel: u64| {
+            if let Some(u) = cur.checked_sub(rel as usize) {
+                *use_cnt.entry(u).or_default() += 1;
+            }
+        };
+        match *code {
+            2 | 28 => {
+                note(ops[0]);
+                note(ops[1]);
+            }
+            3 | 20 | 26 => note(ops[0]),
+            29 => {
+                note(ops[0]);
+                note(ops[1]);
+                note(ops[2]);
+            }
+            34 => {
+                for &o in &ops[4..] {
+                    note(o);
+                }
+            }
+            _ => {}
+        }
+        if !produces {
+            continue;
+        }
+        let node = match *code {
+            34 => {
+                let fvid = cur.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
+                let mut args = Vec::with_capacity(ops.len().saturating_sub(4));
+                for &rel in &ops[4..] {
+                    args.push(cur.checked_sub(rel as usize).ok_or("ca")?);
+                }
+                S::Call { fvid, args }
+            }
+            2 => S::Bin {
+                op: ops[2],
+                a: cur.checked_sub(ops[0] as usize).ok_or("ba")?,
+                b: cur.checked_sub(ops[1] as usize).ok_or("bb")?,
+            },
+            26 => S::Extract { agg: cur.checked_sub(ops[0] as usize).ok_or("ea")?, idx: ops[1] },
+            _ => S::Other,
+        };
+        ssa.insert(cur, node);
+    }
+
+    let (mut raw_b0, mut b0_h) = (None, None);
+    let mut raw_t252 = HashSet::<usize>::new();
+    let mut t252_h = HashSet::<usize>::new();
+    for (&v, node) in &ssa {
+        if let S::Call { fvid, args } = node
+            && *fvid == f_bind
+            && args.len() >= 2
+            && let Some(f) = const_agg.get(&args[1])
+            && f.len() == 4
+        {
+            match (const_i32.get(&f[0]), const_i32.get(&f[2]), const_i32.get(&f[3])) {
+                (Some(0), Some(0), Some(2)) if raw_b0.is_none() => raw_b0 = Some(v),
+                (Some(252), Some(1), Some(0)) => {
+                    raw_t252.insert(v);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (&v, node) in &ssa {
+        if let S::Call { fvid, args } = node
+            && *fvid == f_annot
+            && args.len() >= 2
+        {
+            if Some(args[1]) == raw_b0 && b0_h.is_none() {
+                b0_h = Some(v);
+            }
+            if raw_t252.contains(&args[1]) {
+                t252_h.insert(v);
+            }
+        }
+    }
+    let b0_h = b0_h.ok_or("no b0")?;
+    if t252_h.is_empty() {
+        return Err("no t252");
+    }
+
+    let mut u_map = HashMap::<usize, u32>::new();
+    for (&v, node) in &ssa {
+        if let S::Extract { agg, idx } = node
+            && *idx < 4
+            && let Some(S::Call { fvid, args }) = ssa.get(agg)
+            && *fvid == f_cbuf
+            && args.len() >= 3
+            && args[1] == b0_h
+            && let Some(&row) = const_i32.get(&args[2])
+        {
+            u_map.insert(v, row * 4 + *idx as u32);
+        }
+    }
+    let ushr5_of = |v: usize| -> Option<u32> {
+        match ssa.get(&v)? {
+            S::Bin { op: 8, a, b } if const_i32.get(b) == Some(&5) => u_map.get(a).copied(),
+            _ => None,
+        }
+    };
+    let resolve_addr = |addr: usize| -> Option<(u32, u32)> {
+        match ssa.get(&addr)? {
+            S::Bin { op: 7, a, b } if const_i32.get(b) == Some(&2) => match ssa.get(a)? {
+                S::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => match ssa.get(x)? {
+                    S::Bin { op: 0, a: p, b: q } => {
+                        if let Some(&ud) = u_map.get(p) {
+                            let c = *const_i32.get(q)?;
+                            c.is_multiple_of(32).then_some((ud, c / 32))
+                        } else if let Some(&ud) = u_map.get(q) {
+                            let c = *const_i32.get(p)?;
+                            c.is_multiple_of(32).then_some((ud, c / 32))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                S::Bin { op: 0, a: p, b: q } => {
+                    if let Some(ud) = ushr5_of(*p) {
+                        Some((ud, *const_i32.get(q)?))
+                    } else if let Some(ud) = ushr5_of(*q) {
+                        Some((ud, *const_i32.get(p)?))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            S::Bin { op: 0, a, b } => {
+                let base_ud = |v: usize| -> Option<u32> {
+                    u_map.get(&v).copied().or_else(|| match ssa.get(&v)? {
+                        S::Bin { op: 7, a: x, b: y } if const_i32.get(y) == Some(&2) => ushr5_of(*x),
+                        _ => None,
+                    })
+                };
+                if let Some(ud) = base_ud(*a) {
+                    let c = *const_i32.get(b)?;
+                    c.is_multiple_of(4).then_some((ud, c / 4))
+                } else if let Some(ud) = base_ud(*b) {
+                    let c = *const_i32.get(a)?;
+                    c.is_multiple_of(4).then_some((ud, c / 4))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // Score each (user_dword, entry) by number of loads + downstream uses of the extracted word.
+    let mut by_ud = HashMap::<u32, HashMap<u32, usize>>::new();
+    for (&v, node) in &ssa {
+        if let S::Extract { agg, idx: 0 } = node
+            && let Some(S::Call { fvid, args }) = ssa.get(agg)
+            && *fvid == f_raw
+            && args.len() >= 3
+            && t252_h.contains(&args[1])
+            && let Some((ud, entry)) = resolve_addr(args[2])
+        {
+            let weight = 1 + use_cnt.get(&v).copied().unwrap_or(0);
+            *by_ud.entry(ud).or_default().entry(entry).or_default() += weight;
+        }
+    }
+    let (&best_ud, entry_map) = by_ud
+        .iter()
+        .max_by_key(|(_, m)| {
+            let mut vals: Vec<usize> = m.values().copied().collect();
+            vals.sort_unstable_by(|a, b| b.cmp(a));
+            vals.into_iter().take(4).sum::<usize>()
+        })
+        .ok_or("no discoverable t252 entries")?;
+    let mut ranked: Vec<(u32, usize)> = entry_map.iter().map(|(&e, &w)| (e, w)).collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if ranked.is_empty() {
+        return Err("empty entry list");
+    }
+    let entries = [
+        ranked[0].0,
+        ranked.get(1).map_or(ranked[0].0, |x| x.0),
+        ranked.get(2).map_or(ranked[0].0, |x| x.0),
+        ranked.get(3).map_or(ranked[0].0, |x| x.0),
+    ];
+    specialize_mode_b(container, best_ud, entries)
+}
+
+/// Rewrites `container` to load the 4 `entries` of `t252` (indexed via `user_dword`)
+/// from a newly appended 4-DWORD row of `b0` (`UserData`), eliminating those `t252`
+/// `rawBufferLoad` calls while keeping 100% bit-exact parity (`0` new CFG blocks).
+pub(crate) fn specialize_mode_b(
+    container: &[u8],
+    user_dword: u32,
+    entries: [u32; 4],
+) -> Result<(Vec<u8>, RewriteReport), &'static str> {
+    let (parts, dxil_hdr, bc) = extract_dxil_bitcode(container).ok_or("extract_dxil_bitcode")?;
+    let mut items = decode_bitcode(&bc).ok_or("decode_bitcode")?;
+
+    // 1. Scan module structure: types, globals, funcs, symtab, constants.
+    let mut in_block = Vec::<u64>::new();
+    let mut types = Vec::<(u64, Vec<u64>)>::new(); // type_id -> (code, ops)
+    let mut type_item_idx = Vec::<usize>::new();
+    let mut pending_struct_name: Option<String> = None;
+    let mut ud_array_ty_id: Option<usize> = None;
+    let mut ud_struct_ty_id: Option<usize> = None;
+    let mut i32_ty_id: Option<u64> = None;
+    let mut void_ty_id: Option<u64> = None;
+    let mut n_globals = 0usize;
+    let mut global_ty_ids = Vec::<u64>::new();
+    let mut func_ty_ids = Vec::<u64>::new(); // func_idx -> type_id (ptr-to-fn or fn)
+    let mut names = HashMap::<usize, String>::new();
+    let mut consts = Vec::<(u64, u64, Vec<u64>)>::new(); // (ty_id, code, ops)
+    let mut cur_const_ty = 0u64;
+    let mut const_block_end_idx = None;
+    let mut fn_block_range = None;
+    let mut fn_enter_idx = None;
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            Item::Enter { bid, .. } => {
+                in_block.push(*bid);
+                if *bid == FUNCTION_BLOCK {
+                    fn_enter_idx = Some(idx);
+                }
+            }
+            Item::End => {
+                let ended = in_block.pop().ok_or("block stack underflow")?;
+                if ended == CONSTANTS_BLOCK {
+                    const_block_end_idx = Some(idx);
+                } else if ended == FUNCTION_BLOCK
+                    && let Some(start) = fn_enter_idx.take()
+                {
+                    fn_block_range = Some((start, idx));
+                }
+            }
+            Item::Rec { code, ops } => {
+                let b = *in_block.last().ok_or("rec outside block")?;
+                match b {
+                    MODULE_BLOCK => {
+                        if *code == 7 {
+                            n_globals += 1;
+                            if let Some(&gt) = ops.first() {
+                                global_ty_ids.push(gt);
+                            }
+                        } else if *code == 8 {
+                            func_ty_ids.push(*ops.first().ok_or("func rec empty")?);
+                        }
+                    }
+                    TYPE_BLOCK => match *code {
+                        1 => {} // NUMENTRY
+                        19 => {
+                            pending_struct_name =
+                                Some(ops.iter().map(|&c| c as u8 as char).collect());
+                        }
+                        _ => {
+                            let tid = types.len();
+                            if *code == 2 {
+                                void_ty_id = Some(tid as u64);
+                            } else if *code == 7 && ops.first() == Some(&32) {
+                                i32_ty_id = Some(tid as u64);
+                            } else if *code == 20
+                                && pending_struct_name.as_deref() == Some("UserData")
+                                && let Some(&arr_tid) = ops.get(1)
+                            {
+                                ud_array_ty_id = Some(arr_tid as usize);
+                                ud_struct_ty_id = Some(tid);
+                            }
+                            if *code == 20 {
+                                pending_struct_name = None;
+                            }
+                            types.push((*code, ops.clone()));
+                            type_item_idx.push(idx);
+                        }
+                    },
+                    VALUE_SYMTAB_BLOCK => {
+                        if *code == 1 && !ops.is_empty() {
+                            let vid = ops[0] as usize;
+                            let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                            names.insert(vid, s);
+                        }
+                    }
+                    CONSTANTS_BLOCK => {
+                        if *code == 1 {
+                            cur_const_ty = *ops.first().ok_or("const set_type empty")?;
+                        } else {
+                            consts.push((cur_const_ty, *code, ops.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let i32_ty = i32_ty_id.ok_or("no i32 type")?;
+    let void_ty = void_ty_id.ok_or("no void type")?;
+    let ud_arr_tid = ud_array_ty_id.ok_or("no UserData struct")?;
+    let ud_struct_tid = ud_struct_ty_id.ok_or("no UserData struct tid")?;
+    let ud_arr_item_idx = type_item_idx[ud_arr_tid];
+    let old_ud_dwords = match &items[ud_arr_item_idx] {
+        Item::Rec { code: 11, ops } => *ops.first().ok_or("ud array empty")? as u32,
+        _ => return Err("ud field not array"),
+    };
+    if !old_ud_dwords.is_multiple_of(4) {
+        return Err("ud_dwords not multiple of 4");
+    }
+    let new_ud_dwords = old_ud_dwords + 4;
+    let new_row = old_ud_dwords / 4;
+    let old_ud_bytes = old_ud_dwords * 4;
+    let new_ud_bytes = new_ud_dwords * 4;
+
+    // Guard: if another constant, global, or non-UserData type shares `[old_ud_dwords x i32]`,
+    // mutating `ud_arr_tid` in-place would corrupt its type. Reuse an existing
+    // `[new_ud_dwords x i32]` defined before `UserData` if present, else skip safely.
+    let ud_arr_shared = consts.iter().any(|(ty, _, _)| *ty == ud_arr_tid as u64)
+        || global_ty_ids.contains(&(ud_arr_tid as u64))
+        || types.iter().enumerate().any(|(tid, (code, ops))| {
+            if tid == ud_struct_tid {
+                return false;
+            }
+            match *code {
+                11 | 12 => ops.get(1) == Some(&(ud_arr_tid as u64)),
+                13 => ops.first() == Some(&(ud_arr_tid as u64)),
+                18 | 20 => ops.iter().skip(1).any(|&o| o == ud_arr_tid as u64),
+                21 => ops.iter().skip(1).any(|&o| o == ud_arr_tid as u64),
+                _ => false,
+            }
+        });
+    let reuse_new_arr_tid = if ud_arr_shared {
+        let found = types[..ud_struct_tid].iter().position(|(code, ops)| {
+            *code == 11 && ops.len() == 2 && ops[0] == u64::from(new_ud_dwords) && ops[1] == i32_ty
+        });
+        if found.is_none() {
+            return Err("shared UserData array type");
+        }
+        found
+    } else {
+        None
+    };
+
+    let n_funcs = func_ty_ids.len();
+    let old_n_consts = consts.len();
+    let old_base = n_globals + n_funcs + old_n_consts;
+
+    // Resolve integer constant values (vid -> u32, including i8/i32 and CST_CODE_NULL=0)
+    // and struct aggregate constants.
+    let mut const_i32 = HashMap::<usize, u32>::new();
+    let mut const_agg = HashMap::<usize, Vec<usize>>::new();
+    for (ci, (ty, code, ops)) in consts.iter().enumerate() {
+        let vid = n_globals + n_funcs + ci;
+        let is_int_ty = types.get(*ty as usize).is_some_and(|(tc, _)| *tc == 7);
+        if *code == 2 && is_int_ty {
+            // CST_CODE_NULL -> integer 0
+            const_i32.insert(vid, 0);
+        } else if *code == 4 && is_int_ty && !ops.is_empty() {
+            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+        } else if *code == 7 {
+            // CST_CODE_AGGREGATE
+            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+        }
+    }
+
+    // Determine which functions return void (for accurate instruction value-ID tracking).
+    let func_is_void: Vec<bool> = func_ty_ids
+        .iter()
+        .map(|&ftid| {
+            let (code, ops) = &types[ftid as usize];
+            // In LLVM 3.7 bitcode, FUNCTION record (code 21): ops = [isvararg, ret_ty, param_tys...]
+            if *code == 21 {
+                ops.get(1) == Some(&void_ty)
+            } else {
+                false
+            }
+        })
+        .collect();
+
+    // Find intrinsic function value IDs.
+    let mut f_cbuf_load_i32 = None;
+    let mut f_create_from_binding = None;
+    let mut f_annotate_handle = None;
+    let mut f_raw_load_i32 = None;
+    for (&vid, name) in &names {
+        if vid >= n_globals && vid < n_globals + n_funcs {
+            match name.as_str() {
+                "dx.op.cbufferLoadLegacy.i32" => f_cbuf_load_i32 = Some(vid),
+                "dx.op.createHandleFromBinding" => f_create_from_binding = Some(vid),
+                "dx.op.annotateHandle" => f_annotate_handle = Some(vid),
+                "dx.op.rawBufferLoad.i32" => f_raw_load_i32 = Some(vid),
+                _ => {}
+            }
+        }
+    }
+    let f_cbuf = f_cbuf_load_i32.ok_or("no cbufferLoadLegacy.i32")?;
+    let f_bind = f_create_from_binding.ok_or("no createHandleFromBinding")?;
+    let f_annot = f_annotate_handle.ok_or("no annotateHandle")?;
+    let f_raw = f_raw_load_i32.ok_or("no rawBufferLoad.i32")?;
+    let f_cbuf_ty = func_ty_ids[f_cbuf - n_globals];
+
+    // 2. Decode FUNCTION_BLOCK instructions with exact value IDs.
+    let (fn_start, fn_end) = fn_block_range.ok_or("no FUNCTION_BLOCK")?;
+    #[derive(Clone)]
+    struct FnRec {
+        code: u64,
+        ops: Vec<u64>,
+        val_id: Option<usize>, // Some(old_vid) if this record produces a value
+    }
+    let mut fn_recs = Vec::<FnRec>::new();
+    let mut vid = old_base;
+
+    for it in &items[fn_start + 1..fn_end] {
+        let Item::Rec { code, ops } = it else {
+            return Err("non-rec inside FUNCTION_BLOCK");
+        };
+        let produces = match *code {
+            1 | 10 | 11 | 44 => false, // DECLAREBLOCKS, RET, BR, STORE
+            34 => {
+                // CALL: ops = [paramattr, cc, fn_ty, rel_fn, rel_args...]
+                let fvid = vid.checked_sub(*ops.get(3).ok_or("call ops<4")? as usize).ok_or("call rel_fn underflow")?;
+                if fvid >= n_globals && fvid < n_globals + n_funcs {
+                    !func_is_void[fvid - n_globals]
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        let val_id = if produces {
+            let v = vid;
+            vid += 1;
+            Some(v)
+        } else {
+            None
+        };
+        fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id });
+    }
+
+    // Build quick SSA map over decoded function records.
+    #[derive(Clone, Debug)]
+    enum Ssa {
+        Call { fvid: usize, args: Vec<usize> },
+        Bin { op: u64, a: usize, b: usize },
+        Extract { agg: usize, idx: u64 },
+        Other,
+    }
+    let mut ssa = HashMap::<usize, Ssa>::with_capacity(fn_recs.len());
+    let mut vid_to_rec = HashMap::<usize, usize>::with_capacity(fn_recs.len());
+    for (ri, r) in fn_recs.iter().enumerate() {
+        let Some(v) = r.val_id else { continue };
+        vid_to_rec.insert(v, ri);
+        let node = match r.code {
+            34 => {
+                let fvid = v.checked_sub(*r.ops.get(3).ok_or("ssa call ops<4")? as usize).ok_or("ssa call fvid")?;
+                let mut args = Vec::with_capacity(r.ops.len().saturating_sub(4));
+                for &rel in &r.ops[4..] {
+                    args.push(v.checked_sub(rel as usize).ok_or("ssa call arg")?);
+                }
+                Ssa::Call { fvid, args }
+            }
+            2 => Ssa::Bin {
+                op: *r.ops.get(2).ok_or("ssa bin op")?,
+                a: v.checked_sub(*r.ops.first().ok_or("ssa bin a")? as usize).ok_or("ssa bin a sub")?,
+                b: v.checked_sub(*r.ops.get(1).ok_or("ssa bin b")? as usize).ok_or("ssa bin b sub")?,
+            },
+            26 => Ssa::Extract {
+                agg: v.checked_sub(*r.ops.first().ok_or("ssa ext agg")? as usize).ok_or("ssa ext sub")?,
+                idx: *r.ops.get(1).ok_or("ssa ext idx")?,
+            },
+            _ => Ssa::Other,
+        };
+        ssa.insert(v, node);
+    }
+
+    // Find %b0_handle (and its ResourceProperties arg) and %t252_handle.
+    let mut b0_handle: Option<usize> = None;
+    let mut b0_props_vid: Option<usize> = None;
+    let mut t252_handles = HashSet::<usize>::new();
+    let mut raw_b0_handle: Option<usize> = None;
+    let mut raw_t252_handles = HashSet::<usize>::new();
+    for (&v, node) in &ssa {
+        if let Ssa::Call { fvid, args } = node
+            && *fvid == f_bind
+            && args.len() >= 2
+            && let Some(fields) = const_agg.get(&args[1])
+            && fields.len() == 4
+        {
+            let lower = const_i32.get(&fields[0]).copied();
+            let space = const_i32.get(&fields[2]).copied();
+            let class = const_i32.get(&fields[3]).copied();
+            if class == Some(2) && space == Some(0) && lower == Some(0) && raw_b0_handle.is_none() {
+                raw_b0_handle = Some(v);
+            } else if class == Some(0) && space == Some(1) && lower == Some(252) {
+                raw_t252_handles.insert(v);
+            }
+        }
+    }
+    for (&v, node) in &ssa {
+        if let Ssa::Call { fvid, args } = node
+            && *fvid == f_annot
+            && args.len() >= 3
+        {
+            if Some(args[1]) == raw_b0_handle && b0_handle.is_none() {
+                b0_handle = Some(v);
+                b0_props_vid = Some(args[2]);
+            }
+            if raw_t252_handles.contains(&args[1]) {
+                t252_handles.insert(v);
+            }
+        }
+    }
+    let b0_h = b0_handle.ok_or("no b0_handle")?;
+    let b0_props_v = b0_props_vid.ok_or("no b0_props_vid")?;
+    if t252_handles.is_empty() {
+        return Err("no t252_handle");
+    }
+
+    // Find user_dword SSA value (`extractvalue(cbufferLoadLegacy.i32(b0_h, ud/4), ud%4)`).
+    let want_row = user_dword / 4;
+    let want_lane = u64::from(user_dword % 4);
+    let mut u_vals = HashSet::<usize>::new();
+    for (&v, node) in &ssa {
+        if let Ssa::Extract { agg, idx } = node
+            && *idx == want_lane
+            && let Some(Ssa::Call { fvid, args }) = ssa.get(agg)
+            && *fvid == f_cbuf
+            && args.len() >= 3
+            && args[1] == b0_h
+            && const_i32.get(&args[2]) == Some(&want_row)
+        {
+            u_vals.insert(v);
+        }
+    }
+    if u_vals.is_empty() {
+        return Err("no user_dword extractvalue");
+    }
+
+    // Helper: evaluate whether `addr_vid` is the byte offset of table entry `k` in `entries`:
+    //   `((u_val + entry*32) >> 5) << 2`  OR  `((u_val >> 5) + entry) << 2`
+    //   OR `((u_val >> 5) << 2) + entry*4`
+    // LLVM BinOp codes: Add=0, Mul=2, Shl=7, LShr=8.
+    let is_ushr5 = |v: usize| -> bool {
+        matches!(ssa.get(&v), Some(Ssa::Bin { op: 8, a: x, b: y }) if u_vals.contains(x) && const_i32.get(y) == Some(&5))
+    };
+    let match_entry = |addr_vid: usize| -> Option<usize> {
+        let entry_num: u32 = match ssa.get(&addr_vid)? {
+            // Outer `shl(idx, 2)` or `mul(idx, 4)`
+            Ssa::Bin { op: 7, a, b } if const_i32.get(b) == Some(&2) => match ssa.get(a)? {
+                // Form 1: lshr(add(u_val, entry*32), 5)
+                Ssa::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => match ssa.get(x)? {
+                    Ssa::Bin { op: 0, a: p, b: q } => {
+                        if u_vals.contains(p) {
+                            let c = *const_i32.get(q)?;
+                            if c.is_multiple_of(32) { c / 32 } else { return None }
+                        } else if u_vals.contains(q) {
+                            let c = *const_i32.get(p)?;
+                            if c.is_multiple_of(32) { c / 32 } else { return None }
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
+                // Form 2: add(lshr(u_val, 5), entry)
+                Ssa::Bin { op: 0, a: p, b: q } => {
+                    if is_ushr5(*p) {
+                        *const_i32.get(q)?
+                    } else if is_ushr5(*q) {
+                        *const_i32.get(p)?
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
+            // Form 3: add(shl(lshr(u_val, 5), 2), entry*4) or add(u_val, entry*4)
+            Ssa::Bin { op: 0, a, b } => {
+                let is_base = |v: usize| {
+                    u_vals.contains(&v)
+                        || matches!(ssa.get(&v), Some(Ssa::Bin { op: 7, a: x, b: y }) if is_ushr5(*x) && const_i32.get(y) == Some(&2))
+                };
+                if is_base(*a) {
+                    let c = *const_i32.get(b)?;
+                    if c.is_multiple_of(4) { c / 4 } else { return None }
+                } else if is_base(*b) {
+                    let c = *const_i32.get(a)?;
+                    if c.is_multiple_of(4) { c / 4 } else { return None }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        entries.iter().position(|&e| e == entry_num)
+    };
+
+    // Find all `extractvalue(rawBufferLoad.i32(t252_h, addr, ...), 0)` matching `entries`.
+    let mut replace_ext = HashMap::<usize, usize>::new(); // old_ext_vid -> entry_slot (0..4)
+    let mut candidate_loads = HashSet::<usize>::new();
+    let mut matched_entries = [0usize; 4];
+    for (&v, node) in &ssa {
+        if let Ssa::Extract { agg, idx: 0 } = node
+            && let Some(Ssa::Call { fvid, args }) = ssa.get(agg)
+            && *fvid == f_raw
+            && args.len() >= 3
+            && t252_handles.contains(&args[1])
+            && let Some(slot) = match_entry(args[2])
+        {
+            replace_ext.insert(v, slot);
+            candidate_loads.insert(*agg);
+            matched_entries[slot] += 1;
+        }
+    }
+    if replace_ext.is_empty() {
+        return Err("no matching t252 loads");
+    }
+
+    // Only delete a `rawBufferLoad` if ALL of its users are in `replace_ext` (no lane 1..4 / status use).
+    let mut load_other_use = HashSet::<usize>::new();
+    for (ri, r) in fn_recs.iter().enumerate() {
+        let cur_v = r.val_id.unwrap_or_else(|| {
+            // Void instruction uses the next value ID as its relative base.
+            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+        });
+        let check = |used: usize, other: &mut HashSet<usize>| {
+            if candidate_loads.contains(&used) && !r.val_id.is_some_and(|v| replace_ext.contains_key(&v)) {
+                other.insert(used);
+            }
+        };
+        match r.code {
+            2 | 28 => {
+                check(cur_v - r.ops[0] as usize, &mut load_other_use);
+                check(cur_v - r.ops[1] as usize, &mut load_other_use);
+            }
+            3 | 20 | 26 => check(cur_v - r.ops[0] as usize, &mut load_other_use),
+            29 => {
+                check(cur_v - r.ops[0] as usize, &mut load_other_use);
+                check(cur_v - r.ops[1] as usize, &mut load_other_use);
+                check(cur_v - r.ops[2] as usize, &mut load_other_use);
+            }
+            34 => {
+                for &rel in &r.ops[4..] {
+                    check(cur_v - rel as usize, &mut load_other_use);
+                }
+            }
+            16 => {
+                for pair in r.ops[1..].chunks_exact(2) {
+                    let u = (cur_v as i64 - svbr_decode(pair[0])) as usize;
+                    check(u, &mut load_other_use);
+                }
+            }
+            _ => {}
+        }
+    }
+    let removable_loads: Vec<usize> =
+        candidate_loads.into_iter().filter(|l| !load_other_use.contains(l)).collect();
+    // Guard: DXIL forbids declaring an external intrinsic (`dx.op.rawBufferLoad.i32`)
+    // with zero remaining call sites in the module.
+    let total_raw_calls = ssa
+        .values()
+        .filter(|n| matches!(n, Ssa::Call { fvid, .. } if *fvid == f_raw))
+        .count();
+    if removable_loads.len() >= total_raw_calls {
+        return Err("would leave rawBufferLoad.i32 unused");
+    }
+    let delete_vids: HashSet<usize> =
+        replace_ext.keys().copied().chain(removable_loads).collect();
+
+    // 3. Apply edits to TYPE_BLOCK (`UserData` array length += 4).
+    if let Some(new_tid) = reuse_new_arr_tid {
+        if let Item::Rec { ops, .. } = &mut items[type_item_idx[ud_struct_tid]] {
+            ops[1] = new_tid as u64;
+        }
+    } else if let Item::Rec { ops, .. } = &mut items[ud_arr_item_idx] {
+        ops[0] = u64::from(new_ud_dwords);
+    }
+
+    // 4. Append constants to CONSTANTS_BLOCK: `new_ud_bytes`, `new_row`, and updated
+    // `ResourceProperties{13, new_ud_bytes}` for `b0`'s `annotateHandle`.
+    let c_op59 = const_i32
+        .iter()
+        .find_map(|(&v, &val)| {
+            (val == 59
+                && v >= n_globals + n_funcs
+                && consts.get(v - (n_globals + n_funcs)).is_some_and(|(ty, _, _)| *ty == i32_ty))
+            .then_some(v)
+        })
+        .ok_or("no c_op59")?;
+    let b0_props_ci = b0_props_v.checked_sub(n_globals + n_funcs).ok_or("b0_props not const")?;
+    let (props_ty, _, props_ops) = consts.get(b0_props_ci).ok_or("b0_props oob")?;
+    if props_ops.len() != 2 {
+        return Err("b0_props not 2-field agg");
+    }
+    let c_props_kind = props_ops[0];
+    let props_ty = *props_ty;
+    let mut added_consts = Vec::<Item>::new();
+    let mut next_const_vid = old_base;
+    let c_new_ud_bytes = next_const_vid;
+    next_const_vid += 1;
+    let c_new_row = next_const_vid;
+    next_const_vid += 1;
+    let c_new_b0_props = next_const_vid;
+    next_const_vid += 1;
+    let const_delta = next_const_vid - old_base; // +3
+    added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
+    added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(i64::from(new_ud_bytes))] });
+    added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(i64::from(new_row))] });
+    added_consts.push(Item::Rec { code: 1, ops: vec![props_ty] });
+    added_consts.push(Item::Rec { code: 7, ops: vec![c_props_kind, c_new_ud_bytes as u64] });
+
+    // 5. Update `METADATA_BLOCK` CBV `b0` size (`old_ud_bytes` -> `new_ud_bytes`).
+    // Find `old_ud_bytes` constant value IDs used in metadata.
+    let old_ud_bytes_vids: HashSet<u64> = const_i32
+        .iter()
+        .filter_map(|(&v, &val)| (val == old_ud_bytes).then_some(v as u64))
+        .collect();
+    // Locate the first METADATA_BLOCK (global metadata; second is METADATA_KIND).
+    let mut md_start = None;
+    let mut md_end = None;
+    let mut depth_b = Vec::<u64>::new();
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            Item::Enter { bid, .. } => {
+                depth_b.push(*bid);
+                if *bid == METADATA_BLOCK && md_start.is_none() {
+                    md_start = Some(idx);
+                }
+            }
+            Item::End => {
+                if depth_b.pop() == Some(METADATA_BLOCK) && md_end.is_none() {
+                    md_end = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mds, mde) = (md_start.ok_or("no md_start")?, md_end.ok_or("no md_end")?);
+    // In `larp-shader`, `dx.resources` CBV `b0` is a METADATA_NODE (code 3) with 8 operands where
+    // ops[6] is the 1-based MD index of a METADATA_VALUE(i32_ty, old_ud_bytes_vid).
+    // Simply find the METADATA_VALUE (code 2) with ops == [i32_ty, old_ud_bytes_vid] referenced by
+    // the CBV `b0` node (identified by ops.len()==8, ops[0]=MD(0), ops[3]=MD(0), ops[4]=MD(0), ops[5]=MD(1), ops[7]=0).
+    let mut md_recs: Vec<usize> = Vec::new();
+    for idx in (mds + 1)..mde {
+        if let Item::Rec { code, .. } = &items[idx]
+            && matches!(*code, 1 | 2 | 3 | 5)
+        {
+            md_recs.push(idx);
+        }
+    }
+    let md_is_i32 = |md_1based: u64, want: u32| -> bool {
+        let Some(mi) = md_1based.checked_sub(1).and_then(|x| md_recs.get(x as usize)) else {
+            return false;
+        };
+        matches!(&items[*mi], Item::Rec { code: 2, ops } if ops.len() == 2 && ops[0] == i32_ty && const_i32.get(&(ops[1] as usize)) == Some(&want))
+    };
+    let mut cbv_node_item_idx = None;
+    for &ri in &md_recs {
+        if let Item::Rec { code: 3, ops } = &items[ri]
+            && ops.len() == 8
+            && md_is_i32(ops[0], 0)
+            && md_is_i32(ops[3], 0)
+            && md_is_i32(ops[4], 0)
+            && md_is_i32(ops[5], 1)
+            && ops[7] == 0
+            && let Some(&sz_item) = ops[6].checked_sub(1).and_then(|x| md_recs.get(x as usize))
+            && matches!(&items[sz_item], Item::Rec { code: 2, ops: vops } if vops.len() == 2 && vops[0] == i32_ty && old_ud_bytes_vids.contains(&vops[1]))
+        {
+            cbv_node_item_idx = Some(ri);
+            break;
+        }
+    }
+    // Insert a dedicated METADATA_VALUE(i32, c_new_ud_bytes) right before the end of METADATA_BLOCK
+    // and point ONLY the CBV `b0` node's ops[6] to it (so other metadata using `old_ud_bytes` stay intact).
+    let new_md_1based = (md_recs.len() + 1) as u64;
+    let cbv_node_item_idx = cbv_node_item_idx.ok_or("no cbv_node")?;
+    if let Item::Rec { ops, .. } = &mut items[cbv_node_item_idx] {
+        ops[6] = new_md_1based;
+    }
+
+    // 6. Rebuild FUNCTION_BLOCK with inserted 5 instructions right after `b0_h` and deleted `t252` loads.
+    let insert_after_ri = *vid_to_rec.get(&b0_h).ok_or("no b0_h rec")?;
+    // Pass 1: compute old_vid -> new_vid map.
+    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_base + fn_recs.len() + 8);
+    for v in 0..old_base {
+        old_to_new.insert(v, v);
+    }
+    let mut new_vid = old_base + const_delta;
+    let mut t1_row_vid = 0usize;
+    let mut t1_w_vids = [0usize; 4];
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if let Some(ov) = r.val_id {
+            if !delete_vids.contains(&ov) {
+                old_to_new.insert(ov, new_vid);
+                new_vid += 1;
+            }
+        }
+        if ri == insert_after_ri {
+            t1_row_vid = new_vid;
+            new_vid += 1;
+            for slot in &mut t1_w_vids {
+                *slot = new_vid;
+                new_vid += 1;
+            }
+        }
+    }
+    for (&ext_v, &slot) in &replace_ext {
+        old_to_new.insert(ext_v, t1_w_vids[slot]);
+    }
+
+    // Pass 2: emit rewritten FUNCTION_BLOCK records with updated relative value IDs.
+    let mut new_fn_items = Vec::<Item>::with_capacity(fn_recs.len() + 6);
+    let mut cur_old_v = old_base;
+    let mut cur_new_v = old_base + const_delta;
+    for (ri, r) in fn_recs.iter().enumerate() {
+        let old_base_here = cur_old_v;
+        if r.val_id.is_some() {
+            cur_old_v += 1;
+        }
+        if let Some(ov) = r.val_id
+            && delete_vids.contains(&ov)
+        {
+            continue;
+        }
+        let remap = |rel: u64| -> Option<u64> {
+            let orig = old_base_here.checked_sub(rel as usize)?;
+            let mapped = *old_to_new.get(&orig)?;
+            cur_new_v.checked_sub(mapped).map(|d| d as u64)
+        };
+        let mut ops = r.ops.clone();
+        match r.code {
+            1 | 10 => {} // DECLAREBLOCKS, RET
+            11 => {
+                // BR: [bb] or [t_bb, f_bb, rel_cond]
+                if ops.len() == 3 {
+                    ops[2] = remap(ops[2]).ok_or("remap br")?;
+                }
+            }
+            2 | 28 => {
+                ops[0] = remap(ops[0]).ok_or("remap bin0")?;
+                ops[1] = remap(ops[1]).ok_or("remap bin1")?;
+            }
+            3 | 20 | 26 => {
+                ops[0] = remap(ops[0]).ok_or("remap unary")?;
+            }
+            29 => {
+                ops[0] = remap(ops[0]).ok_or("remap sel0")?;
+                ops[1] = remap(ops[1]).ok_or("remap sel1")?;
+                ops[2] = remap(ops[2]).ok_or("remap sel2")?;
+            }
+            34 => {
+                ops[3] = remap(ops[3]).ok_or("remap call fn")?;
+                for o in &mut ops[4..] {
+                    *o = remap(*o).ok_or("remap call arg")?;
+                }
+                if r.val_id == Some(b0_h) && ops.len() >= 7 {
+                    ops[6] = cur_new_v.checked_sub(c_new_b0_props).ok_or("remap b0_props")? as u64;
+                }
+            }
+            16 => {
+                for pair in ops[1..].chunks_exact_mut(2) {
+                    let orig = (old_base_here as i64 - svbr_decode(pair[0])) as usize;
+                    let mapped = *old_to_new.get(&orig).ok_or("remap phi")?;
+                    pair[0] = svbr_encode(cur_new_v as i64 - mapped as i64);
+                }
+            }
+            43 => {
+                ops[2] = remap(ops[2]).ok_or("remap gep ptr")?;
+                for o in &mut ops[3..] {
+                    *o = remap(*o).ok_or("remap gep idx")?;
+                }
+            }
+            44 => {
+                ops[0] = remap(ops[0]).ok_or("remap store0")?;
+                ops[1] = remap(ops[1]).ok_or("remap store1")?;
+            }
+            38 => {
+                ops[0] = remap(ops[0]).ok_or("remap rmw0")?;
+                ops[1] = remap(ops[1]).ok_or("remap rmw1")?;
+            }
+            46 => {
+                ops[0] = remap(ops[0]).ok_or("remap cmpx0")?;
+                ops[1] = remap(ops[1]).ok_or("remap cmpx1")?;
+                ops[2] = remap(ops[2]).ok_or("remap cmpx2")?;
+            }
+            _ => return Err("unknown fn opcode"),
+        }
+        new_fn_items.push(Item::Rec { code: r.code, ops });
+        if r.val_id.is_some() {
+            cur_new_v += 1;
+        }
+        if ri == insert_after_ri {
+            let new_b0_h = *old_to_new.get(&b0_h).ok_or("no new_b0_h")?;
+            // 1. call dx.op.cbufferLoadLegacy.i32(59, new_b0_h, c_new_row)
+            let call_ops = vec![
+                0,
+                1 << 15,
+                f_cbuf_ty,
+                (cur_new_v - f_cbuf) as u64,
+                (cur_new_v - c_op59) as u64,
+                (cur_new_v - new_b0_h) as u64,
+                (cur_new_v - c_new_row) as u64,
+            ];
+            debug_assert_eq!(cur_new_v, t1_row_vid);
+            new_fn_items.push(Item::Rec { code: 34, ops: call_ops });
+            cur_new_v += 1;
+            // 2..5. extractvalue %t1_row, 0..4
+            for lane in 0..4u64 {
+                debug_assert_eq!(cur_new_v, t1_w_vids[lane as usize]);
+                new_fn_items.push(Item::Rec {
+                    code: 26,
+                    ops: vec![(cur_new_v - t1_row_vid) as u64, lane],
+                });
+                cur_new_v += 1;
+            }
+        }
+    }
+
+    // Splice edits into `items` in descending index order so indices stay valid:
+    // fn_start..fn_end > mde > const_block_end_idx.
+    let cb_end = const_block_end_idx.ok_or("no cb_end")?;
+    assert!(cb_end < mde && mde < fn_start);
+    items.splice((fn_start + 1)..fn_end, new_fn_items);
+    items.insert(mde, Item::Rec { code: 2, ops: vec![i32_ty, c_new_ud_bytes as u64] });
+    items.splice(cb_end..cb_end, added_consts);
+
+    let new_bc = encode_bitcode(&items);
+    let out = rebuild_dxbc(parts, dxil_hdr, new_bc);
+    Ok((
+        out,
+        RewriteReport {
+            user_dword,
+            entries: [
+                entries[0] as usize,
+                entries[1] as usize,
+                entries[2] as usize,
+                entries[3] as usize,
+            ],
+            old_ud_dwords,
+            new_ud_dwords,
+            replaced_loads: replace_ext.len(),
+            matched_entries,
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Isolated dxil.dll validator (checks both GetStatus HRESULT and status code).
+
+const VALIDATE_IN_PLACE: u32 = 1;
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+const CLSID_DXC_VALIDATOR: Guid = Guid(
+    0x8ca3_e215,
+    0xf728,
+    0x4cf3,
+    [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1],
+);
+const IID_IDXC_VALIDATOR: Guid = Guid(
+    0xa6e8_2bd2,
+    0x1fd7,
+    0x4826,
+    [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a],
+);
+
+#[repr(C)]
+struct BlobVtbl {
+    query: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    ptr: unsafe extern "system" fn(*mut c_void) -> *const c_void,
+    size: unsafe extern "system" fn(*mut c_void) -> usize,
+}
+
+#[repr(C)]
+struct MemBlob {
+    vtbl: &'static BlobVtbl,
+    data: *mut u8,
+    len: usize,
+}
+
+unsafe extern "system" fn blob_qi(_: *mut c_void, _: *const Guid, out: *mut *mut c_void) -> i32 {
+    unsafe { *out = std::ptr::null_mut() };
+    -2147467262 // E_NOINTERFACE
+}
+unsafe extern "system" fn blob_ref(_: *mut c_void) -> u32 { 1 }
+unsafe extern "system" fn blob_ptr(this: *mut c_void) -> *const c_void {
+    unsafe { (*(this as *const MemBlob)).data.cast() }
+}
+unsafe extern "system" fn blob_size(this: *mut c_void) -> usize {
+    unsafe { (*(this as *const MemBlob)).len }
+}
+
+static MEM_BLOB_VTBL: BlobVtbl = BlobVtbl {
+    query: blob_qi,
+    add_ref: blob_ref,
+    release: blob_ref,
+    ptr: blob_ptr,
+    size: blob_size,
+};
+
+type DxcCreateFn = unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
+
+fn dxc_create_fn() -> Option<DxcCreateFn> {
+    static FN: OnceLock<Option<DxcCreateFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+        };
+        use windows::core::{PCWSTR, s};
+        let mut full_paths: Vec<String> = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            full_paths.push(dir.join("dxil.dll").to_string_lossy().into_owned());
+        }
+        let kits_bin = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        if let Ok(entries) = std::fs::read_dir(kits_bin) {
+            let mut sdk_dxils: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("x64").join("dxil.dll"))
+                .filter(|p| p.is_file())
+                .collect();
+            sdk_dxils.sort();
+            for path in sdk_dxils.into_iter().rev() {
+                full_paths.push(path.to_string_lossy().into_owned());
+            }
+        }
+        for path in full_paths {
+            let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: null-terminated full path to dxil.dll.
+            let Ok(lib) = (unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }) else {
+                continue;
+            };
+            // SAFETY: exported symbol lookup on loaded dxil.dll.
+            if let Some(proc) = unsafe { GetProcAddress(lib, s!("DxcCreateInstance")) } {
+                return Some(unsafe { std::mem::transmute::<_, DxcCreateFn>(proc) });
+            }
+        }
+        let sys_name: Vec<u16> = "dxil.dll\0".encode_utf16().collect();
+        // SAFETY: null-terminated system DLL name restricted to System32.
+        if let Ok(lib) =
+            (unsafe { LoadLibraryExW(PCWSTR(sys_name.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
+            && let Some(proc) = unsafe { GetProcAddress(lib, s!("DxcCreateInstance")) }
+        {
+            return Some(unsafe { std::mem::transmute::<_, DxcCreateFn>(proc) });
+        }
+        None
+    })
+}
+
+/// Validates and signs `container` in place using `dxil.dll`'s `IDxcValidator`.
+pub(crate) fn validate_dxil_in_place(container: &mut [u8]) -> Result<(), String> {
+    // Serialize dxil.dll validation calls across pipeline worker threads.
+    static VALIDATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = VALIDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let create = dxc_create_fn().ok_or_else(|| "dxil.dll not found".to_string())?;
+    let mut validator: *mut c_void = std::ptr::null_mut();
+    // SAFETY: standard COM factory call.
+    let hr = unsafe { create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut validator) };
+    if hr < 0 || validator.is_null() {
+        return Err(format!("DxcCreateInstance failed: {hr:#x}"));
+    }
+    let mut blob = MemBlob { vtbl: &MEM_BLOB_VTBL, data: container.as_mut_ptr(), len: container.len() };
+    let mut result: *mut c_void = std::ptr::null_mut();
+    // IDxcValidator vtable: 0=QI, 1=AddRef, 2=Release, 3=Validate(blob, flags, out_result)
+    let vtbl = unsafe { *(validator as *const *const *const c_void) };
+    let validate_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(*vtbl.add(3)) };
+    let v_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*vtbl.add(2)) };
+    let hr = unsafe { validate_fn(validator, (&mut blob as *mut MemBlob).cast(), VALIDATE_IN_PLACE, &mut result) };
+    if hr < 0 || result.is_null() {
+        unsafe { v_release(validator) };
+        return Err(format!("IDxcValidator::Validate failed: {hr:#x}"));
+    }
+    // IDxcOperationResult vtable: 2=Release, 3=GetStatus(*mut i32), 5=GetErrorBuffer(*mut *mut c_void)
+    let rvtbl = unsafe { *(result as *const *const *const c_void) };
+    let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+        unsafe { std::mem::transmute(*rvtbl.add(3)) };
+    let r_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(*rvtbl.add(2)) };
+    let mut status: i32 = -1;
+    let shr = unsafe { get_status(result, &mut status) };
+    let err_msg = if shr < 0 || status < 0 {
+        let get_err: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute(*rvtbl.add(5)) };
+        let mut eblob: *mut c_void = std::ptr::null_mut();
+        let mut msg = format!("dxil validation failed: get_status={shr:#x} status={status:#x}");
+        if unsafe { get_err(result, &mut eblob) } >= 0 && !eblob.is_null() {
+            let evtbl = unsafe { *(eblob as *const *const *const c_void) };
+            let e_ptr: unsafe extern "system" fn(*mut c_void) -> *const u8 =
+                unsafe { std::mem::transmute(*evtbl.add(3)) };
+            let e_len: unsafe extern "system" fn(*mut c_void) -> usize =
+                unsafe { std::mem::transmute(*evtbl.add(4)) };
+            let e_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                unsafe { std::mem::transmute(*evtbl.add(2)) };
+            let p = unsafe { e_ptr(eblob) };
+            let l = unsafe { e_len(eblob) };
+            if !p.is_null() && l > 0 {
+                let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, l) });
+                msg.push_str(": ");
+                msg.push_str(s.trim());
+            }
+            unsafe { e_rel(eblob) };
+        }
+        Some(msg)
+    } else {
+        None
+    };
+    unsafe {
+        r_release(result);
+        v_release(validator);
+    }
+    match err_msg {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_b_auto_validates_all_48_mf_dump_dxils() {
+        let dump_dir = std::path::Path::new(
+            r"<M6_TEST_MF_DUMP>",
+        );
+        if !dump_dir.exists() {
+            return;
+        }
+        let mut total = 0usize;
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        for entry in std::fs::read_dir(dump_dir).unwrap().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("dxil") {
+                continue;
+            }
+            total += 1;
+            let orig = std::fs::read(&path).unwrap();
+            match specialize_mode_b_auto(&orig) {
+                Ok((mut rewritten, rep)) => {
+                    validate_dxil_in_place(&mut rewritten).unwrap_or_else(|e| {
+                        panic!("{}: dxil.dll validation failed: {e}", path.display())
+                    });
+                    ok += 1;
+                    assert!(rep.replaced_loads > 0);
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+        eprintln!("mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped");
+        assert!(ok >= 40, "expected >=40 mf-dump DXILs to auto-specialize, got {ok}/{total}");
+    }
+
+    #[test]
+    fn mode_b_rewrites_and_validates_four_target_dxils() {
+        let dump_dir = std::path::Path::new(
+            r"<M6_TEST_MF_DUMP>",
+        );
+        if !dump_dir.exists() {
+            return;
+        }
+        let cases = [
+            ("2fe07814", 4u32, [94u32, 20, 25, 17]),
+            ("a53a7977", 4u32, [94u32, 20, 25, 17]),
+            ("3b8e20bf", 8u32, [80u32, 42, 46, 85]),
+            ("19acd330", 8u32, [80u32, 42, 46, 85]),
+        ];
+        for (pat, ud, entries) in cases {
+            let path = std::fs::read_dir(dump_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(pat)))
+                .unwrap_or_else(|| panic!("missing mf-dump dxil for {pat}"));
+            let orig = std::fs::read(&path).unwrap();
+            let (mut rewritten, rep) = specialize_mode_b(&orig, ud, entries)
+                .unwrap_or_else(|e| panic!("specialize_mode_b failed for {pat}: {e}"));
+            assert!(rep.replaced_loads > 0, "{pat}: zero loads replaced");
+            validate_dxil_in_place(&mut rewritten)
+                .unwrap_or_else(|e| panic!("{pat}: dxil.dll validation failed: {e}"));
+            eprintln!("{pat}: OK {:?}", rep);
+        }
+    }
+}

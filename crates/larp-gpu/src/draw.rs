@@ -3532,6 +3532,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner(list, p, compute, p.tier1.is_some())
+    }
+
+    fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool, use_tier1: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         list.note_draw_op();
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
@@ -3576,27 +3580,32 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
+        let active_t1 = if use_tier1 { p.tier1.as_deref() } else { None };
+        let (active_root, active_pso) = match active_t1 {
+            Some(t1) => (&t1.root, &t1.pso),
+            None => (&p.root, &p.pso),
+        };
+        let root = active_root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(active_root);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(active_root);
                 }
             }
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != active_pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(active_pso) };
+            self.host_pipeline = active_pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(active_pso);
+            list.keep(active_root);
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -3623,7 +3632,7 @@ impl State {
         } else {
             None
         };
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3654,8 +3663,10 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            let mut tier1_req = active_t1.filter(|t1| t1.stage_idx == stage_idx);
+            let mut tier1_words: Option<[u32; 4]> = None;
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, list_ctx, &mut made) {
+                match self.table_lists(list, t, plan, compute, list_ctx, &mut made, tier1_req, &mut tier1_words) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3698,6 +3709,15 @@ impl State {
             } else {
                 None
             };
+            if let Some(t1) = tier1_req.take() {
+                if tier1_words.is_some() {
+                    crate::pipeline::tier1::record_used(t1.target_idx);
+                } else {
+                    crate::pipeline::tier1::record_fallback(t1.target_idx);
+                    self.scratch.made = made;
+                    return self.bind_inner(list, p, compute, false);
+                }
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3722,6 +3742,9 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                if let Some(w) = tier1_words {
+                    values.extend_from_slice(&w);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -4444,7 +4467,7 @@ impl State {
         };
         let roots = self.roots_ref(compute);
         let mut stores = false;
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             stores |= t.stores || t.stores_images;
             for &(slot, _) in &stage.root_uavs {
@@ -4587,7 +4610,7 @@ impl State {
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             for table_plan in &stage.plan.tables {
                 let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
                     continue;
@@ -4659,7 +4682,7 @@ impl State {
         let mut arguments = arguments;
         // (The draw's line: the dump's own wait adds one.)
         let op = crate::capture::last_op();
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let hash = stage.shader.hash.to_ascii_lowercase();
             let mut entries = wanted.iter().filter(|w| hash.starts_with(w.hash.as_str())).peekable();
             if entries.peek().is_none() {
@@ -5034,7 +5057,7 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
@@ -5086,7 +5109,7 @@ impl State {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
             _ => None,
         };
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let program = stage.shader.hash.to_string();
             if !program.starts_with(&w.hash) {
                 continue;
@@ -5178,7 +5201,7 @@ impl State {
             })
         };
         let mut text = format!("{kind} {}", p.name);
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let _ = write!(text, " | {}: stores {} stores-by-address {}", stage.shader.hash, t.stores, t.stores_by_address);
             if t.host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
@@ -5282,7 +5305,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return Vec::new();
         };
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             // Our own buffers of a program that reads title memory by
             // address or picks buffers from the heap by index.
             let host = &stage.translated().host;
@@ -5486,6 +5509,8 @@ impl State {
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
+        tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
+        tier1_words: &mut Option<[u32; 4]>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5497,7 +5522,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, list_ctx, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, list_ctx, made, lists, tier1_req, tier1_words);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5534,6 +5559,8 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
+        tier1_words: &mut Option<[u32; 4]>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5648,7 +5675,22 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let clean = twins.is_empty() && viewed.is_empty() && reach as usize <= len;
+            if clean
+                && let Some(t1) = tier1_req
+                && t.host.user_data.iter().any(|u| u.index == t1.user_dword && u.root == RootType::Table && u.slot == slot)
+            {
+                let e = t1.entries;
+                if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
+                    built.words.get(e[0]),
+                    built.words.get(e[1]),
+                    built.words.get(e[2]),
+                    built.words.get(e[3]),
+                ) {
+                    *tier1_words = Some([w0, w1, w2, w3]);
+                }
+            }
+            if clean {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -6675,7 +6717,7 @@ impl State {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             for u in &t.used {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {

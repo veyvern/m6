@@ -559,6 +559,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Optional isolated Tier-1 Mode B variant (extra 4-DWORD `b0` row).
+    pub(crate) tier1: Option<Arc<super::tier1::Tier1Variant>>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -892,11 +894,57 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+                if !super::tier1::enabled() || root_dwords_cost(&params) + 4 > 64 {
+                    return None;
+                }
+                let tidx = super::tier1::target_index(&stages[0].0.hash)?;
+                let (ud_param, _) = bound[0].user_data?;
+                let spec = super::tier1::specialized_dxil(tidx, dxil(0))?;
+                if !super::tier1::reserve_pso_slot() {
+                    return None;
+                }
+                let mut t1_params = params.clone();
+                // SAFETY: `ud_param` was pushed as `D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS`.
+                unsafe {
+                    t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
+                }
+                let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, true).ok()?;
+                let t1_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&t1_root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: spec.dxil.as_ptr().cast(),
+                        BytecodeLength: spec.dxil.len(),
+                    },
+                    ..Default::default()
+                };
+                let t1_pso = super::tier1::cached_create_pso(
+                    "compute",
+                    &t1_root_blob,
+                    &[&spec.dxil],
+                    "",
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&t1_desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+                .ok()?;
+                tracing::info!(shader = stages[0].0.hash, "tier1 mode-b: compute PSO created");
+                Some(Arc::new(super::tier1::Tier1Variant {
+                    root: t1_root,
+                    pso: t1_pso,
+                    stage_idx: 0,
+                    target_idx: tidx,
+                    user_dword: spec.user_dword,
+                    entries: spec.entries,
+                }))
+            })();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
+                tier1,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -949,11 +997,52 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+                if !super::tier1::enabled() || quad || stages.len() != 2 || root_dwords_cost(&params) + 4 > 64 {
+                    return None;
+                }
+                let tidx = super::tier1::target_index(&stages[1].0.hash)?;
+                let (ud_param, _) = bound[1].user_data?;
+                let spec = super::tier1::specialized_dxil(tidx, dxil(1))?;
+                if !super::tier1::reserve_pso_slot() {
+                    return None;
+                }
+                let mut t1_params = params.clone();
+                // SAFETY: `ud_param` was pushed as `D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS`.
+                unsafe {
+                    t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
+                }
+                let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
+                let t1_ps = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: spec.dxil.as_ptr().cast(),
+                    BytecodeLength: spec.dxil.len(),
+                };
+                let t1_pso = super::tier1::cached_create_pso(
+                    "mesh",
+                    &t1_root_blob,
+                    &[dxil(0), &spec.dxil],
+                    &state,
+                    |cached| {
+                        tier1_mesh_pipeline(&host.device, &t1_root, code(0), t1_ps, g, sample_mask, depth_bounds, cached)
+                    },
+                )
+                .ok()?;
+                tracing::info!(shader = stages[1].0.hash, "tier1 mode-b: mesh+pixel PSO created");
+                Some(Arc::new(super::tier1::Tier1Variant {
+                    root: t1_root,
+                    pso: t1_pso,
+                    stage_idx: 1,
+                    target_idx: tidx,
+                    user_dword: spec.user_dword,
+                    entries: spec.entries,
+                }))
+            })();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
+                tier1,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1076,11 +1165,61 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+            if !super::tier1::enabled()
+                || quad
+                || depth_bounds
+                || rect_gs.is_some()
+                || stages.len() != 2
+                || root_dwords_cost(&params) + 4 > 64
+            {
+                return None;
+            }
+            let tidx = super::tier1::target_index(&stages[1].0.hash)?;
+            let (ud_param, _) = bound[1].user_data?;
+            let spec = super::tier1::specialized_dxil(tidx, dxil(1))?;
+            if !super::tier1::reserve_pso_slot() {
+                return None;
+            }
+            let mut t1_params = params.clone();
+            // SAFETY: `ud_param` was pushed as `D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS`.
+            unsafe {
+                t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
+            }
+            let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
+            // SAFETY: plain description; `ManuallyDrop` matches `with_cached` (no refcount churn).
+            let mut t1_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
+            t1_desc.pRootSignature = unsafe { std::mem::transmute_copy(&t1_root) };
+            t1_desc.PS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: spec.dxil.as_ptr().cast(),
+                BytecodeLength: spec.dxil.len(),
+            };
+            let t1_pso = super::tier1::cached_create_pso(
+                "graphics",
+                &t1_root_blob,
+                &[dxil(0), &spec.dxil],
+                &state,
+                |cached| unsafe {
+                    host.device.CreateGraphicsPipelineState(&*with_cached(&*t1_desc, cached, |d, c| d.CachedPSO = c))
+                },
+            )
+            .ok()?;
+            tracing::info!(shader = stages[1].0.hash, "tier1 mode-b: graphics+pixel PSO created");
+            Some(Arc::new(super::tier1::Tier1Variant {
+                root: t1_root,
+                pso: t1_pso,
+                stage_idx: 1,
+                target_idx: tidx,
+                user_dword: spec.user_dword,
+                entries: spec.entries,
+            }))
+        })();
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
+            tier1,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1351,6 +1490,95 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+/// Computes total D3D12 root-signature DWORD cost (`<= 64` hardware limit).
+fn root_dwords_cost(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            // SAFETY: union variant matches `ParameterType`.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
+/// Creates a Tier-1 mesh+pixel PSO directly without touching Tier-0 `pipeline::blobs`.
+fn tier1_mesh_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    sample_mask: u32,
+    depth_bounds: bool,
+    cached: Option<&[u8]>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream<D> {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
+    let cast;
+    let dev2 = match device2(device) {
+        Some(d) => d,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
+    let create = |ptr: *mut std::ffi::c_void, len: usize| {
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: len, pPipelineStateSubobjectStream: ptr };
+        // SAFETY: `desc` points at live stack subobject stream.
+        unsafe { dev2.CreatePipelineState(&desc) }
+    };
+    let cpso = cached_pso(cached);
+    if depth_bounds {
+        let mut s = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+            cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cpso),
+        };
+        create(std::ptr::from_mut(&mut s).cast(), size_of_val(&s))
+    } else {
+        let mut s = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+            cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cpso),
+        };
+        create(std::ptr::from_mut(&mut s).cast(), size_of_val(&s))
     }
 }
 

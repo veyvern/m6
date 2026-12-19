@@ -13,10 +13,13 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -48,6 +51,15 @@ pub(crate) enum Place {
     Execute,
     /// After the send: the ranges the flight declares, until the return.
     After,
+    /// `Host::submit` sub-stages for `texture_send` and `small_send` dissection.
+    MipsTrim,
+    MipsOps,
+    TexDrain,
+    TexMirror,
+    OpenUses,
+    CopySendRefs,
+    SparseSend,
+    PoolHeapSend,
     /// A submission that is waited for: from its execute to the return.
     Sync,
     // Outside `Host::submit`.
@@ -84,9 +96,60 @@ pub(crate) enum Kind {
     Host,
 }
 
+const N_PLACES: usize = 34;
+const PLACE_NAMES: [&str; N_PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+    "pieces_send", "texture_send", "small_send", "card_before", "execute", "after",
+    "mips_trim", "mips_ops", "tex_drain", "tex_mirror", "open_uses", "copy_send_refs", "sparse_send", "poolheap_send",
+    "sync",
+    "queue", "join", "most", "land", "release", "present", "signal", "wait", "frame_wait",
+];
+
+static STAGE_NS: [AtomicU64; N_PLACES] = [const { AtomicU64::new(0) }; N_PLACES];
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Active `(place, start)` when `LARP_CARD_TIMES` stage timing is on.
+    static TIMED: RefCell<Option<(Place, Instant)>> = const { RefCell::new(None) };
+}
+
+#[inline(always)]
+fn finish_timed(entry: Option<(Place, Instant)>) {
+    if let Some((place, start)) = entry {
+        STAGE_NS[place as usize].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+/// Logs per-frame `Host::submit` stage timings when `LARP_CARD_TIMES` is set.
+pub(crate) fn report(frames: f64) {
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let f = frames;
+    let mut items: Vec<(&str, f64)> = Vec::with_capacity(N_PLACES);
+    let mut submit_total = 0.0;
+    for i in 0..N_PLACES {
+        let ns = STAGE_NS[i].swap(0, Relaxed);
+        if ns == 0 {
+            continue;
+        }
+        let ms = ns as f64 / 1e6 / f;
+        if i <= Place::Sync as usize {
+            submit_total += ms;
+        }
+        if ms >= 0.01 {
+            items.push((PLACE_NAMES[i], ms));
+        }
+    }
+    if items.is_empty() {
+        return;
+    }
+    items.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let list: String = items.iter().map(|(n, ms)| format!("{n}={ms:.2}")).collect::<Vec<_>>().join(" ");
+    tracing::info!(
+        "submit stages (LARP_CARD_TIMES), ms/frame over {frames} frames: submit_total={submit_total:.2}; {list}"
+    );
 }
 
 fn of(place: Place) -> Zone {
@@ -111,6 +174,14 @@ fn of(place: Place) -> Zone {
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
+        Place::MipsTrim => at!("submit: mips_trim"),
+        Place::MipsOps => at!("submit: mips_ops"),
+        Place::TexDrain => at!("submit: tex_drain"),
+        Place::TexMirror => at!("submit: tex_mirror"),
+        Place::OpenUses => at!("submit: open_uses"),
+        Place::CopySendRefs => at!("submit: copy_send_refs"),
+        Place::SparseSend => at!("submit: sparse_send"),
+        Place::PoolHeapSend => at!("submit: poolheap_send"),
         Place::Sync => at!("submit: waited-for submission"),
         Place::Queue => at!("the title's ExecuteCommandLists"),
         Place::Join => at!("execute_late: join the line"),
@@ -129,30 +200,69 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    outer_timed: Option<Place>,
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = crate::cardzones::times();
+    let outer_timed = if timed {
+        let now = Instant::now();
+        TIMED.with(|t| {
+            let prev = t.replace(Some((place, now)));
+            if let Some((p, start)) = prev {
+                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
+                Some(p)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_timed, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_timed, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = crate::cardzones::times();
+    let outer_timed = if timed {
+        let now = Instant::now();
+        TIMED.with(|t| {
+            let prev = t.replace(Some((Place::Lock, now)));
+            if let Some((p, start)) = prev {
+                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
+                Some(p)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_timed, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_timed, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            let outer = self.outer_timed.take();
+            TIMED.with(|t| {
+                let prev = t.replace(outer.map(|p| (p, Instant::now())));
+                finish_timed(prev);
+            });
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +277,14 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::cardzones::times() {
+        let now = Instant::now();
+        TIMED.with(|t| {
+            if let Some((p, start)) = t.replace(Some((place, now))) {
+                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
+            }
+        });
+    }
     if !larp_tracy::ON {
         return;
     }

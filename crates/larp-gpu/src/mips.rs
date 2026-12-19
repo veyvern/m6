@@ -1103,6 +1103,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, true, image.as_ref(), DETILED_BYTES, kept_check());
+            if !d.gpu.is_empty() || d.upload.is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -2117,6 +2120,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 && let Some(loading) = record.loaded.as_mut()
             {
                 loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            }
+            if d.upload.is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });

@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 18] = [
+const RUNTIME_ONLY: [&str; 19] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -67,6 +67,7 @@ const RUNTIME_ONLY: [&str; 18] = [
     "LARP_SUBMIT_AHEAD",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_PRESENT_QUEUE",
+    "LARP_ELIDE_BOUNDARY_SYNC",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

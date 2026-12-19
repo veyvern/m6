@@ -19,8 +19,11 @@ cbuffer Params : register(b0) {
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint x = id.x, y = id.y;
+void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
+    // 8x8 block microtile mapping (8x4 per Ada Wave32): halves 32-byte memory
+    // sectors per wave on Sw4Kb microtiles while remaining 100% bijective.
+    uint x = gid.x * 8u + (gidx & 7u);
+    uint y = gid.y * 8u + (gidx >> 3u);
     if (x >= width || y >= height) return;
     uint src = (((y >> block_h_log2) * blocks_per_row) + (x >> block_w_log2)) * block_bytes;
     src |= ((x & 1) != 0 ? x0 : 0) | ((x & 2) != 0 ? x1 : 0);
@@ -547,7 +550,7 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.footprint.Offset,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        list.Dispatch(prepared.params[0].div_ceil(8), prepared.params[1].div_ceil(8), 1);
     }
 }
 

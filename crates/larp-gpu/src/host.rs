@@ -11586,6 +11586,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
+        // Logical replay setup barrier positions deferred until group boundaries are final
+        // (`LARP_ELIDE_BOUNDARY_SYNC`, default on): barriers at outer `ExecuteCommandLists`
+        // boundaries are elided per D3D12 Enhanced Barriers API scope guarantees.
+        let mut replay_syncs: Vec<usize> = Vec::new();
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
@@ -11720,11 +11724,12 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
-            {
-                lists.push(Some(sync));
+            if repeat.again && repeat.syncs {
+                if late && queue == crate::queues::GRAPHICS && elide_boundary_sync_on() {
+                    replay_syncs.push(lists.len());
+                } else if let Some(sync) = self.sync_list(this_submission) {
+                    lists.push(Some(sync));
+                }
             }
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
@@ -11897,7 +11902,11 @@ impl Host {
         }
         let deferred_sends_signal = if queue == crate::queues::GRAPHICS && late {
             if !pre_lists.is_empty() {
+                let pre_len = pre_lists.len();
                 prepend_pre_lists(&mut pre_lists, &mut lists, &mut ends);
+                for pos in &mut replay_syncs {
+                    *pos += pre_len;
+                }
             }
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
@@ -11966,6 +11975,21 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
+                // Materialize only replay setup barriers strictly interior to an
+                // ExecuteCommandLists group; boundary barriers are guaranteed by D3D12.
+                if !replay_syncs.is_empty() {
+                    let interior = interior_replay_syncs(lists.len(), &ends, &replay_syncs);
+                    for pos in interior.into_iter().rev() {
+                        if let Some(sync) = self.sync_list(this_submission) {
+                            lists.insert(pos, Some(sync));
+                            for end in &mut ends {
+                                if *end > pos {
+                                    *end += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -15310,6 +15334,40 @@ fn present_queue_on() -> bool {
         !std::env::var("LARP_PRESENT_QUEUE")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+/// `LARP_ELIDE_BOUNDARY_SYNC` (default on; `0`/`off`/`false`/`no` disables).
+fn elide_boundary_sync_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_ELIDE_BOUNDARY_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Returns deduplicated sorted positions strictly interior to an `ExecuteCommandLists`
+/// group (`0 < pos < list_len` and not on a group boundary in `ends`).
+fn interior_replay_syncs(list_len: usize, ends: &[usize], positions: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = positions
+        .iter()
+        .copied()
+        .filter(|&pos| pos > 0 && pos < list_len && !ends.contains(&pos))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod replay_sync_elision_tests {
+    use super::interior_replay_syncs;
+
+    #[test]
+    fn elides_boundary_and_standalone_keeps_interior_deduped() {
+        assert!(interior_replay_syncs(0, &[], &[0]).is_empty());
+        assert!(interior_replay_syncs(3, &[2], &[0, 2, 3]).is_empty());
+        assert_eq!(interior_replay_syncs(5, &[2], &[0, 1, 1, 2, 3, 4, 5]), vec![1, 3, 4]);
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's

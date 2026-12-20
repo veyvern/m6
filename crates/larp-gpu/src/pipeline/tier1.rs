@@ -73,6 +73,7 @@ static FALLBACK: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
 
 pub(crate) struct SpecializedDxil {
     pub(crate) dxil: Vec<u8>,
+    #[allow(dead_code)]
     pub(crate) user_dword: u32,
     pub(crate) entries: [usize; 4],
     pub(crate) guards: Vec<(usize, u32)>,
@@ -85,12 +86,17 @@ pub(crate) struct Tier1Variant {
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) stage_idx: usize,
     pub(crate) target_idx: usize,
+    #[allow(dead_code)]
     pub(crate) user_dword: u32,
+    /// Precomputed root table slot feeding `user_dword` (avoids per-draw `user_data` scan).
+    pub(crate) user_table_slot: Option<u8>,
     pub(crate) entries: [usize; 4],
     /// Runtime bind-time `(entry, max_bias)` guards on `user_dword` for clamp elimination.
     pub(crate) guards: Vec<(usize, u32)>,
     /// Independent promoted Root CBVs (`b0`/`b1, space99`): `(user_dword, entry, span_bytes, root_param)`.
     pub(crate) cbvs: Vec<(u32, usize, u32, u32)>,
+    /// Precomputed root table slots feeding `cbvs[0]` and `cbvs[1]`.
+    pub(crate) cbv_table_slots: [Option<u8>; 2],
 }
 
 // SAFETY: D3D12 root signatures and pipeline state objects are immutable and free-threaded.

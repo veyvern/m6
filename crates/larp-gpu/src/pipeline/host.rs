@@ -942,15 +942,23 @@ impl HostPipeline {
                 )
                 .ok()?;
                 tracing::info!(shader = stages[0].0.hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
+                let ud = &bound[0].translated().host.user_data;
+                let user_table_slot = ud.iter().find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+                let mut cbv_table_slots = [None; 2];
+                for (ci, &(cbv_ud, _, _, _)) in cbvs.iter().enumerate().take(2) {
+                    cbv_table_slots[ci] = ud.iter().find(|u| u.index == cbv_ud && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+                }
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
                     stage_idx: 0,
                     target_idx: tidx,
                     user_dword: spec.user_dword,
+                    user_table_slot,
                     entries: spec.entries,
                     guards: spec.guards.clone(),
                     cbvs,
+                    cbv_table_slots,
                 }))
             })();
             return Some(HostPipeline {
@@ -1054,15 +1062,23 @@ impl HostPipeline {
                 )
                 .ok()?;
                 tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: mesh+pixel PSO created");
+                let ud = &bound[1].translated().host.user_data;
+                let user_table_slot = ud.iter().find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+                let mut cbv_table_slots = [None; 2];
+                for (ci, &(cbv_ud, _, _, _)) in cbvs.iter().enumerate().take(2) {
+                    cbv_table_slots[ci] = ud.iter().find(|u| u.index == cbv_ud && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+                }
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
                     stage_idx: 1,
                     target_idx: tidx,
                     user_dword: spec.user_dword,
+                    user_table_slot,
                     entries: spec.entries,
                     guards: spec.guards.clone(),
                     cbvs,
+                    cbv_table_slots,
                 }))
             })();
             return Some(HostPipeline {
@@ -1244,15 +1260,23 @@ impl HostPipeline {
             )
             .ok()?;
             tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
+            let ud = &bound[1].translated().host.user_data;
+            let user_table_slot = ud.iter().find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+            let mut cbv_table_slots = [None; 2];
+            for (ci, &(cbv_ud, _, _, _)) in cbvs.iter().enumerate().take(2) {
+                cbv_table_slots[ci] = ud.iter().find(|u| u.index == cbv_ud && u.root == larp_shader::RootType::Table).map(|u| u.slot);
+            }
             Some(Arc::new(super::tier1::Tier1Variant {
                 root: t1_root,
                 pso: t1_pso,
                 stage_idx: 1,
                 target_idx: tidx,
                 user_dword: spec.user_dword,
+                user_table_slot,
                 entries: spec.entries,
                 guards: spec.guards.clone(),
                 cbvs,
+                cbv_table_slots,
             }))
         })();
         Some(HostPipeline {

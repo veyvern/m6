@@ -291,7 +291,57 @@ fn extract_dxil_bitcode(container: &[u8]) -> Option<(Vec<(u32, Vec<u8>)>, Vec<u8
     Some((parts, dxil_hdr?, bitcode?))
 }
 
-fn rebuild_dxbc(mut parts: Vec<(u32, Vec<u8>)>, mut dxil_hdr: Vec<u8>, bc: Vec<u8>) -> Vec<u8> {
+/// Dedicated D3D12 register space for Tier-1 promoted Root CBV (`b0, space99`).
+pub(crate) const TIER1_CBV_SPACE: u32 = 99;
+
+/// Minimum constant-offset raw-buffer loads on one `t252` entry to justify
+/// promoting that binding to a native Root CBV (`+2` root DWORDs).
+const CBV_PROMO_MIN_LOADS: usize = 16;
+
+fn append_psv0_cbv(psv: &mut Vec<u8>, space: u32, reg: u32) -> bool {
+    if psv.len() < 12 {
+        return false;
+    }
+    let hdr_sz = u32::from_le_bytes(psv[0..4].try_into().unwrap()) as usize;
+    if psv.len() < 12 + hdr_sz {
+        return false;
+    }
+    let res_cnt = u32::from_le_bytes(psv[4 + hdr_sz..8 + hdr_sz].try_into().unwrap()) as usize;
+    let res_esize = u32::from_le_bytes(psv[8 + hdr_sz..12 + hdr_sz].try_into().unwrap()) as usize;
+    let table_start = 12 + hdr_sz;
+    if res_esize < 16 || res_esize > 32 || table_start + res_cnt * res_esize > psv.len() {
+        return false;
+    }
+    // DXIL PSV0 orders ResourceBindInfo as CBVs (ResType=2) first, then Samplers/SRVs/UAVs.
+    let mut cbv_end = 0usize;
+    while cbv_end < res_cnt {
+        let off = table_start + cbv_end * res_esize;
+        let rtype = u32::from_le_bytes(psv[off..off + 4].try_into().unwrap());
+        if rtype != 2 {
+            break;
+        }
+        cbv_end += 1;
+    }
+    let insert_at = table_start + cbv_end * res_esize;
+    psv[4 + hdr_sz..8 + hdr_sz].copy_from_slice(&((res_cnt + 1) as u32).to_le_bytes());
+    let mut entry = vec![0u8; res_esize];
+    entry[0..4].copy_from_slice(&2u32.to_le_bytes()); // PSVResourceType::CBV = 2
+    entry[4..8].copy_from_slice(&space.to_le_bytes());
+    entry[8..12].copy_from_slice(&reg.to_le_bytes());
+    entry[12..16].copy_from_slice(&reg.to_le_bytes());
+    if res_esize >= 20 {
+        entry[16..20].copy_from_slice(&13u32.to_le_bytes()); // PSVResourceKind::CBuffer = 13
+    }
+    psv.splice(insert_at..insert_at, entry);
+    true
+}
+
+fn rebuild_dxbc(
+    mut parts: Vec<(u32, Vec<u8>)>,
+    mut dxil_hdr: Vec<u8>,
+    bc: Vec<u8>,
+    add_cbv_space: Option<u32>,
+) -> Vec<u8> {
     let mut dxil_body = Vec::with_capacity(dxil_hdr.len() + bc.len() + 4);
     let bc_size = bc.len() as u32;
     dxil_hdr[20..24].copy_from_slice(&bc_size.to_le_bytes());
@@ -305,6 +355,10 @@ fn rebuild_dxbc(mut parts: Vec<(u32, Vec<u8>)>, mut dxil_hdr: Vec<u8>, bc: Vec<u
     for (fcc, body) in &mut parts {
         if *fcc == u32::from_le_bytes(*b"DXIL") {
             *body = std::mem::take(&mut dxil_body);
+        } else if let Some(sp) = add_cbv_space
+            && *fcc == u32::from_le_bytes(*b"PSV0")
+        {
+            append_psv0_cbv(body, sp, 0);
         }
     }
     let header_len = 32 + parts.len() * 4;
@@ -328,6 +382,16 @@ fn rebuild_dxbc(mut parts: Vec<(u32, Vec<u8>)>, mut dxil_hdr: Vec<u8>, bc: Vec<u
     out
 }
 
+/// Promoted native Root CBV (`b0, space99`) binding descriptor.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CbvPromo {
+    pub(crate) entry: usize,
+    pub(crate) span_bytes: u32,
+    pub(crate) replaced_loads: usize,
+    pub(crate) unique_rows: usize,
+}
+
 /// Summary of a successful Mode B specialization rewrite.
 #[derive(Debug, Clone)]
 pub(crate) struct RewriteReport {
@@ -341,6 +405,8 @@ pub(crate) struct RewriteReport {
     /// Runtime bind-time `(entry, max_bias)` guards on `user_dword` required for
     /// `eliminated_clamps` to be 100% bit-exact (`shift <= max_bias`).
     pub(crate) guards: Vec<(usize, u32)>,
+    /// Optional native Root CBV (`b0, space99`) replacing fixed-offset payload loads.
+    pub(crate) cbv: Option<CbvPromo>,
 }
 
 /// Auto-discovers the busiest `(user_dword, [e0, e1, e2, e3])` `t252` descriptor
@@ -431,7 +497,8 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
         .iter()
         .map(|&ftid| types.get(ftid as usize).is_some_and(|(c, o)| *c == 21 && o.get(1) == Some(&void_ty)))
         .collect();
-    let (mut f_cbuf, mut f_bind, mut f_annot, mut f_raw) = (None, None, None, None);
+    let (mut f_cbuf, mut f_bind, mut f_annot, mut f_raw, mut f_raw_f32, mut f_heap) =
+        (None, None, None, None, None, None);
     for (&vid, name) in &names {
         if vid >= n_globals && vid < n_globals + n_funcs {
             match name.as_str() {
@@ -439,6 +506,8 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
                 "dx.op.createHandleFromBinding" => f_bind = Some(vid),
                 "dx.op.annotateHandle" => f_annot = Some(vid),
                 "dx.op.rawBufferLoad.i32" => f_raw = Some(vid),
+                "dx.op.rawBufferLoad.f32" => f_raw_f32 = Some(vid),
+                "dx.op.createHandleFromHeap" => f_heap = Some(vid),
                 _ => {}
             }
         }
@@ -454,6 +523,7 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
         Call { fvid: usize, args: Vec<usize> },
         Bin { op: u64, a: usize, b: usize },
         Extract { agg: usize, idx: u64 },
+        Select { t: usize, f: usize },
         Other,
     }
     let mut ssa = HashMap::<usize, S>::new();
@@ -514,6 +584,10 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
                 b: cur.checked_sub(ops[1] as usize).ok_or("bb")?,
             },
             26 => S::Extract { agg: cur.checked_sub(ops[0] as usize).ok_or("ea")?, idx: ops[1] },
+            29 => S::Select {
+                t: cur.checked_sub(ops[0] as usize).ok_or("st")?,
+                f: cur.checked_sub(ops[1] as usize).ok_or("sf")?,
+            },
             _ => S::Other,
         };
         ssa.insert(cur, node);
@@ -624,7 +698,9 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
         }
     };
 
-    // Score each (user_dword, entry) by number of loads + downstream uses of the extracted word.
+    // Score each (user_dword, entry) by immediate uses + 10x downstream payload loads
+    // (traces t252 word -> select/UMin -> createHandleFromHeap -> annotateHandle -> rawBufferLoad).
+    let mut word_to_ud_entry = HashMap::<usize, (u32, u32)>::new();
     let mut by_ud = HashMap::<u32, HashMap<u32, usize>>::new();
     for (&v, node) in &ssa {
         if let S::Extract { agg, idx: 0 } = node
@@ -634,8 +710,62 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
             && t252_h.contains(&args[1])
             && let Some((ud, entry)) = resolve_addr(args[2])
         {
+            word_to_ud_entry.insert(v, (ud, entry));
             let weight = 1 + use_cnt.get(&v).copied().unwrap_or(0);
             *by_ud.entry(ud).or_default().entry(entry).or_default() += weight;
+        }
+    }
+    if let Some(fh) = f_heap {
+        let mut handle_to_ud_entry = HashMap::<usize, (u32, u32)>::new();
+        let resolve_word = |v: usize| -> Option<(u32, u32)> {
+            if let Some(&ue) = word_to_ud_entry.get(&v) {
+                return Some(ue);
+            }
+            match ssa.get(&v)? {
+                S::Select { t, f } => word_to_ud_entry.get(t).or_else(|| word_to_ud_entry.get(f)).copied(),
+                S::Call { args, .. } if args.len() >= 3 => {
+                    for &a in &args[1..3] {
+                        if let Some(&ue) = word_to_ud_entry.get(&a) {
+                            return Some(ue);
+                        }
+                        if let Some(S::Select { t, f }) = ssa.get(&a)
+                            && let Some(&ue) = word_to_ud_entry.get(t).or_else(|| word_to_ud_entry.get(f))
+                        {
+                            return Some(ue);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        let mut raw_h = HashMap::<usize, (u32, u32)>::new();
+        for (&v, node) in &ssa {
+            if let S::Call { fvid, args } = node
+                && *fvid == fh
+                && args.len() >= 2
+                && let Some(ue) = resolve_word(args[1])
+            {
+                raw_h.insert(v, ue);
+            }
+        }
+        for (&v, node) in &ssa {
+            if let S::Call { fvid, args } = node
+                && *fvid == f_annot
+                && args.len() >= 2
+                && let Some(&ue) = raw_h.get(&args[1])
+            {
+                handle_to_ud_entry.insert(v, ue);
+            }
+        }
+        for node in ssa.values() {
+            if let S::Call { fvid, args } = node
+                && (*fvid == f_raw || Some(*fvid) == f_raw_f32)
+                && args.len() >= 2
+                && let Some(&(ud, entry)) = handle_to_ud_entry.get(&args[1])
+            {
+                *by_ud.entry(ud).or_default().entry(entry).or_default() += 10;
+            }
         }
     }
     let (&best_ud, entry_map) = by_ud
@@ -679,7 +809,10 @@ pub(crate) fn specialize_mode_b(
     let mut ud_array_ty_id: Option<usize> = None;
     let mut ud_struct_ty_id: Option<usize> = None;
     let mut i32_ty_id: Option<u64> = None;
+    let mut f32_ty_id: Option<u64> = None;
     let mut void_ty_id: Option<u64> = None;
+    let mut type_block_num_idx = None;
+    let mut type_block_end_idx = None;
     let mut n_globals = 0usize;
     let mut global_ty_ids = Vec::<u64>::new();
     let mut func_ty_ids = Vec::<u64>::new(); // func_idx -> type_id (ptr-to-fn or fn)
@@ -700,7 +833,9 @@ pub(crate) fn specialize_mode_b(
             }
             Item::End => {
                 let ended = in_block.pop().ok_or("block stack underflow")?;
-                if ended == CONSTANTS_BLOCK {
+                if ended == TYPE_BLOCK {
+                    type_block_end_idx = Some(idx);
+                } else if ended == CONSTANTS_BLOCK {
                     const_block_end_idx = Some(idx);
                 } else if ended == FUNCTION_BLOCK
                     && let Some(start) = fn_enter_idx.take()
@@ -722,7 +857,7 @@ pub(crate) fn specialize_mode_b(
                         }
                     }
                     TYPE_BLOCK => match *code {
-                        1 => {} // NUMENTRY
+                        1 => type_block_num_idx = Some(idx), // NUMENTRY
                         19 => {
                             pending_struct_name =
                                 Some(ops.iter().map(|&c| c as u8 as char).collect());
@@ -731,6 +866,8 @@ pub(crate) fn specialize_mode_b(
                             let tid = types.len();
                             if *code == 2 {
                                 void_ty_id = Some(tid as u64);
+                            } else if *code == 3 {
+                                f32_ty_id = Some(tid as u64);
                             } else if *code == 7 && ops.first() == Some(&32) {
                                 i32_ty_id = Some(tid as u64);
                             } else if *code == 20
@@ -854,6 +991,8 @@ pub(crate) fn specialize_mode_b(
     let mut f_create_from_binding = None;
     let mut f_annotate_handle = None;
     let mut f_raw_load_i32 = None;
+    let mut f_raw_load_f32 = None;
+    let mut f_create_from_heap = None;
     let mut f_bin_i32 = None;
     for (&vid, name) in &names {
         if vid >= n_globals && vid < n_globals + n_funcs {
@@ -862,6 +1001,8 @@ pub(crate) fn specialize_mode_b(
                 "dx.op.createHandleFromBinding" => f_create_from_binding = Some(vid),
                 "dx.op.annotateHandle" => f_annotate_handle = Some(vid),
                 "dx.op.rawBufferLoad.i32" => f_raw_load_i32 = Some(vid),
+                "dx.op.rawBufferLoad.f32" => f_raw_load_f32 = Some(vid),
+                "dx.op.createHandleFromHeap" => f_create_from_heap = Some(vid),
                 "dx.op.binary.i32" => f_bin_i32 = Some(vid),
                 _ => {}
             }
@@ -872,6 +1013,8 @@ pub(crate) fn specialize_mode_b(
     let f_annot = f_annotate_handle.ok_or("no annotateHandle")?;
     let f_raw = f_raw_load_i32.ok_or("no rawBufferLoad.i32")?;
     let f_cbuf_ty = func_ty_ids[f_cbuf - n_globals];
+    let f_bind_ty = func_ty_ids[f_bind - n_globals];
+    let f_annot_ty = func_ty_ids[f_annot - n_globals];
 
     // 2. Decode FUNCTION_BLOCK instructions with exact value IDs.
     let (fn_start, fn_end) = fn_block_range.ok_or("no FUNCTION_BLOCK")?;
@@ -958,12 +1101,14 @@ pub(crate) fn specialize_mode_b(
     let mut t252_handles = HashSet::<usize>::new();
     let mut t253_handles = HashSet::<usize>::new();
     let mut raw_b0_handle: Option<usize> = None;
+    let mut raw_b0_resbind_vid: Option<usize> = None;
+    let mut raw_b0_i1_false: Option<usize> = None;
     let mut raw_t252_handles = HashSet::<usize>::new();
     let mut raw_t253_handles = HashSet::<usize>::new();
     for (&v, node) in &ssa {
         if let Ssa::Call { fvid, args } = node
             && *fvid == f_bind
-            && args.len() >= 2
+            && args.len() >= 4
             && let Some(fields) = const_agg.get(&args[1])
             && fields.len() == 4
         {
@@ -972,6 +1117,8 @@ pub(crate) fn specialize_mode_b(
             let class = const_i32.get(&fields[3]).copied();
             if class == Some(2) && space == Some(0) && lower == Some(0) && raw_b0_handle.is_none() {
                 raw_b0_handle = Some(v);
+                raw_b0_resbind_vid = Some(args[1]);
+                raw_b0_i1_false = Some(args[3]);
             } else if class == Some(0) && space == Some(1) && lower == Some(252) {
                 raw_t252_handles.insert(v);
             } else if class == Some(0) && space == Some(1) && lower == Some(253) {
@@ -1156,7 +1303,7 @@ pub(crate) fn specialize_mode_b(
             _ => {}
         }
     }
-    let removable_loads: Vec<usize> =
+    let mut removable_loads: Vec<usize> =
         candidate_loads.into_iter().filter(|l| !load_other_use.contains(l)).collect();
     // Guard: DXIL forbids declaring an external intrinsic (`dx.op.rawBufferLoad.i32`)
     // with zero remaining call sites in the module.
@@ -1367,14 +1514,290 @@ pub(crate) fn specialize_mode_b(
     let mut guards: Vec<(usize, u32)> = entry_max_bias.into_iter().collect();
     guards.sort_unstable_by_key(|&(e, _)| e);
 
+    // Rank 1A: Native Root CBV (`b0, space99`) promotion for fixed-offset uniform payloads.
+    // Detects the busiest `t252` entry on `user_dword` with >= CBV_PROMO_MIN_LOADS constant-offset
+    // `rawBufferLoad.{i32,f32}` calls and lowers them to deduplicated `cbufferLoadLegacy.i32` rows
+    // (+ `bitcast i32 -> float` for `.f32` lanes), eliminating L1/TEX `LDG` + heap-handle chains.
+    struct CbvPlan {
+        entry: u32,
+        cbv_bytes: u32,
+        cbv_dwords: u32,
+        /// Unique 16-byte rows accessed (sorted).
+        rows: Vec<u32>,
+        /// For each `(row, lane)`: `(need_i32, need_f32)`.
+        lanes: std::collections::BTreeMap<(u32, u32), (bool, bool)>,
+        /// `old_extract_vid -> (row, lane, is_f32)`.
+        replace_cbv_ext: HashMap<usize, (u32, u32, bool)>,
+        /// Removable `rawBufferLoad.{i32,f32}` calls.
+        removable_cbv_loads: Vec<usize>,
+    }
+    let mut cbv_plan: Option<CbvPlan> = None;
+    if let (Some(fh), Some(rb_vid), Some(_i1_f), Some(_tb_num), Some(_tb_end)) = (
+        f_create_from_heap,
+        raw_b0_resbind_vid,
+        raw_b0_i1_false,
+        type_block_num_idx,
+        type_block_end_idx,
+    ) && rb_vid >= n_globals + n_funcs
+    {
+        // Map `annotateHandle(createHandleFromHeap(idx))` -> `entry` on `user_dword`.
+        let resolve_word_entry = |v: usize| -> Option<u32> {
+            if let Some(&e) = t252_entry_val.get(&v) {
+                return Some(e);
+            }
+            match ssa.get(&v)? {
+                Ssa::Select { t, f } => t252_entry_val.get(t).or_else(|| t252_entry_val.get(f)).copied(),
+                Ssa::Call { args, .. } if args.len() >= 3 => {
+                    for &a in &args[1..3] {
+                        if let Some(&e) = t252_entry_val.get(&a) {
+                            return Some(e);
+                        }
+                        if let Some(Ssa::Select { t, f }) = ssa.get(&a)
+                            && let Some(&e) = t252_entry_val.get(t).or_else(|| t252_entry_val.get(f))
+                        {
+                            return Some(e);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        let mut raw_heap_entry = HashMap::<usize, u32>::new();
+        for (&v, node) in &ssa {
+            if let Ssa::Call { fvid, args } = node
+                && *fvid == fh
+                && args.len() >= 2
+                && let Some(e) = resolve_word_entry(args[1])
+            {
+                raw_heap_entry.insert(v, e);
+            }
+        }
+        let mut handle_entry = HashMap::<usize, u32>::new();
+        for (&v, node) in &ssa {
+            if let Ssa::Call { fvid, args } = node
+                && *fvid == f_annot
+                && args.len() >= 2
+                && let Some(&e) = raw_heap_entry.get(&args[1])
+            {
+                handle_entry.insert(v, e);
+            }
+        }
+        // Map `base_v = select(is_heap, shl(w, 4), 0 | t253_shift)` -> `entry`.
+        let mut base_entry = HashMap::<usize, u32>::new();
+        let shl4_entry = |v: usize| -> Option<u32> {
+            match ssa.get(&v)? {
+                Ssa::Bin { op: 7, a, b } if const_i32.get(b) == Some(&4) => t252_entry_val.get(a).copied(),
+                _ => None,
+            }
+        };
+        for (&v, node) in &ssa {
+            if let Ssa::Select { t, f } = node {
+                if let Some(e) = shl4_entry(*t) {
+                    base_entry.insert(v, e);
+                } else if let Some(e) = shl4_entry(*f) {
+                    base_entry.insert(v, e);
+                }
+            }
+        }
+        let resolve_const_off = |addr: usize, want_entry: u32| -> Option<u32> {
+            let unwrap = |mut x: usize| -> usize {
+                // Unwrap `UMin(x, 0x7FFFFFC0)` and `UMax(K, add(K, base))` if present.
+                if let Some(f_bin) = f_bin_i32 {
+                    if let Some(Ssa::Call { fvid, args }) = ssa.get(&x)
+                        && *fvid == f_bin
+                        && args.len() >= 3
+                        && const_i32.get(&args[0]) == Some(&40)
+                    {
+                        if const_i32.get(&args[2]) == Some(&CLAMP_MAX) {
+                            x = args[1];
+                        } else if const_i32.get(&args[1]) == Some(&CLAMP_MAX) {
+                            x = args[2];
+                        }
+                    }
+                    if let Some(Ssa::Call { fvid, args }) = ssa.get(&x)
+                        && *fvid == f_bin
+                        && args.len() >= 3
+                        && const_i32.get(&args[0]) == Some(&39)
+                    {
+                        if const_i32.contains_key(&args[1]) {
+                            x = args[2];
+                        } else if const_i32.contains_key(&args[2]) {
+                            x = args[1];
+                        }
+                    }
+                }
+                x
+            };
+            let a = unwrap(addr);
+            if base_entry.get(&a) == Some(&want_entry) {
+                return Some(0);
+            }
+            if let Some(Ssa::Bin { op: 0, a: p, b: q }) = ssa.get(&a) {
+                if base_entry.get(p) == Some(&want_entry) {
+                    return const_i32.get(q).copied();
+                } else if base_entry.get(q) == Some(&want_entry) {
+                    return const_i32.get(p).copied();
+                }
+            }
+            None
+        };
+
+        // Find all constant-offset `rawBufferLoad.{i32,f32}` grouped by `entry`.
+        // `load_info[load_vid] = (entry, byte_off, is_f32)`.
+        let mut load_info = HashMap::<usize, (u32, u32, bool)>::new();
+        for (&v, node) in &ssa {
+            if let Ssa::Call { fvid, args } = node
+                && (*fvid == f_raw || Some(*fvid) == f_raw_load_f32)
+                && args.len() >= 3
+                && let Some(&entry) = handle_entry.get(&args[1])
+                && let Some(off) = resolve_const_off(args[2], entry)
+                && off.is_multiple_of(4)
+                && off + 16 <= 65_536
+            {
+                let is_f32 = Some(*fvid) == f_raw_load_f32;
+                if is_f32 && f32_ty_id.is_none() {
+                    continue;
+                }
+                load_info.insert(v, (entry, off, is_f32));
+            }
+        }
+        // Check all users of every candidate load: only promote loads whose users are all
+        // `extractvalue(load, lane)` with `lane < 4` (no status lane 4).
+        let mut load_bad_use = HashSet::<usize>::new();
+        let mut load_exts = HashMap::<usize, Vec<(usize, u32)>>::new();
+        for (ri, r) in fn_recs.iter().enumerate() {
+            let cur_v = r.val_id.unwrap_or_else(|| {
+                fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+            });
+            if r.code == 26
+                && let Some(ev) = r.val_id
+            {
+                let agg = cur_v - r.ops[0] as usize;
+                if load_info.contains_key(&agg) {
+                    if r.ops[1] < 4 {
+                        load_exts.entry(agg).or_default().push((ev, r.ops[1] as u32));
+                    } else {
+                        load_bad_use.insert(agg);
+                    }
+                    continue;
+                }
+            }
+            let mut mark_bad = |used: usize| {
+                if load_info.contains_key(&used) {
+                    load_bad_use.insert(used);
+                }
+            };
+            match r.code {
+                2 | 28 => {
+                    mark_bad(cur_v - r.ops[0] as usize);
+                    mark_bad(cur_v - r.ops[1] as usize);
+                }
+                3 | 20 | 26 => mark_bad(cur_v - r.ops[0] as usize),
+                29 => {
+                    mark_bad(cur_v - r.ops[0] as usize);
+                    mark_bad(cur_v - r.ops[1] as usize);
+                    mark_bad(cur_v - r.ops[2] as usize);
+                }
+                34 => {
+                    for &rel in &r.ops[4..] {
+                        mark_bad(cur_v - rel as usize);
+                    }
+                }
+                16 => {
+                    for pair in r.ops[1..].chunks_exact(2) {
+                        mark_bad((cur_v as i64 - svbr_decode(pair[0])) as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Group eligible loads by entry and pick the busiest entry (>= CBV_PROMO_MIN_LOADS).
+        let mut by_entry = HashMap::<u32, Vec<(usize, u32, bool)>>::new();
+        for (&lv, &(entry, off, is_f32)) in &load_info {
+            if !load_bad_use.contains(&lv) && load_exts.contains_key(&lv) {
+                by_entry.entry(entry).or_default().push((lv, off, is_f32));
+            }
+        }
+        if let Some((&best_entry, loads)) = by_entry.iter().max_by_key(|(_, v)| v.len())
+            && loads.len() >= CBV_PROMO_MIN_LOADS
+        {
+            // Verify unused-intrinsic guard for both `f_raw` and `f_raw_f32`.
+            let rem_i32 = loads.iter().filter(|&&(_, _, f)| !f).count();
+            let rem_f32 = loads.iter().filter(|&&(_, _, f)| f).count();
+            let total_f32 = f_raw_load_f32
+                .map_or(0, |ff| ssa.values().filter(|n| matches!(n, Ssa::Call { fvid, .. } if *fvid == ff)).count());
+            let i32_ok = removable_loads.len() + rem_i32 < total_raw_calls;
+            let f32_ok = rem_f32 == 0 || rem_f32 < total_f32;
+            if i32_ok && f32_ok {
+                let mut lanes = std::collections::BTreeMap::<(u32, u32), (bool, bool)>::new();
+                let mut replace_cbv_ext = HashMap::<usize, (u32, u32, bool)>::new();
+                let mut removable_cbv_loads = Vec::with_capacity(loads.len());
+                let mut max_end = 0u32;
+                for &(lv, off, is_f32) in loads {
+                    removable_cbv_loads.push(lv);
+                    for &(ev, l) in &load_exts[&lv] {
+                        let byte_off = off + l * 4;
+                        let row = byte_off / 16;
+                        let col = (byte_off / 4) & 3;
+                        max_end = max_end.max(byte_off + 4);
+                        let e = lanes.entry((row, col)).or_insert((false, false));
+                        if is_f32 {
+                            e.1 = true;
+                        } else {
+                            e.0 = true;
+                        }
+                        replace_cbv_ext.insert(ev, (row, col, is_f32));
+                    }
+                }
+                let mut rows: Vec<u32> = lanes.keys().map(|&(r, _)| r).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                // Add 240 B (15 rows) headroom for `row_shift` in `0..=15` (`(bias & 0xFF) >> 4`).
+                let cbv_bytes = max_end.div_ceil(16) * 16 + 240;
+                let cbv_dwords = cbv_bytes / 4;
+                if cbv_bytes > 0 && cbv_bytes <= 65_536 {
+                    cbv_plan = Some(CbvPlan {
+                        entry: best_entry,
+                        cbv_bytes,
+                        cbv_dwords,
+                        rows,
+                        lanes,
+                        replace_cbv_ext,
+                        removable_cbv_loads,
+                    });
+                }
+            }
+        }
+    }
+
+    // When `cbv_plan` is active, reserve lane 3 (`t1_w_vids[3]`) for `row_shift = (bias & 0xFF) >> 4`
+    // so 16-byte-aligned fed-heap buffers (not just 256-byte-aligned ones) hit hardware `ULDC`
+    // with `fb = 0` (`aligned_va = addr & !0xFF`, `regIndex = row + row_shift`).
+    if cbv_plan.is_some() {
+        replace_ext.retain(|_, slot| *slot < 3);
+        matched_entries[3] = 0;
+        // Recompute `removable_loads` since slot 3's `t252` load is now kept.
+        let keep_loads: HashSet<usize> = replace_ext
+            .keys()
+            .filter_map(|ev| match ssa.get(ev) {
+                Some(Ssa::Extract { agg, .. }) => Some(*agg),
+                _ => None,
+            })
+            .collect();
+        removable_loads.retain(|l| keep_loads.contains(l));
+    }
+
     let delete_vids: HashSet<usize> = replace_ext
         .keys()
         .copied()
         .chain(removable_loads)
         .chain(clamp_replace.keys().copied())
+        .chain(cbv_plan.iter().flat_map(|p| p.replace_cbv_ext.keys().copied()))
+        .chain(cbv_plan.iter().flat_map(|p| p.removable_cbv_loads.iter().copied()))
         .collect();
 
-    // 3. Apply edits to TYPE_BLOCK (`UserData` array length += 4).
+    // 3. Apply edits to TYPE_BLOCK (`UserData` array length += 4, plus optional `%Tier1Cbv`).
     if let Some(new_tid) = reuse_new_arr_tid {
         if let Item::Rec { ops, .. } = &mut items[type_item_idx[ud_struct_tid]] {
             ops[1] = new_tid as u64;
@@ -1382,9 +1805,31 @@ pub(crate) fn specialize_mode_b(
     } else if let Item::Rec { ops, .. } = &mut items[ud_arr_item_idx] {
         ops[0] = u64::from(new_ud_dwords);
     }
+    let mut added_types = Vec::<Item>::new();
+    let cbv_ptr_tid = if let Some(plan) = &cbv_plan {
+        let arr_tid = types.len() as u64;
+        let struct_tid = arr_tid + 1;
+        let ptr_tid = arr_tid + 2;
+        added_types.push(Item::Rec { code: 11, ops: vec![u64::from(plan.cbv_dwords), i32_ty] });
+        added_types.push(Item::Rec {
+            code: 19,
+            ops: b"Tier1Cbv".iter().map(|&b| u64::from(b)).collect(),
+        });
+        added_types.push(Item::Rec { code: 20, ops: vec![0, arr_tid] });
+        added_types.push(Item::Rec { code: 8, ops: vec![struct_tid, 0] }); // TYPE_CODE_POINTER
+        if let Some(num_idx) = type_block_num_idx
+            && let Item::Rec { ops, .. } = &mut items[num_idx]
+            && !ops.is_empty()
+        {
+            ops[0] += 3;
+        }
+        Some(ptr_tid)
+    } else {
+        None
+    };
 
-    // 4. Append constants to CONSTANTS_BLOCK: `new_ud_bytes`, `new_row`, and updated
-    // `ResourceProperties{13, new_ud_bytes}` for `b0`'s `annotateHandle`.
+    // 4. Append constants to CONSTANTS_BLOCK: `new_ud_bytes`, `new_row`, updated
+    // `ResourceProperties{13, new_ud_bytes}` for `b0`, plus optional Tier-1 Root CBV constants.
     let c_op59 = const_i32
         .iter()
         .find_map(|(&v, &val)| {
@@ -1409,12 +1854,82 @@ pub(crate) fn specialize_mode_b(
     next_const_vid += 1;
     let c_new_b0_props = next_const_vid;
     next_const_vid += 1;
-    let const_delta = next_const_vid - old_base; // +3
     added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
     added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(i64::from(new_ud_bytes))] });
     added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(i64::from(new_row))] });
     added_consts.push(Item::Rec { code: 1, ops: vec![props_ty] });
     added_consts.push(Item::Rec { code: 7, ops: vec![c_props_kind, c_new_ud_bytes as u64] });
+
+    struct CbvConsts {
+        c_undef: usize,
+        c_id1: usize,
+        c_space: usize,
+        c_bytes: usize,
+        c_zero: usize,
+        c_op217: usize,
+        c_op216: usize,
+        c_resbind: usize,
+        c_props: usize,
+        c_i1_false: usize,
+        row_consts: HashMap<u32, usize>,
+    }
+    let cbv_consts = if let (Some(plan), Some(ptr_tid)) = (&cbv_plan, cbv_ptr_tid) {
+        let rb_vid = raw_b0_resbind_vid.ok_or("no rb_vid")?;
+        let (rb_ty, _, rb_ops) = consts.get(rb_vid - (n_globals + n_funcs)).ok_or("rb oob")?;
+        let rb_ty = *rb_ty;
+        let c_class2 = rb_ops[3];
+        let c_i1_false = raw_b0_i1_false.ok_or("no i1_false")?;
+
+        let c_undef = next_const_vid;
+        next_const_vid += 1;
+        added_consts.push(Item::Rec { code: 1, ops: vec![ptr_tid] });
+        added_consts.push(Item::Rec { code: 3, ops: vec![] }); // CST_CODE_UNDEF
+
+        added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
+        let mut push_i32 = |val: i64| -> usize {
+            let v = next_const_vid;
+            next_const_vid += 1;
+            added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(val)] });
+            v
+        };
+        let c_id1 = push_i32(1);
+        let c_space = push_i32(i64::from(TIER1_CBV_SPACE));
+        let c_bytes = push_i32(i64::from(plan.cbv_bytes));
+        let c_zero = push_i32(0);
+        let c_op217 = push_i32(217);
+        let c_op216 = push_i32(216);
+        let mut row_consts = HashMap::with_capacity(plan.rows.len());
+        for &r in &plan.rows {
+            row_consts.insert(r, push_i32(i64::from(r)));
+        }
+        let c_resbind = next_const_vid;
+        next_const_vid += 1;
+        added_consts.push(Item::Rec { code: 1, ops: vec![rb_ty] });
+        added_consts.push(Item::Rec {
+            code: 7,
+            ops: vec![c_zero as u64, c_zero as u64, c_space as u64, c_class2],
+        });
+        let c_props = next_const_vid;
+        next_const_vid += 1;
+        added_consts.push(Item::Rec { code: 1, ops: vec![props_ty] });
+        added_consts.push(Item::Rec { code: 7, ops: vec![c_props_kind, c_bytes as u64] });
+        Some(CbvConsts {
+            c_undef,
+            c_id1,
+            c_space,
+            c_bytes,
+            c_zero,
+            c_op217,
+            c_op216,
+            c_resbind,
+            c_props,
+            c_i1_false,
+            row_consts,
+        })
+    } else {
+        None
+    };
+    let const_delta = next_const_vid - old_base;
 
     // 5. Update `METADATA_BLOCK` CBV `b0` size (`old_ud_bytes` -> `new_ud_bytes`).
     // Find `old_ud_bytes` constant value IDs used in metadata.
@@ -1462,7 +1977,8 @@ pub(crate) fn specialize_mode_b(
         matches!(&items[*mi], Item::Rec { code: 2, ops } if ops.len() == 2 && ops[0] == i32_ty && const_i32.get(&(ops[1] as usize)) == Some(&want))
     };
     let mut cbv_node_item_idx = None;
-    for &ri in &md_recs {
+    let mut cbv_node_md_1based = None;
+    for (mi, &ri) in md_recs.iter().enumerate() {
         if let Item::Rec { code: 3, ops } = &items[ri]
             && ops.len() == 8
             && md_is_i32(ops[0], 0)
@@ -1474,27 +1990,65 @@ pub(crate) fn specialize_mode_b(
             && matches!(&items[sz_item], Item::Rec { code: 2, ops: vops } if vops.len() == 2 && vops[0] == i32_ty && old_ud_bytes_vids.contains(&vops[1]))
         {
             cbv_node_item_idx = Some(ri);
+            cbv_node_md_1based = Some((mi + 1) as u64);
             break;
         }
     }
     // Insert a dedicated METADATA_VALUE(i32, c_new_ud_bytes) right before the end of METADATA_BLOCK
     // and point ONLY the CBV `b0` node's ops[6] to it (so other metadata using `old_ud_bytes` stay intact).
-    let new_md_1based = (md_recs.len() + 1) as u64;
+    let mut next_md_1based = (md_recs.len() + 1) as u64;
+    let new_md_1based = next_md_1based;
+    next_md_1based += 1;
     let cbv_node_item_idx = cbv_node_item_idx.ok_or("no cbv_node")?;
+    let b0_md_1based = cbv_node_md_1based.ok_or("no b0_md_1based")?;
+    let (b0_empty_str_md, b0_count1_md) = match &items[cbv_node_item_idx] {
+        Item::Rec { ops, .. } => (ops[2], ops[5]),
+        _ => return Err("cbv_node not rec"),
+    };
     if let Item::Rec { ops, .. } = &mut items[cbv_node_item_idx] {
         ops[6] = new_md_1based;
     }
+    let mut added_md = vec![Item::Rec { code: 2, ops: vec![i32_ty, c_new_ud_bytes as u64] }];
+    if let (Some(cc), Some(ptr_tid)) = (&cbv_consts, cbv_ptr_tid) {
+        let cbv_list_idx = md_recs
+            .iter()
+            .copied()
+            .find(|&ri| matches!(&items[ri], Item::Rec { code: 3, ops } if ops.len() == 1 && ops[0] == b0_md_1based))
+            .ok_or("no dx.resources cbv list")?;
+        let mut push_md = |rec: Item| -> u64 {
+            let id = next_md_1based;
+            next_md_1based += 1;
+            added_md.push(rec);
+            id
+        };
+        let md_id1 = push_md(Item::Rec { code: 2, ops: vec![i32_ty, cc.c_id1 as u64] });
+        let md_undef = push_md(Item::Rec { code: 2, ops: vec![ptr_tid, cc.c_undef as u64] });
+        let md_space = push_md(Item::Rec { code: 2, ops: vec![i32_ty, cc.c_space as u64] });
+        let md_zero = push_md(Item::Rec { code: 2, ops: vec![i32_ty, cc.c_zero as u64] });
+        let md_bytes = push_md(Item::Rec { code: 2, ops: vec![i32_ty, cc.c_bytes as u64] });
+        let md_cbv = push_md(Item::Rec {
+            code: 3,
+            ops: vec![md_id1, md_undef, b0_empty_str_md, md_space, md_zero, b0_count1_md, md_bytes, 0],
+        });
+        if let Item::Rec { ops, .. } = &mut items[cbv_list_idx] {
+            ops.push(md_cbv);
+        }
+    }
 
-    // 6. Rebuild FUNCTION_BLOCK with inserted 5 instructions right after `b0_h` and deleted `t252` loads.
+    // 6. Rebuild FUNCTION_BLOCK with inserted instructions right after `b0_h` and deleted loads/clamps.
     let insert_after_ri = *vid_to_rec.get(&b0_h).ok_or("no b0_h rec")?;
     // Pass 1: compute old_vid -> new_vid map.
-    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_base + fn_recs.len() + 8);
+    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_base + fn_recs.len() + 64);
     for v in 0..old_base {
         old_to_new.insert(v, v);
     }
     let mut new_vid = old_base + const_delta;
     let mut t1_row_vid = 0usize;
     let mut t1_w_vids = [0usize; 4];
+    let mut cbv_raw_h_vid = 0usize;
+    let mut cbv_h_vid = 0usize;
+    let mut cbv_row_vids = HashMap::<u32, usize>::new();
+    let mut cbv_val_vids = HashMap::<(u32, u32, bool), usize>::new(); // (row, col, is_f32) -> new_vid
     for (ri, r) in fn_recs.iter().enumerate() {
         if let Some(ov) = r.val_id {
             if !delete_vids.contains(&ov) {
@@ -1509,10 +2063,41 @@ pub(crate) fn specialize_mode_b(
                 *slot = new_vid;
                 new_vid += 1;
             }
+            if let Some(plan) = &cbv_plan {
+                cbv_raw_h_vid = new_vid;
+                new_vid += 1;
+                cbv_h_vid = new_vid;
+                new_vid += 1;
+                for &row in &plan.rows {
+                    if row != 0 {
+                        new_vid += 1; // `add i32 %row_shift, c_row`
+                    }
+                    cbv_row_vids.insert(row, new_vid);
+                    new_vid += 1;
+                    for col in 0..4u32 {
+                        if let Some(&(_need_i32, need_f32)) = plan.lanes.get(&(row, col)) {
+                            let w_vid = new_vid;
+                            new_vid += 1;
+                            cbv_val_vids.insert((row, col, false), w_vid);
+                            if need_f32 {
+                                let f_vid = new_vid;
+                                new_vid += 1;
+                                cbv_val_vids.insert((row, col, true), f_vid);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     for (&ext_v, &slot) in &replace_ext {
         old_to_new.insert(ext_v, t1_w_vids[slot]);
+    }
+    if let Some(plan) = &cbv_plan {
+        for (&ext_v, &(row, col, is_f32)) in &plan.replace_cbv_ext {
+            let mapped = *cbv_val_vids.get(&(row, col, is_f32)).ok_or("no cbv_val mapping")?;
+            old_to_new.insert(ext_v, mapped);
+        }
     }
     for (&clamp_v, &biased_v) in &clamp_replace {
         let mapped = *old_to_new.get(&biased_v).ok_or("no biased_v mapping")?;
@@ -1624,19 +2209,118 @@ pub(crate) fn specialize_mode_b(
                 });
                 cur_new_v += 1;
             }
+            // Optional Tier-1 Root CBV (`b0, space99`) handle + deduplicated `cbufferLoadLegacy` rows.
+            if let (Some(plan), Some(cc)) = (&cbv_plan, &cbv_consts) {
+                debug_assert_eq!(cur_new_v, cbv_raw_h_vid);
+                new_fn_items.push(Item::Rec {
+                    code: 34,
+                    ops: vec![
+                        0,
+                        1 << 15,
+                        f_bind_ty,
+                        (cur_new_v - f_bind) as u64,
+                        (cur_new_v - cc.c_op217) as u64,
+                        (cur_new_v - cc.c_resbind) as u64,
+                        (cur_new_v - cc.c_zero) as u64,
+                        (cur_new_v - cc.c_i1_false) as u64,
+                    ],
+                });
+                cur_new_v += 1;
+                debug_assert_eq!(cur_new_v, cbv_h_vid);
+                new_fn_items.push(Item::Rec {
+                    code: 34,
+                    ops: vec![
+                        0,
+                        1 << 15,
+                        f_annot_ty,
+                        (cur_new_v - f_annot) as u64,
+                        (cur_new_v - cc.c_op216) as u64,
+                        (cur_new_v - cbv_raw_h_vid) as u64,
+                        (cur_new_v - cc.c_props) as u64,
+                    ],
+                });
+                cur_new_v += 1;
+                let row_shift_vid = t1_w_vids[3];
+                for &row in &plan.rows {
+                    let row_vid = cbv_row_vids[&row];
+                    let c_row = cc.row_consts[&row];
+                    let idx_vid = if row == 0 {
+                        row_shift_vid
+                    } else {
+                        let add_vid = cur_new_v;
+                        // LLVM 3.7 FUNC_CODE_INST_BINOP (code 2): [rel_a, rel_b, ADD=0]
+                        new_fn_items.push(Item::Rec {
+                            code: 2,
+                            ops: vec![
+                                (cur_new_v - row_shift_vid) as u64,
+                                (cur_new_v - c_row) as u64,
+                                0,
+                            ],
+                        });
+                        cur_new_v += 1;
+                        add_vid
+                    };
+                    debug_assert_eq!(cur_new_v, row_vid);
+                    new_fn_items.push(Item::Rec {
+                        code: 34,
+                        ops: vec![
+                            0,
+                            1 << 15,
+                            f_cbuf_ty,
+                            (cur_new_v - f_cbuf) as u64,
+                            (cur_new_v - c_op59) as u64,
+                            (cur_new_v - cbv_h_vid) as u64,
+                            (cur_new_v - idx_vid) as u64,
+                        ],
+                    });
+                    cur_new_v += 1;
+                    for col in 0..4u32 {
+                        if let Some(&(_need_i32, need_f32)) = plan.lanes.get(&(row, col)) {
+                            let w_vid = cur_new_v;
+                            debug_assert_eq!(w_vid, cbv_val_vids[&(row, col, false)]);
+                            new_fn_items.push(Item::Rec {
+                                code: 26,
+                                ops: vec![(cur_new_v - row_vid) as u64, u64::from(col)],
+                            });
+                            cur_new_v += 1;
+                            if need_f32 {
+                                let f32_ty = f32_ty_id.ok_or("no f32_ty")?;
+                                debug_assert_eq!(cur_new_v, cbv_val_vids[&(row, col, true)]);
+                                // LLVM 3.7 FUNC_CODE_INST_CAST (code 3): [rel_val, dest_ty, CAST_BITCAST=11]
+                                new_fn_items.push(Item::Rec {
+                                    code: 3,
+                                    ops: vec![(cur_new_v - w_vid) as u64, f32_ty, 11],
+                                });
+                                cur_new_v += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     // Splice edits into `items` in descending index order so indices stay valid:
-    // fn_start..fn_end > mde > const_block_end_idx.
+    // fn_start..fn_end > mde > const_block_end_idx > type_block_end_idx.
     let cb_end = const_block_end_idx.ok_or("no cb_end")?;
     assert!(cb_end < mde && mde < fn_start);
     items.splice((fn_start + 1)..fn_end, new_fn_items);
-    items.insert(mde, Item::Rec { code: 2, ops: vec![i32_ty, c_new_ud_bytes as u64] });
+    items.splice(mde..mde, added_md);
     items.splice(cb_end..cb_end, added_consts);
+    if !added_types.is_empty() {
+        let tb_end = type_block_end_idx.ok_or("no tb_end")?;
+        assert!(tb_end < cb_end);
+        items.splice(tb_end..tb_end, added_types);
+    }
 
+    let cbv_report = cbv_plan.as_ref().map(|p| CbvPromo {
+        entry: p.entry as usize,
+        span_bytes: p.cbv_bytes,
+        replaced_loads: p.removable_cbv_loads.len(),
+        unique_rows: p.rows.len(),
+    });
     let new_bc = encode_bitcode(&items);
-    let out = rebuild_dxbc(parts, dxil_hdr, new_bc);
+    let out = rebuild_dxbc(parts, dxil_hdr, new_bc, cbv_report.map(|_| TIER1_CBV_SPACE));
     Ok((
         out,
         RewriteReport {
@@ -1653,6 +2337,7 @@ pub(crate) fn specialize_mode_b(
             matched_entries,
             eliminated_clamps,
             guards,
+            cbv: cbv_report,
         },
     ))
 }
@@ -1849,6 +2534,8 @@ mod tests {
         let mut ok = 0usize;
         let mut skipped = 0usize;
         let mut total_clamps = 0usize;
+        let mut total_cbv_loads = 0usize;
+        let mut total_cbv_shaders = 0usize;
         for entry in std::fs::read_dir(dump_dir).unwrap().filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("dxil") {
@@ -1863,14 +2550,31 @@ mod tests {
                     });
                     ok += 1;
                     total_clamps += rep.eliminated_clamps;
+                    if let Some(c) = rep.cbv {
+                        total_cbv_shaders += 1;
+                        total_cbv_loads += c.replaced_loads;
+                        eprintln!(
+                            "  CBV {} -> ud={} entry={} span={}B loads={} rows={} (entries={:?})",
+                            path.file_name().unwrap().to_string_lossy(),
+                            rep.user_dword,
+                            c.entry,
+                            c.span_bytes,
+                            c.replaced_loads,
+                            c.unique_rows,
+                            rep.entries,
+                        );
+                    }
                     assert!(rep.replaced_loads > 0);
                 }
                 Err(_) => skipped += 1,
             }
         }
-        eprintln!("mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped, {total_clamps} clamps eliminated");
+        eprintln!(
+            "mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped, {total_clamps} clamps, {total_cbv_shaders} CBV shaders ({total_cbv_loads} loads -> ULDC)"
+        );
         assert!(ok >= 40, "expected >=40 mf-dump DXILs to auto-specialize, got {ok}/{total}");
         assert!(total_clamps >= 600, "expected >=600 UMin+UMax clamps eliminated across mf-dump, got {total_clamps}");
+        assert!(total_cbv_loads >= 500, "expected >=500 rawBufferLoads promoted to Root CBV, got {total_cbv_loads}");
     }
 
     #[test]

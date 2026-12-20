@@ -997,6 +997,9 @@ struct Built {
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
     bytes: Vec<TableSlot>,
+    /// 256-byte-aligned `(slot, gpu_va, room_bytes)` for `Constants::At` entries
+    /// so Tier-1 promoted Root CBVs (`b0, space99`) can bind non-fed-heap CBVs.
+    cbv_vas: Vec<(TableSlot, u64, u32)>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -3664,7 +3667,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let mut tier1_req = active_t1.filter(|t1| t1.stage_idx == stage_idx);
-            let mut tier1_words: Option<[u32; 4]> = None;
+            let mut tier1_words: Option<([u32; 4], Option<(u32, u64)>)> = None;
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, list_ctx, &mut made, tier1_req, &mut tier1_words) {
                     Some(view) => Some(view),
@@ -3743,8 +3746,13 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                if let Some(w) = tier1_words {
+                if let Some((w, cbv_bind)) = tier1_words {
                     values.extend_from_slice(&w);
+                    if let Some((cbv_param, cbv_va)) = cbv_bind {
+                        // SAFETY: open list with Tier-1 root signature; `cbv_va` lies inside the
+                        // process-lifetime fed graphics heap buffer and is 256-byte aligned.
+                        unsafe { self.sent.set(list, compute, cbv_param, Arg::Cbv, cbv_va) };
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5510,7 +5518,7 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
         tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
-        tier1_words: &mut Option<[u32; 4]>,
+        tier1_words: &mut Option<([u32; 4], Option<(u32, u64)>)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5560,7 +5568,7 @@ impl State {
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
         tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
-        tier1_words: &mut Option<[u32; 4]>,
+        tier1_words: &mut Option<([u32; 4], Option<(u32, u64)>)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5687,7 +5695,50 @@ impl State {
                         shift <= max_bias
                     })
                 });
+                // When a promoted Root CBV (`b0, space99`) is active:
+                // - Fed-heap CBVs (`w < 0`): align down to 256 B (`aligned_va = addr & !0xFF`)
+                //   and pass `row_shift = (addr & 0xFF) >> 4` in lane 3 of `b0`.
+                // - Non-fed-heap `Constants::At` CBVs (`w >= 0`): bind the 256 B-aligned GPU VA
+                //   recorded in `built.cbv_vas` with `row_shift = 0`.
+                let cbv_bind: Option<Option<(u32, u64, u32)>> = match t1.cbv {
+                    None => Some(None),
+                    Some((entry, span_bytes, cbv_param)) => {
+                        let exact_bytes = span_bytes.saturating_sub(240);
+                        let resolved = (|| {
+                            let &w = built.words.get(entry)?;
+                            if (w as i32) < 0 {
+                                let (va, heap_len) = crate::heapfeed::card_gpu_va_len()?;
+                                let bias = u64::from(w.wrapping_shl(4));
+                                let addr = va.checked_add(bias)?;
+                                let aligned_bias = bias & !0xFF;
+                                let aligned_addr = addr & !0xFF;
+                                let row_shift = ((addr & 0xFF) >> 4) as u32;
+                                if aligned_bias.checked_add(u64::from(span_bytes))? > heap_len {
+                                    return None;
+                                }
+                                Some(Some((cbv_param, aligned_addr, row_shift)))
+                            } else {
+                                let &(_, va, room) = built.cbv_vas.iter().find(|&&(s, _, _)| usize::from(s) == entry)?;
+                                if va == 0 || !va.is_multiple_of(256) || room < exact_bytes {
+                                    return None;
+                                }
+                                Some(Some((cbv_param, va, 0)))
+                            }
+                        })();
+                        if resolved.is_none() {
+                            once!(
+                                entry,
+                                word = format_args!("{:#x}", built.words.get(entry).copied().unwrap_or(0)),
+                                span_bytes,
+                                cbv_vas = built.cbv_vas.len(),
+                                "tier1 mode-b cbv: fallback (slot not in heapfeed or Constants::At)"
+                            );
+                        }
+                        resolved
+                    }
+                };
                 if guards_ok
+                    && let Some(cbv_opt) = cbv_bind
                     && let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
                         built.words.get(e[0]),
                         built.words.get(e[1]),
@@ -5695,7 +5746,11 @@ impl State {
                         built.words.get(e[3]),
                     )
                 {
-                    *tier1_words = Some([w0, w1, w2, w3]);
+                    let (lane3, cbv_arg) = match cbv_opt {
+                        Some((param, addr, row_shift)) => (row_shift, Some((param, addr))),
+                        None => (w3, None),
+                    };
+                    *tier1_words = Some(([w0, w1, w2, lane3], cbv_arg));
                 }
             }
             if clean {
@@ -5905,6 +5960,7 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
+            built.cbv_vas.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
             if from_before
                 && built.entries.len() == built.before.len()
@@ -5994,7 +6050,12 @@ impl State {
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        let mut cbv_va = None;
+                        let ent = self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, &mut cbv_va)?;
+                        if let Some((va, room)) = cbv_va {
+                            built.cbv_vas.push((slot, va, room));
+                        }
+                        ent
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6040,8 +6101,17 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
+                let mut cbv_va = None;
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept, &mut cbv_va);
+                if let Some((va, room)) = cbv_va {
+                    if let Some(slot_va) = built.cbv_vas.iter_mut().find(|(s, _, _)| *s == k as TableSlot) {
+                        slot_va.1 = va;
+                        slot_va.2 = room;
+                    } else {
+                        built.cbv_vas.push((k as TableSlot, va, room));
+                    }
+                }
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6151,7 +6221,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, &mut None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6341,6 +6411,7 @@ impl State {
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
+        cbv_va: &mut Option<(u64, u32)>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -6519,7 +6590,13 @@ impl State {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let room = u64::from(size).next_multiple_of(256);
+                    host.raw_at(index, &buffer, offset, room);
+                    // SAFETY: `buffer` is a live host D3D12 buffer holding these constants for the list.
+                    let va = unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset).unwrap_or(0);
+                    if va != 0 && va.is_multiple_of(256) {
+                        *cbv_va = Some((va, u32::try_from(room).unwrap_or(u32::MAX)));
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)

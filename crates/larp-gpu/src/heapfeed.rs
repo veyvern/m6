@@ -772,6 +772,27 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((fed.buffer.clone(), start, end - start))
 }
 
+/// Lock-free cached `(gpu_virtual_address, byte_len)` of the fed graphics heap
+/// once initialized (zero COM refcount churn per draw).
+pub(crate) fn card_gpu_va_len() -> Option<(u64, u64)> {
+    static VA_LEN: OnceLock<(u64, u64)> = OnceLock::new();
+    if let Some(&pair) = VA_LEN.get() {
+        return Some(pair);
+    }
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Acquire);
+    let fed = FED.get()?;
+    // SAFETY: `fed.buffer` is a committed D3D12 buffer alive for the process lifetime.
+    let va = unsafe { fed.buffer.GetGPUVirtualAddress() };
+    if va == 0 {
+        return None;
+    }
+    Some(*VA_LEN.get_or_init(|| (va, end - start)))
+}
+
 const OUTSIDE_INLINE: usize = 4;
 
 /// Stack-first storage for the disjoint pieces returned by [`outside`].

@@ -2671,9 +2671,16 @@ static EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static EARLY_DETACH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_RETAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_JOIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_ASYNC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_INLINE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_PRESENT_ATTACH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Submission number of the single in-flight async `heap_early()` job on `larp-copy-encode` (0 = idle).
+/// Read and written strictly under `Host::submitted` lock.
+static EARLY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const EARLY_ASYNC_MAX_COPIES: usize = 4096;
 
 /// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
 pub(crate) fn report_early(frames: f64) {
@@ -2681,22 +2688,47 @@ pub(crate) fn report_early(frames: f64) {
     let detach_ns = EARLY_DETACH_NS.swap(0, Ordering::Relaxed);
     let copy_ns = EARLY_COPY_NS.swap(0, Ordering::Relaxed);
     let retain_ns = EARLY_RETAIN_NS.swap(0, Ordering::Relaxed);
+    let join_ns = EARLY_JOIN_NS.swap(0, Ordering::Relaxed);
     let calls = EARLY_CALLS.swap(0, Ordering::Relaxed);
+    let async_calls = EARLY_ASYNC_CALLS.swap(0, Ordering::Relaxed);
+    let inline_calls = EARLY_INLINE_CALLS.swap(0, Ordering::Relaxed);
     let max_ns = EARLY_MAX_NS.swap(0, Ordering::Relaxed);
     let pres = EARLY_PRESENT_ATTACH.swap(0, Ordering::Relaxed);
-    if calls == 0 && ns == 0 && pres == 0 {
+    if calls == 0 && ns == 0 && pres == 0 && join_ns == 0 {
         return;
     }
     let ms = |v: u64| v as f64 / (frames * 1e6);
     tracing::info!(
-        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, copy_send {:.3}, retain {:.3}; {:.1} calls/f, max {:.3} ms, present_attach {pres})",
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, copy_send {:.3}, retain {:.3}, join {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls}], max {:.3} ms, present_attach {pres})",
         ms(ns),
         ms(detach_ns),
         ms(copy_ns),
         ms(retain_ns),
+        ms(join_ns),
         calls as f64 / frames,
         max_ns as f64 / 1e6,
     );
+}
+
+fn retain_early_batch(
+    number: u64,
+    up: Vec<crate::shadow::OwnedSend>,
+    heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+) {
+    let mut buffers: Vec<ID3D12Resource> = Vec::new();
+    let mut shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+    for send in up {
+        if send.own_buffer() {
+            buffers.push(send.upload);
+        }
+        shadows.push(send.copy);
+    }
+    if let Some((queued, _)) = heap {
+        buffers.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+    }
+    if !buffers.is_empty() || !shadows.is_empty() {
+        EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).push((number, buffers, shadows));
+    }
 }
 
 /// The fed heap's queued copies (`crate::heapfeed`) and the uploads of
@@ -2708,11 +2740,48 @@ pub(crate) fn heap_early() {
     let Ok(_submitted) = host.submitted.try_lock() else { return };
     let timed = crate::cardzones::times();
     let t0 = timed.then(std::time::Instant::now);
+    host.finish_pending_early();
     early_let_go();
     let number = STARTED.load(Ordering::SeqCst) + 1;
     let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
     let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
-    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len() + heap.as_ref().map_or(0, |(q, _)| q.len()));
+    let total = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+    if total == 0 {
+        return;
+    }
+    let t1 = timed.then(std::time::Instant::now);
+    if let (Some(t0), Some(t1)) = (t0, t1) {
+        EARLY_DETACH_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
+    }
+    if crate::perf_flags::opt_copy_batch()
+        && total >= ASYNC_COPY_ENCODE_MIN
+        && total <= EARLY_ASYNC_MAX_COPIES
+        && let Some(small) = host.copy_list()
+    {
+        if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
+            let job = CopyEncodeJob { pieces: Vec::new(), up, heap, small, list7 };
+            if copy_encoder().tx.send(job).is_ok() {
+                EARLY_PENDING.store(number, Ordering::Release);
+                EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+                EARLY_ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                if let (Some(t0), Some(t1)) = (t0, t1) {
+                    let now = std::time::Instant::now();
+                    EARLY_COPY_NS.fetch_add(now.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+                    let el = now.duration_since(t0).as_nanos() as u64;
+                    EARLY_NS.fetch_add(el, Ordering::Relaxed);
+                    EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
+                    EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
+                }
+                return;
+            }
+            fail(format_args!("larp-copy-encode worker exited unexpectedly"));
+        }
+        // Fallback: close and return unused list lease before running inline.
+        // SAFETY: open copy list owned exclusively here.
+        let _ = unsafe { small.1.Close() };
+        keep_copy(number, small);
+    }
+    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
     for send in &up {
         copies.push(CopyRef {
             class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -2728,13 +2797,6 @@ pub(crate) fn heap_early() {
             copies.push(CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len });
         }
     }
-    if copies.is_empty() {
-        return;
-    }
-    let t1 = timed.then(std::time::Instant::now);
-    if let (Some(t0), Some(t1)) = (t0, t1) {
-        EARLY_DETACH_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
-    }
     host.copy_send_refs(number, &copies);
     drop(copies);
     let t2 = timed.then(std::time::Instant::now);
@@ -2742,20 +2804,8 @@ pub(crate) fn heap_early() {
         EARLY_COPY_NS.fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
     }
     EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
-    let mut buffers: Vec<ID3D12Resource> = Vec::new();
-    let mut shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
-    for send in up {
-        if send.own_buffer() {
-            buffers.push(send.upload);
-        }
-        shadows.push(send.copy);
-    }
-    if let Some((queued, _)) = heap {
-        buffers.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
-    }
-    if !buffers.is_empty() || !shadows.is_empty() {
-        EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).push((number, buffers, shadows));
-    }
+    EARLY_INLINE_CALLS.fetch_add(1, Ordering::Relaxed);
+    retain_early_batch(number, up, heap);
     if let (Some(t0), Some(t2)) = (t0, t2) {
         let now = std::time::Instant::now();
         EARLY_RETAIN_NS.fetch_add(now.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
@@ -8594,7 +8644,52 @@ impl Host {
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// Detaches pending COPY uploads and, for batches >= `ASYNC_COPY_ENCODE_MIN`,
     /// hands command-list encoding to `larp-copy-encode` so it overlaps `texture_send`.
+    /// Publishes the single pending asynchronous `heap_early()` batch (if any) onto
+    /// `copy_queue` in strict FIFO order. Must be called under `self.submitted` lock
+    /// before any subsequent COPY encoding, COPY execution, COPY fence signal, or settle.
+    fn finish_pending_early(&self) {
+        let number = EARLY_PENDING.load(Ordering::Acquire);
+        if number == 0 {
+            return;
+        }
+        EARLY_PENDING.store(0, Ordering::Release);
+        let t0 = crate::cardzones::times().then(std::time::Instant::now);
+        let res = copy_encoder()
+            .rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .unwrap_or_else(|_| fail(format_args!("larp-copy-encode worker dropped early result")));
+        if let Some(e) = res.error {
+            fail(format_args!("early copies could not be encoded on larp-copy-encode ({e})"));
+        }
+        if res.emitted {
+            let sent = unsafe {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    self.copy_queue.ExecuteCommandLists(&[Some(res.small.1.cast()?)]);
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("early copies could not be sent on the copy queue ({e})"));
+            }
+            for (idx, val) in res.local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+        keep_copy(number, res.small);
+        retain_early_batch(number, res.up, res.heap);
+        if let Some(t0) = t0 {
+            EARLY_JOIN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
     fn begin_async_copy_encode(&self, number: u64) -> PendingCopy {
+        self.finish_pending_early();
         early_let_go();
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8989,6 +9084,7 @@ impl Host {
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        self.finish_pending_early();
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -9097,6 +9193,7 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
+        self.finish_pending_early();
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -11771,6 +11868,7 @@ impl Host {
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
     fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+        self.finish_pending_early();
         if !late() {
             return;
         }

@@ -901,7 +901,7 @@ impl HostPipeline {
                 let tidx = super::tier1::target_index(&stages[0].0.hash)?;
                 let (ud_param, _) = bound[0].user_data?;
                 let spec = super::tier1::specialized_dxil(tidx, dxil(0))?;
-                let extra_dw = 4 + if spec.cbv.is_some() { 2 } else { 0 };
+                let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
                 if root_dwords_cost(&params) + extra_dw > 64 {
                     return None;
                 }
@@ -913,10 +913,14 @@ impl HostPipeline {
                 unsafe {
                     t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
                 }
-                let cbv = spec.cbv.map(|(entry, span)| {
-                    let param = push_tier1_cbv_param(&mut t1_params, D3D12_SHADER_VISIBILITY_ALL);
-                    (entry, span, param)
-                });
+                let cbvs: Vec<(u32, usize, u32, u32)> = spec
+                    .cbvs
+                    .iter()
+                    .map(|&(ud, entry, reg, span)| {
+                        let param = push_tier1_cbv_param(&mut t1_params, reg, D3D12_SHADER_VISIBILITY_ALL);
+                        (ud, entry, span, param)
+                    })
+                    .collect();
                 let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, true).ok()?;
                 let t1_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: borrowed pointer the description never releases.
@@ -937,7 +941,7 @@ impl HostPipeline {
                     },
                 )
                 .ok()?;
-                tracing::info!(shader = stages[0].0.hash, cbv = ?cbv, "tier1 mode-b: compute PSO created");
+                tracing::info!(shader = stages[0].0.hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
@@ -946,7 +950,7 @@ impl HostPipeline {
                     user_dword: spec.user_dword,
                     entries: spec.entries,
                     guards: spec.guards.clone(),
-                    cbv,
+                    cbvs,
                 }))
             })();
             return Some(HostPipeline {
@@ -1014,7 +1018,7 @@ impl HostPipeline {
                 let tidx = super::tier1::target_index(&stages[1].0.hash)?;
                 let (ud_param, _) = bound[1].user_data?;
                 let spec = super::tier1::specialized_dxil(tidx, dxil(1))?;
-                let extra_dw = 4 + if spec.cbv.is_some() { 2 } else { 0 };
+                let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
                 if root_dwords_cost(&params) + extra_dw > 64 {
                     return None;
                 }
@@ -1026,10 +1030,14 @@ impl HostPipeline {
                 unsafe {
                     t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
                 }
-                let cbv = spec.cbv.map(|(entry, span)| {
-                    let param = push_tier1_cbv_param(&mut t1_params, D3D12_SHADER_VISIBILITY_PIXEL);
-                    (entry, span, param)
-                });
+                let cbvs: Vec<(u32, usize, u32, u32)> = spec
+                    .cbvs
+                    .iter()
+                    .map(|&(ud, entry, reg, span)| {
+                        let param = push_tier1_cbv_param(&mut t1_params, reg, D3D12_SHADER_VISIBILITY_PIXEL);
+                        (ud, entry, span, param)
+                    })
+                    .collect();
                 let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
                 let t1_ps = D3D12_SHADER_BYTECODE {
                     pShaderBytecode: spec.dxil.as_ptr().cast(),
@@ -1045,7 +1053,7 @@ impl HostPipeline {
                     },
                 )
                 .ok()?;
-                tracing::info!(shader = stages[1].0.hash, cbv = ?cbv, "tier1 mode-b: mesh+pixel PSO created");
+                tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: mesh+pixel PSO created");
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
@@ -1054,7 +1062,7 @@ impl HostPipeline {
                     user_dword: spec.user_dword,
                     entries: spec.entries,
                     guards: spec.guards.clone(),
-                    cbv,
+                    cbvs,
                 }))
             })();
             return Some(HostPipeline {
@@ -1197,7 +1205,7 @@ impl HostPipeline {
             let tidx = super::tier1::target_index(&stages[1].0.hash)?;
             let (ud_param, _) = bound[1].user_data?;
             let spec = super::tier1::specialized_dxil(tidx, dxil(1))?;
-            let extra_dw = 4 + if spec.cbv.is_some() { 2 } else { 0 };
+            let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
             if root_dwords_cost(&params) + extra_dw > 64 {
                 return None;
             }
@@ -1209,10 +1217,14 @@ impl HostPipeline {
             unsafe {
                 t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
             }
-            let cbv = spec.cbv.map(|(entry, span)| {
-                let param = push_tier1_cbv_param(&mut t1_params, D3D12_SHADER_VISIBILITY_PIXEL);
-                (entry, span, param)
-            });
+            let cbvs: Vec<(u32, usize, u32, u32)> = spec
+                .cbvs
+                .iter()
+                .map(|&(ud, entry, reg, span)| {
+                    let param = push_tier1_cbv_param(&mut t1_params, reg, D3D12_SHADER_VISIBILITY_PIXEL);
+                    (ud, entry, span, param)
+                })
+                .collect();
             let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
             // SAFETY: plain description; `ManuallyDrop` matches `with_cached` (no refcount churn).
             let mut t1_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
@@ -1231,7 +1243,7 @@ impl HostPipeline {
                 },
             )
             .ok()?;
-            tracing::info!(shader = stages[1].0.hash, cbv = ?cbv, "tier1 mode-b: graphics+pixel PSO created");
+            tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
             Some(Arc::new(super::tier1::Tier1Variant {
                 root: t1_root,
                 pso: t1_pso,
@@ -1240,7 +1252,7 @@ impl HostPipeline {
                 user_dword: spec.user_dword,
                 entries: spec.entries,
                 guards: spec.guards.clone(),
-                cbv,
+                cbvs,
             }))
         })();
         Some(HostPipeline {
@@ -1522,14 +1534,18 @@ fn mesh_pipeline(
     }
 }
 
-/// Appends a Tier-1 promoted Root CBV (`b0, space99`) root parameter and returns its index.
-fn push_tier1_cbv_param(params: &mut Vec<D3D12_ROOT_PARAMETER1>, visibility: D3D12_SHADER_VISIBILITY) -> u32 {
+/// Appends a Tier-1 promoted Root CBV (`b{shader_register}, space99`) root parameter and returns its index.
+fn push_tier1_cbv_param(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    shader_register: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> u32 {
     let idx = params.len() as u32;
     params.push(D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                ShaderRegister: 0,
+                ShaderRegister: shader_register,
                 RegisterSpace: super::tier1_dxil::TIER1_CBV_SPACE,
                 Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
             },

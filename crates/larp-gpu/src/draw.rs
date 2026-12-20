@@ -3667,7 +3667,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let mut tier1_req = active_t1.filter(|t1| t1.stage_idx == stage_idx);
-            let mut tier1_words: Option<([u32; 4], Option<(u32, u64)>)> = None;
+            let mut tier1_words: Option<([u32; 4], [Option<(u32, u64)>; 2])> = None;
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, list_ctx, &mut made, tier1_req, &mut tier1_words) {
                     Some(view) => Some(view),
@@ -3746,11 +3746,12 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                if let Some((w, cbv_bind)) = tier1_words {
+                if let Some((w, cbv_binds)) = tier1_words {
                     values.extend_from_slice(&w);
-                    if let Some((cbv_param, cbv_va)) = cbv_bind {
-                        // SAFETY: open list with Tier-1 root signature; `cbv_va` lies inside the
-                        // process-lifetime fed graphics heap buffer and is 256-byte aligned.
+                    for cbv_bind in cbv_binds.into_iter().flatten() {
+                        let (cbv_param, cbv_va) = cbv_bind;
+                        // SAFETY: open list with Tier-1 root signature; `cbv_va` is 256-byte aligned
+                        // and backed by a live host buffer for this list.
                         unsafe { self.sent.set(list, compute, cbv_param, Arg::Cbv, cbv_va) };
                     }
                 }
@@ -5518,7 +5519,7 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool)>,
         made: &mut Vec<(u8, u32)>,
         tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
-        tier1_words: &mut Option<([u32; 4], Option<(u32, u64)>)>,
+        tier1_words: &mut Option<([u32; 4], [Option<(u32, u64)>; 2])>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5568,7 +5569,7 @@ impl State {
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
         tier1_req: Option<&crate::pipeline::tier1::Tier1Variant>,
-        tier1_words: &mut Option<([u32; 4], Option<(u32, u64)>)>,
+        tier1_words: &mut Option<([u32; 4], [Option<(u32, u64)>; 2])>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5596,6 +5597,8 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let mut t1_forwarded: Option<[u32; 4]> = None;
+        let mut t1_cbv_binds: [Option<(u32, u64, u32)>; 2] = [None; 2];
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5684,25 +5687,30 @@ impl State {
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
             let clean = twins.is_empty() && viewed.is_empty() && reach as usize <= len;
-            if clean
-                && let Some(t1) = tier1_req
-                && t.host.user_data.iter().any(|u| u.index == t1.user_dword && u.root == RootType::Table && u.slot == slot)
-            {
-                let e = t1.entries;
-                let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
-                    built.words.get(entry).is_some_and(|&w| {
-                        let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
-                        shift <= max_bias
-                    })
-                });
-                // When a promoted Root CBV (`b0, space99`) is active:
-                // - Fed-heap CBVs (`w < 0`): align down to 256 B (`aligned_va = addr & !0xFF`)
-                //   and pass `row_shift = (addr & 0xFF) >> 4` in lane 3 of `b0`.
-                // - Non-fed-heap `Constants::At` CBVs (`w >= 0`): bind the 256 B-aligned GPU VA
-                //   recorded in `built.cbv_vas` with `row_shift = 0`.
-                let cbv_bind: Option<Option<(u32, u64, u32)>> = match t1.cbv {
-                    None => Some(None),
-                    Some((entry, span_bytes, cbv_param)) => {
+            if clean && let Some(t1) = tier1_req {
+                if t.host.user_data.iter().any(|u| u.index == t1.user_dword && u.root == RootType::Table && u.slot == slot) {
+                    let e = t1.entries;
+                    let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
+                        built.words.get(entry).is_some_and(|&w| {
+                            let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
+                            shift <= max_bias
+                        })
+                    });
+                    if guards_ok
+                        && let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
+                            built.words.get(e[0]),
+                            built.words.get(e[1]),
+                            built.words.get(e[2]),
+                            built.words.get(e[3]),
+                        )
+                    {
+                        t1_forwarded = Some([w0, w1, w2, w3]);
+                    }
+                }
+                for (ci, &(cbv_ud, entry, span_bytes, cbv_param)) in t1.cbvs.iter().enumerate() {
+                    if ci < 2
+                        && t.host.user_data.iter().any(|u| u.index == cbv_ud && u.root == RootType::Table && u.slot == slot)
+                    {
                         let exact_bytes = span_bytes.saturating_sub(240);
                         let resolved = (|| {
                             let &w = built.words.get(entry)?;
@@ -5716,17 +5724,20 @@ impl State {
                                 if aligned_bias.checked_add(u64::from(span_bytes))? > heap_len {
                                     return None;
                                 }
-                                Some(Some((cbv_param, aligned_addr, row_shift)))
+                                Some((cbv_param, aligned_addr, row_shift))
                             } else {
                                 let &(_, va, room) = built.cbv_vas.iter().find(|&&(s, _, _)| usize::from(s) == entry)?;
                                 if va == 0 || !va.is_multiple_of(256) || room < exact_bytes {
                                     return None;
                                 }
-                                Some(Some((cbv_param, va, 0)))
+                                Some((cbv_param, va, 0))
                             }
                         })();
-                        if resolved.is_none() {
+                        if resolved.is_some() {
+                            t1_cbv_binds[ci] = resolved;
+                        } else {
                             once!(
+                                cbv_ud,
                                 entry,
                                 word = format_args!("{:#x}", built.words.get(entry).copied().unwrap_or(0)),
                                 span_bytes,
@@ -5734,23 +5745,7 @@ impl State {
                                 "tier1 mode-b cbv: fallback (slot not in heapfeed or Constants::At)"
                             );
                         }
-                        resolved
                     }
-                };
-                if guards_ok
-                    && let Some(cbv_opt) = cbv_bind
-                    && let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
-                        built.words.get(e[0]),
-                        built.words.get(e[1]),
-                        built.words.get(e[2]),
-                        built.words.get(e[3]),
-                    )
-                {
-                    let (lane3, cbv_arg) = match cbv_opt {
-                        Some((param, addr, row_shift)) => (row_shift, Some((param, addr))),
-                        None => (w3, None),
-                    };
-                    *tier1_words = Some(([w0, w1, w2, lane3], cbv_arg));
                 }
             }
             if clean {
@@ -5817,6 +5812,21 @@ impl State {
                     }
                 }
             }
+        }
+        if let Some(t1) = tier1_req
+            && let Some([w0, w1, w2, w3]) = t1_forwarded
+            && (0..t1.cbvs.len()).all(|ci| ci < 2 && t1_cbv_binds[ci].is_some())
+        {
+            let lane3 = match t1.cbvs.len() {
+                0 => w3,
+                1 => t1_cbv_binds[0].unwrap().2,
+                _ => (t1_cbv_binds[0].unwrap().2 & 0xF) | ((t1_cbv_binds[1].unwrap().2 & 0xF) << 4),
+            };
+            let args = [
+                t1_cbv_binds[0].map(|(p, a, _)| (p, a)),
+                t1_cbv_binds[1].map(|(p, a, _)| (p, a)),
+            ];
+            *tier1_words = Some(([w0, w1, w2, lane3], args));
         }
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
@@ -6111,6 +6121,8 @@ impl State {
                     } else {
                         built.cbv_vas.push((k as TableSlot, va, room));
                     }
+                } else if entry.as_ref().is_none_or(|e| e.own != Own::Place || e.word != *word) {
+                    built.cbv_vas.retain(|&(s, _, _)| s != k as TableSlot);
                 }
                 let Some(entry) = entry else {
                     built.made = false;

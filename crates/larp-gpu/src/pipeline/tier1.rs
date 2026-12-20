@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
-/// Top 35 hot Compute (12) + Pixel (23) shader hashes from Run 131 & Run 113.
+/// Top 36 hot Compute (13) + Pixel (23) shader hashes from Run 131, Run 113 & Astra v5.0.
 /// HLSL replacement shaders or shaders without eligible `t252` patterns skip safely.
-pub(crate) const TARGET_HASHES: [&str; 35] = [
-    // Compute (12)
+pub(crate) const TARGET_HASHES: [&str; 36] = [
+    // Compute (13)
     "2fe078146e7045ff",
     "1c4b3c0547e3e6fa",
     "a53a7977fe762268",
@@ -35,6 +35,7 @@ pub(crate) const TARGET_HASHES: [&str; 35] = [
     "8bbcbda6008eaa37",
     "5a51983c7d66607b",
     "bc6ca78d5425c179",
+    "be6ce5d849d51127",
     // Pixel (23)
     "19acd330dacc8f32",
     "3b8e20bfbc47af72",
@@ -67,16 +68,16 @@ pub(crate) const MAX_TIER1_PSOS: u64 = 64;
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-static USED: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
-static FALLBACK: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
+static USED: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
+static FALLBACK: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
 
 pub(crate) struct SpecializedDxil {
     pub(crate) dxil: Vec<u8>,
     pub(crate) user_dword: u32,
     pub(crate) entries: [usize; 4],
     pub(crate) guards: Vec<(usize, u32)>,
-    /// Optional promoted Root CBV (`b0, space99`): `(entry, span_bytes)`.
-    pub(crate) cbv: Option<(usize, u32)>,
+    /// Independent promoted Root CBVs (`b0`/`b1, space99`): `(user_dword, entry, shader_reg, span_bytes)`.
+    pub(crate) cbvs: Vec<(u32, usize, u32, u32)>,
 }
 
 pub(crate) struct Tier1Variant {
@@ -88,8 +89,8 @@ pub(crate) struct Tier1Variant {
     pub(crate) entries: [usize; 4],
     /// Runtime bind-time `(entry, max_bias)` guards on `user_dword` for clamp elimination.
     pub(crate) guards: Vec<(usize, u32)>,
-    /// Optional promoted Root CBV (`b0, space99`): `(entry, span_bytes, root_param)`.
-    pub(crate) cbv: Option<(usize, u32, u32)>,
+    /// Independent promoted Root CBVs (`b0`/`b1, space99`): `(user_dword, entry, span_bytes, root_param)`.
+    pub(crate) cbvs: Vec<(u32, usize, u32, u32)>,
 }
 
 // SAFETY: D3D12 root signatures and pipeline state objects are immutable and free-threaded.
@@ -152,7 +153,7 @@ pub(crate) fn specialized_dxil(
                     matched = ?rep.matched_entries,
                     eliminated_clamps = rep.eliminated_clamps,
                     guards = ?rep.guards,
-                    cbv = ?rep.cbv,
+                    cbvs = ?rep.cbvs,
                     "tier1 mode-b: specialized and dxil.dll-validated"
                 );
                 Some(Arc::new(SpecializedDxil {
@@ -160,7 +161,11 @@ pub(crate) fn specialized_dxil(
                     user_dword: rep.user_dword,
                     entries: rep.entries,
                     guards: rep.guards,
-                    cbv: rep.cbv.map(|c| (c.entry, c.span_bytes)),
+                    cbvs: rep
+                        .cbvs
+                        .iter()
+                        .map(|c| (c.user_dword, c.entry, c.shader_register, c.span_bytes))
+                        .collect(),
                 }))
             }
             Err(e) => {
@@ -178,13 +183,13 @@ pub(crate) fn specialized_dxil(
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let dir = super::blobs::dir()?.join("m6-tier1-v4");
+    let dir = super::blobs::dir()?.join("m6-tier1-v7");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }
 
 /// Creates a Tier-1 PSO using an isolated on-disk cached-blob directory
-/// (`<pipeline_cache>/m6-tier1-v4/`). Falls back cleanly on driver mismatch.
+/// (`<pipeline_cache>/m6-tier1-v7/`). Falls back cleanly on driver mismatch.
 pub(crate) fn cached_create_pso(
     kind: &str,
     root_blob: &[u8],
@@ -194,7 +199,7 @@ pub(crate) fn cached_create_pso(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let path = cache_dir().map(|dir| {
         let mut h = blake3::Hasher::new();
-        h.update(b"m6-tier1-pso-v4\0");
+        h.update(b"m6-tier1-pso-v7\0");
         h.update(kind.as_bytes());
         h.update(&(root_blob.len() as u64).to_le_bytes());
         h.update(root_blob);

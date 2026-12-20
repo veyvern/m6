@@ -1760,39 +1760,61 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        let timed = crate::cardzones::times();
         let frame = crate::frame::current();
         if self.again.active() {
+            let t0 = timed.then(std::time::Instant::now);
             self.hold_share();
+            if let Some(t0) = t0 {
+                TRIM_HOLD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            }
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
         if self.looked == Some(frame) {
+            let t0 = timed.then(std::time::Instant::now);
             self.trim_to_limit(frame);
+            if let Some(t0) = t0 {
+                TRIM_DROP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            }
             return;
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let t_fig = timed.then(std::time::Instant::now);
+        let figs = crate::cardmem::figures();
+        if let Some(t_fig) = t_fig {
+            TRIM_FIG_NS.fetch_add(t_fig.elapsed().as_nanos() as u64, Relaxed);
+        }
+        let Some(f) = figs else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
+            let t0 = timed.then(std::time::Instant::now);
             self.trim_to_limit(frame);
+            if let Some(t0) = t0 {
+                TRIM_DROP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            }
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
+        let t_drop = timed.then(std::time::Instant::now);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
-            return;
+        if asked > 0
+            && let Some([heaps, taken]) = crate::texheap::bytes()
+        {
+            let mut free = heaps.saturating_sub(taken) + going;
+            while free < asked {
+                let Some(bytes) = self.drop_oldest(frame) else { break };
+                free += bytes;
+            }
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        if let Some(t_drop) = t_drop {
+            TRIM_DROP_NS.fetch_add(t_drop.elapsed().as_nanos() as u64, Relaxed);
         }
     }
 
@@ -1928,6 +1950,33 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+static TRIM_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static TRIM_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+static TRIM_FIG_NS: AtomicU64 = AtomicU64::new(0);
+static TRIM_DROP_NS: AtomicU64 = AtomicU64::new(0);
+static TRIM_MAX_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Sub-timers for `mips::submission()` / `Store::trim()` under `LARP_CARD_TIMES=1`.
+pub(crate) fn report_trim(frames: f64) {
+    let lock_ns = TRIM_LOCK_NS.swap(0, Relaxed);
+    let hold_ns = TRIM_HOLD_NS.swap(0, Relaxed);
+    let fig_ns = TRIM_FIG_NS.swap(0, Relaxed);
+    let drop_ns = TRIM_DROP_NS.swap(0, Relaxed);
+    let max_ns = TRIM_MAX_NS.swap(0, Relaxed);
+    if max_ns == 0 && lock_ns == 0 && hold_ns == 0 && fig_ns == 0 && drop_ns == 0 {
+        return;
+    }
+    let ms = |ns: u64| ns as f64 / (frames * 1e6);
+    tracing::info!(
+        "mips trim breakdown (LARP_CARD_TIMES), ms/f over {frames:.0} frames: lock_wait {:.3}, hold_to {:.3}, figures {:.3}, drop_oldest {:.3}, max_call {:.3} ms",
+        ms(lock_ns),
+        ms(hold_ns),
+        ms(fig_ns),
+        ms(drop_ns),
+        max_ns as f64 / 1e6,
+    );
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`):
 /// avoids acquiring the global `MIPS` mutex on every split submission within
 /// the same frame.
@@ -1940,7 +1989,17 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    if crate::cardzones::times() {
+        let t_start = std::time::Instant::now();
+        with_mips(|m| {
+            TRIM_LOCK_NS.fetch_add(t_start.elapsed().as_nanos() as u64, Relaxed);
+            m.store.trim();
+        });
+        let total = t_start.elapsed().as_nanos() as u64;
+        TRIM_MAX_NS.fetch_max(total, Relaxed);
+    } else {
+        with_mips(|m| m.store.trim());
+    }
     crate::keptagain::second();
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) type Key = (u32, u32, u32);
@@ -46,6 +46,8 @@ pub(crate) fn now_ms() -> u64 {
 pub(crate) struct Guard {
     dropped: HashMap<Key, u64>,
     protected: HashMap<Key, u64>,
+    /// Persistent `(last_used, key)` index matching `sort_unstable()` eviction order.
+    by_use: BTreeSet<(u64, Key)>,
     forced: Option<bool>,
 }
 
@@ -60,20 +62,17 @@ impl Guard {
     }
 
     pub(crate) fn hold_to(&mut self, limit: usize) {
-        if self.protected.len() <= limit {
-            return;
-        }
-        let mut by_use: Vec<(u64, Key)> = self.protected.iter().map(|(&name, &last)| (last, name)).collect();
-        by_use.sort_unstable();
-        let over = by_use.len() - limit;
-        for (_, name) in by_use.into_iter().take(over) {
+        while self.protected.len() > limit {
+            let Some((_, name)) = self.by_use.pop_first() else { break };
             self.protected.remove(&name);
         }
     }
 
     pub(crate) fn dropped(&mut self, name: Key, now: u64) {
         add(DROPS, 1);
-        self.protected.remove(&name);
+        if let Some(last) = self.protected.remove(&name) {
+            self.by_use.remove(&(last, name));
+        }
         if self.dropped.len() >= MOST_NAMES {
             prune(&mut self.dropped, |&at| at);
         }
@@ -88,16 +87,29 @@ impl Guard {
         }
         add(AGAIN_SOON, 1);
         if self.protected.len() >= limit {
-            self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+            while let Some(&(last, old_name)) = self.by_use.first() {
+                if now.saturating_sub(last) <= PROTECT_MS {
+                    break;
+                }
+                self.by_use.pop_first();
+                self.protected.remove(&old_name);
+            }
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
-            self.protected.insert(name, now);
+            if let Some(prev) = self.protected.insert(name, now) {
+                self.by_use.remove(&(prev, name));
+            }
+            self.by_use.insert((now, name));
         }
     }
 
     pub(crate) fn found(&mut self, name: Key, now: u64) {
         if let Some(last) = self.protected.get_mut(&name) {
-            *last = now;
+            if *last != now {
+                self.by_use.remove(&(*last, name));
+                *last = now;
+                self.by_use.insert((now, name));
+            }
         }
     }
 
@@ -105,6 +117,7 @@ impl Guard {
         let Some(&last) = self.protected.get(&name) else { return false };
         if now.saturating_sub(last) > PROTECT_MS {
             self.protected.remove(&name);
+            self.by_use.remove(&(last, name));
             return false;
         }
         add(CHANCES, 1);
@@ -324,5 +337,102 @@ mod tests {
         assert!(l.contains("drops 1000, asked again 300 (300.0 per 1000 drops; within 60 s 250)"), "{l}");
         assert!(l.contains("drops passed over (protected) 40 (80 MB kept)"), "{l}");
         assert!(l.ends_with("textures protected now 12"), "{l}");
+    }
+
+    #[test]
+    fn btree_index_matches_reference_sort_policy_exactly() {
+        #[derive(Default)]
+        struct RefGuard {
+            dropped: HashMap<Key, u64>,
+            protected: HashMap<Key, u64>,
+        }
+        impl RefGuard {
+            fn hold_to(&mut self, limit: usize) {
+                if self.protected.len() <= limit {
+                    return;
+                }
+                let mut by_use: Vec<(u64, Key)> = self.protected.iter().map(|(&n, &l)| (l, n)).collect();
+                by_use.sort_unstable();
+                let over = by_use.len() - limit;
+                for (_, name) in by_use.into_iter().take(over) {
+                    self.protected.remove(&name);
+                }
+            }
+            fn dropped(&mut self, name: Key, now: u64) {
+                self.protected.remove(&name);
+                self.dropped.insert(name, now);
+            }
+            fn asked(&mut self, name: Key, now: u64, limit: usize) {
+                let Some(at) = self.dropped.remove(&name) else { return };
+                if now.saturating_sub(at) > AGAIN_MS {
+                    return;
+                }
+                if self.protected.len() >= limit {
+                    self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+                }
+                if self.protected.len() < limit.min(MOST_NAMES) {
+                    self.protected.insert(name, now);
+                }
+            }
+            fn found(&mut self, name: Key, now: u64) {
+                if let Some(last) = self.protected.get_mut(&name) {
+                    *last = now;
+                }
+            }
+            fn pass_over(&mut self, name: Key, now: u64) -> bool {
+                let Some(&last) = self.protected.get(&name) else { return false };
+                if now.saturating_sub(last) > PROTECT_MS {
+                    self.protected.remove(&name);
+                    return false;
+                }
+                true
+            }
+        }
+
+        let mut g = Guard::default();
+        let mut r = RefGuard::default();
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut now: u64 = 0;
+        for step in 0..4_000u64 {
+            // Mix same-ms hits, small steps, and large expiry jumps.
+            now += match next() % 10 {
+                0..=2 => 0,
+                3..=8 => (next() % 50) + 1,
+                _ => 40_000,
+            };
+            let key: Key = ((next() % 64) as u32, (next() % 4) as u32, 0);
+            let lim = (next() % 48) as usize;
+            match next() % 5 {
+                0 => {
+                    g.dropped(key, now);
+                    r.dropped(key, now);
+                }
+                1 => {
+                    g.asked(key, now, lim);
+                    r.asked(key, now, lim);
+                }
+                2 => {
+                    g.found(key, now);
+                    r.found(key, now);
+                }
+                3 => {
+                    let gp = g.pass_over(key, 4096, now);
+                    let rp = r.pass_over(key, now);
+                    assert_eq!(gp, rp, "pass_over mismatch at step {step}");
+                }
+                _ => {
+                    g.hold_to(lim);
+                    r.hold_to(lim);
+                }
+            }
+            assert_eq!(g.protected, r.protected, "protected map mismatch at step {step}");
+            assert_eq!(g.by_use.len(), g.protected.len(), "by_use len desync at step {step}");
+        }
     }
 }

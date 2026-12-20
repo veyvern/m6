@@ -11594,6 +11594,7 @@ impl Host {
                 pq.ExecuteCommandLists(&[list.list.cast().ok()]);
                 pq.Signal(&self.present_fence, done_val)?;
                 gq.Wait(&self.present_fence, done_val)?;
+                crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_PRESENT);
                 let next = submitted[crate::queues::GRAPHICS] + 1;
                 gq.Signal(&self.fences[crate::queues::GRAPHICS], next)?;
                 submitted[crate::queues::GRAPHICS] = next;

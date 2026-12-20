@@ -5681,12 +5681,20 @@ impl State {
                 && t.host.user_data.iter().any(|u| u.index == t1.user_dword && u.root == RootType::Table && u.slot == slot)
             {
                 let e = t1.entries;
-                if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
-                    built.words.get(e[0]),
-                    built.words.get(e[1]),
-                    built.words.get(e[2]),
-                    built.words.get(e[3]),
-                ) {
+                let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
+                    built.words.get(entry).is_some_and(|&w| {
+                        let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
+                        shift <= max_bias
+                    })
+                });
+                if guards_ok
+                    && let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
+                        built.words.get(e[0]),
+                        built.words.get(e[1]),
+                        built.words.get(e[2]),
+                        built.words.get(e[3]),
+                    )
+                {
                     *tier1_words = Some([w0, w1, w2, w3]);
                 }
             }

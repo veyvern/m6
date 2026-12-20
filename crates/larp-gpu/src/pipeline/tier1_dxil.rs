@@ -337,6 +337,10 @@ pub(crate) struct RewriteReport {
     pub(crate) new_ud_dwords: u32,
     pub(crate) replaced_loads: usize,
     pub(crate) matched_entries: [usize; 4],
+    pub(crate) eliminated_clamps: usize,
+    /// Runtime bind-time `(entry, max_bias)` guards on `user_dword` required for
+    /// `eliminated_clamps` to be 100% bit-exact (`shift <= max_bias`).
+    pub(crate) guards: Vec<(usize, u32)>,
 }
 
 /// Auto-discovers the busiest `(user_dword, [e0, e1, e2, e3])` `t252` descriptor
@@ -850,6 +854,7 @@ pub(crate) fn specialize_mode_b(
     let mut f_create_from_binding = None;
     let mut f_annotate_handle = None;
     let mut f_raw_load_i32 = None;
+    let mut f_bin_i32 = None;
     for (&vid, name) in &names {
         if vid >= n_globals && vid < n_globals + n_funcs {
             match name.as_str() {
@@ -857,6 +862,7 @@ pub(crate) fn specialize_mode_b(
                 "dx.op.createHandleFromBinding" => f_create_from_binding = Some(vid),
                 "dx.op.annotateHandle" => f_annotate_handle = Some(vid),
                 "dx.op.rawBufferLoad.i32" => f_raw_load_i32 = Some(vid),
+                "dx.op.binary.i32" => f_bin_i32 = Some(vid),
                 _ => {}
             }
         }
@@ -911,6 +917,7 @@ pub(crate) fn specialize_mode_b(
         Call { fvid: usize, args: Vec<usize> },
         Bin { op: u64, a: usize, b: usize },
         Extract { agg: usize, idx: u64 },
+        Select { t: usize, f: usize },
         Other,
     }
     let mut ssa = HashMap::<usize, Ssa>::with_capacity(fn_recs.len());
@@ -936,17 +943,23 @@ pub(crate) fn specialize_mode_b(
                 agg: v.checked_sub(*r.ops.first().ok_or("ssa ext agg")? as usize).ok_or("ssa ext sub")?,
                 idx: *r.ops.get(1).ok_or("ssa ext idx")?,
             },
+            29 => Ssa::Select {
+                t: v.checked_sub(*r.ops.first().ok_or("ssa sel t")? as usize).ok_or("ssa sel t sub")?,
+                f: v.checked_sub(*r.ops.get(1).ok_or("ssa sel f")? as usize).ok_or("ssa sel f sub")?,
+            },
             _ => Ssa::Other,
         };
         ssa.insert(v, node);
     }
 
-    // Find %b0_handle (and its ResourceProperties arg) and %t252_handle.
+    // Find %b0_handle (and its ResourceProperties arg), %t252_handle, and %t253_handle.
     let mut b0_handle: Option<usize> = None;
     let mut b0_props_vid: Option<usize> = None;
     let mut t252_handles = HashSet::<usize>::new();
+    let mut t253_handles = HashSet::<usize>::new();
     let mut raw_b0_handle: Option<usize> = None;
     let mut raw_t252_handles = HashSet::<usize>::new();
+    let mut raw_t253_handles = HashSet::<usize>::new();
     for (&v, node) in &ssa {
         if let Ssa::Call { fvid, args } = node
             && *fvid == f_bind
@@ -961,6 +974,8 @@ pub(crate) fn specialize_mode_b(
                 raw_b0_handle = Some(v);
             } else if class == Some(0) && space == Some(1) && lower == Some(252) {
                 raw_t252_handles.insert(v);
+            } else if class == Some(0) && space == Some(1) && lower == Some(253) {
+                raw_t253_handles.insert(v);
             }
         }
     }
@@ -975,6 +990,9 @@ pub(crate) fn specialize_mode_b(
             }
             if raw_t252_handles.contains(&args[1]) {
                 t252_handles.insert(v);
+            }
+            if raw_t253_handles.contains(&args[1]) {
+                t253_handles.insert(v);
             }
         }
     }
@@ -1011,8 +1029,8 @@ pub(crate) fn specialize_mode_b(
     let is_ushr5 = |v: usize| -> bool {
         matches!(ssa.get(&v), Some(Ssa::Bin { op: 8, a: x, b: y }) if u_vals.contains(x) && const_i32.get(y) == Some(&5))
     };
-    let match_entry = |addr_vid: usize| -> Option<usize> {
-        let entry_num: u32 = match ssa.get(&addr_vid)? {
+    let resolve_entry_num = |addr_vid: usize| -> Option<u32> {
+        match ssa.get(&addr_vid)? {
             // Outer `shl(idx, 2)` or `mul(idx, 4)`
             Ssa::Bin { op: 7, a, b } if const_i32.get(b) == Some(&2) => match ssa.get(a)? {
                 // Form 1: lshr(add(u_val, entry*32), 5)
@@ -1020,27 +1038,27 @@ pub(crate) fn specialize_mode_b(
                     Ssa::Bin { op: 0, a: p, b: q } => {
                         if u_vals.contains(p) {
                             let c = *const_i32.get(q)?;
-                            if c.is_multiple_of(32) { c / 32 } else { return None }
+                            c.is_multiple_of(32).then_some(c / 32)
                         } else if u_vals.contains(q) {
                             let c = *const_i32.get(p)?;
-                            if c.is_multiple_of(32) { c / 32 } else { return None }
+                            c.is_multiple_of(32).then_some(c / 32)
                         } else {
-                            return None;
+                            None
                         }
                     }
-                    _ => return None,
+                    _ => None,
                 },
                 // Form 2: add(lshr(u_val, 5), entry)
                 Ssa::Bin { op: 0, a: p, b: q } => {
                     if is_ushr5(*p) {
-                        *const_i32.get(q)?
+                        const_i32.get(q).copied()
                     } else if is_ushr5(*q) {
-                        *const_i32.get(p)?
+                        const_i32.get(p).copied()
                     } else {
-                        return None;
+                        None
                     }
                 }
-                _ => return None,
+                _ => None,
             },
             // Form 3: add(shl(lshr(u_val, 5), 2), entry*4) or add(u_val, entry*4)
             Ssa::Bin { op: 0, a, b } => {
@@ -1050,18 +1068,35 @@ pub(crate) fn specialize_mode_b(
                 };
                 if is_base(*a) {
                     let c = *const_i32.get(b)?;
-                    if c.is_multiple_of(4) { c / 4 } else { return None }
+                    c.is_multiple_of(4).then_some(c / 4)
                 } else if is_base(*b) {
                     let c = *const_i32.get(a)?;
-                    if c.is_multiple_of(4) { c / 4 } else { return None }
+                    c.is_multiple_of(4).then_some(c / 4)
                 } else {
-                    return None;
+                    None
                 }
             }
-            _ => return None,
-        };
+            _ => None,
+        }
+    };
+    let match_entry = |addr_vid: usize| -> Option<usize> {
+        let entry_num = resolve_entry_num(addr_vid)?;
         entries.iter().position(|&e| e == entry_num)
     };
+
+    // Map every `t252` extracted word on `user_dword` to its entry index (for clamp proofs).
+    let mut t252_entry_val = HashMap::<usize, u32>::new();
+    for (&v, node) in &ssa {
+        if let Ssa::Extract { agg, idx: 0 } = node
+            && let Some(Ssa::Call { fvid, args }) = ssa.get(agg)
+            && *fvid == f_raw
+            && args.len() >= 3
+            && t252_handles.contains(&args[1])
+            && let Some(entry_num) = resolve_entry_num(args[2])
+        {
+            t252_entry_val.insert(v, entry_num);
+        }
+    }
 
     // Find all `extractvalue(rawBufferLoad.i32(t252_h, addr, ...), 0)` matching `entries`.
     let mut replace_ext = HashMap::<usize, usize>::new(); // old_ext_vid -> entry_slot (0..4)
@@ -1132,8 +1167,212 @@ pub(crate) fn specialize_mode_b(
     if removable_loads.len() >= total_raw_calls {
         return Err("would leave rawBufferLoad.i32 unused");
     }
-    let delete_vids: HashSet<usize> =
-        replace_ext.keys().copied().chain(removable_loads).collect();
+    // Bounded-address `UMin(..., 0x7FFFFFC0)` + `UMax(offset, offset + shift)` clamp elimination.
+    // Proves `offset + shift <= 0x7FFFFFC0 < u32::MAX` for entries on `user_dword` using
+    // conservative unsigned interval analysis + bind-time `shift <= max_bias` guard.
+    const CLAMP_MAX: u32 = 0x7FFF_FFC0; // 2,147,483,584
+    let mut clamp_replace = HashMap::<usize, usize>::new(); // old_clamp_vid -> biased_vid
+    let mut entry_max_bias = HashMap::<usize, u32>::new(); // entry -> tightest max_bias
+    if let Some(f_bin) = f_bin_i32
+        && !t253_handles.is_empty()
+    {
+        let is_t253_shift = |v: usize| -> bool {
+            matches!(
+                ssa.get(&v),
+                Some(Ssa::Extract { agg, idx: 0 })
+                    if matches!(ssa.get(agg), Some(Ssa::Call { fvid, args }) if *fvid == f_raw && args.len() >= 2 && t253_handles.contains(&args[1]))
+            )
+        };
+        let heap_bias_entry = |v: usize| -> Option<u32> {
+            match ssa.get(&v)? {
+                Ssa::Bin { op: 7, a, b } if const_i32.get(b) == Some(&4) => t252_entry_val.get(a).copied(),
+                _ => None,
+            }
+        };
+        let mut shift_entry = HashMap::<usize, u32>::new();
+        for (&v, node) in &ssa {
+            if let Ssa::Select { t, f } = node {
+                if let Some(e) = heap_bias_entry(*t)
+                    && is_t253_shift(*f)
+                {
+                    shift_entry.insert(v, e);
+                } else if let Some(e) = heap_bias_entry(*f)
+                    && is_t253_shift(*t)
+                {
+                    shift_entry.insert(v, e);
+                }
+            }
+        }
+
+        fn ub(
+            v: usize,
+            ssa: &HashMap<usize, Ssa>,
+            const_i32: &HashMap<usize, u32>,
+            f_bin: usize,
+            depth: u32,
+            memo: &mut HashMap<usize, Option<u32>>,
+        ) -> Option<u32> {
+            if let Some(&cached) = memo.get(&v) {
+                return cached;
+            }
+            if depth > 20 {
+                return None;
+            }
+            let res = if let Some(&c) = const_i32.get(&v) {
+                Some(c)
+            } else {
+                match ssa.get(&v)? {
+                    Ssa::Bin { op: 0, a, b } => {
+                        ub(*a, ssa, const_i32, f_bin, depth + 1, memo)?
+                            .checked_add(ub(*b, ssa, const_i32, f_bin, depth + 1, memo)?)
+                    }
+                    Ssa::Bin { op: 2, a, b } => {
+                        ub(*a, ssa, const_i32, f_bin, depth + 1, memo)?
+                            .checked_mul(ub(*b, ssa, const_i32, f_bin, depth + 1, memo)?)
+                    }
+                    Ssa::Bin { op: 7, a, b } => {
+                        let sh = *const_i32.get(b)?;
+                        if sh >= 32 {
+                            None
+                        } else {
+                            let av = ub(*a, ssa, const_i32, f_bin, depth + 1, memo)?;
+                            u32::try_from(u64::from(av) << sh).ok()
+                        }
+                    }
+                    Ssa::Bin { op: 8, a, b } => {
+                        let sh = *const_i32.get(b)?;
+                        if sh >= 32 {
+                            None
+                        } else {
+                            let av = ub(*a, ssa, const_i32, f_bin, depth + 1, memo).unwrap_or(u32::MAX);
+                            Some(av >> sh)
+                        }
+                    }
+                    Ssa::Bin { op: 10, a, b } => {
+                        let av = ub(*a, ssa, const_i32, f_bin, depth + 1, memo);
+                        let bv = ub(*b, ssa, const_i32, f_bin, depth + 1, memo);
+                        match (av, bv) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        }
+                    }
+                    Ssa::Bin { op: 11, a, b } => {
+                        ub(*a, ssa, const_i32, f_bin, depth + 1, memo)?
+                            .checked_add(ub(*b, ssa, const_i32, f_bin, depth + 1, memo)?)
+                    }
+                    Ssa::Select { t, f } => Some(
+                        ub(*t, ssa, const_i32, f_bin, depth + 1, memo)?
+                            .max(ub(*f, ssa, const_i32, f_bin, depth + 1, memo)?),
+                    ),
+                    Ssa::Call { fvid, args } if *fvid == f_bin && args.len() >= 3 => {
+                        match const_i32.get(&args[0]) {
+                            Some(40) => {
+                                let av = ub(args[1], ssa, const_i32, f_bin, depth + 1, memo);
+                                let bv = ub(args[2], ssa, const_i32, f_bin, depth + 1, memo);
+                                match (av, bv) {
+                                    (Some(x), Some(y)) => Some(x.min(y)),
+                                    (Some(x), None) | (None, Some(x)) => Some(x),
+                                    (None, None) => None,
+                                }
+                            }
+                            Some(39) => Some(
+                                ub(args[1], ssa, const_i32, f_bin, depth + 1, memo)?
+                                    .max(ub(args[2], ssa, const_i32, f_bin, depth + 1, memo)?),
+                            ),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            memo.insert(v, res);
+            res
+        }
+
+        let mut memo = HashMap::<usize, Option<u32>>::new();
+        let match_biased = |v: usize| -> Option<(usize, u32)> {
+            let Ssa::Bin { op: 0, a, b } = ssa.get(&v)? else { return None };
+            if let Some(&e) = shift_entry.get(b) {
+                Some((*a, e))
+            } else if let Some(&e) = shift_entry.get(a) {
+                Some((*b, e))
+            } else {
+                None
+            }
+        };
+
+        for (&v, node) in &ssa {
+            let Ssa::Call { fvid, args } = node else { continue };
+            if *fvid != f_bin || args.len() < 3 || const_i32.get(&args[0]) != Some(&40) {
+                continue;
+            }
+            let inner = if const_i32.get(&args[2]) == Some(&CLAMP_MAX) {
+                args[1]
+            } else if const_i32.get(&args[1]) == Some(&CLAMP_MAX) {
+                args[2]
+            } else {
+                continue;
+            };
+            // Pattern A: UMin(UMax(offset, add(offset, shift)), CLAMP_MAX)
+            // Pattern B: UMin(add(offset, shift), CLAMP_MAX)
+            let matched = if let Some(Ssa::Call { fvid: ifv, args: ia }) = ssa.get(&inner)
+                && *ifv == f_bin
+                && ia.len() >= 3
+                && const_i32.get(&ia[0]) == Some(&39)
+            {
+                if let Some((off, entry)) = match_biased(ia[2])
+                    && off == ia[1]
+                {
+                    Some((off, entry, ia[2], Some(inner)))
+                } else if let Some((off, entry)) = match_biased(ia[1])
+                    && off == ia[2]
+                {
+                    Some((off, entry, ia[1], Some(inner)))
+                } else {
+                    None
+                }
+            } else if let Some((off, entry)) = match_biased(inner) {
+                Some((off, entry, inner, None))
+            } else {
+                None
+            };
+            let Some((off, entry, biased_v, umax_v)) = matched else { continue };
+            let Some(off_max) = ub(off, &ssa, &const_i32, f_bin, 0, &mut memo) else { continue };
+            // Require at least `12` bytes of headroom (ordinary raw view shifts in {0,4,8,12}).
+            if off_max > CLAMP_MAX - 12 {
+                continue;
+            }
+            let max_bias = CLAMP_MAX - off_max;
+            entry_max_bias
+                .entry(entry as usize)
+                .and_modify(|m| *m = (*m).min(max_bias))
+                .or_insert(max_bias);
+            clamp_replace.insert(v, biased_v);
+            if let Some(um) = umax_v {
+                clamp_replace.insert(um, biased_v);
+            }
+        }
+        // Guard: DXIL forbids leaving `dx.op.binary.i32` declared with 0 callers.
+        let total_bin_calls = ssa
+            .values()
+            .filter(|n| matches!(n, Ssa::Call { fvid, .. } if *fvid == f_bin))
+            .count();
+        if clamp_replace.len() >= total_bin_calls {
+            clamp_replace.clear();
+            entry_max_bias.clear();
+        }
+    }
+    let eliminated_clamps = clamp_replace.len();
+    let mut guards: Vec<(usize, u32)> = entry_max_bias.into_iter().collect();
+    guards.sort_unstable_by_key(|&(e, _)| e);
+
+    let delete_vids: HashSet<usize> = replace_ext
+        .keys()
+        .copied()
+        .chain(removable_loads)
+        .chain(clamp_replace.keys().copied())
+        .collect();
 
     // 3. Apply edits to TYPE_BLOCK (`UserData` array length += 4).
     if let Some(new_tid) = reuse_new_arr_tid {
@@ -1275,6 +1514,10 @@ pub(crate) fn specialize_mode_b(
     for (&ext_v, &slot) in &replace_ext {
         old_to_new.insert(ext_v, t1_w_vids[slot]);
     }
+    for (&clamp_v, &biased_v) in &clamp_replace {
+        let mapped = *old_to_new.get(&biased_v).ok_or("no biased_v mapping")?;
+        old_to_new.insert(clamp_v, mapped);
+    }
 
     // Pass 2: emit rewritten FUNCTION_BLOCK records with updated relative value IDs.
     let mut new_fn_items = Vec::<Item>::with_capacity(fn_recs.len() + 6);
@@ -1408,6 +1651,8 @@ pub(crate) fn specialize_mode_b(
             new_ud_dwords,
             replaced_loads: replace_ext.len(),
             matched_entries,
+            eliminated_clamps,
+            guards,
         },
     ))
 }
@@ -1603,6 +1848,7 @@ mod tests {
         let mut total = 0usize;
         let mut ok = 0usize;
         let mut skipped = 0usize;
+        let mut total_clamps = 0usize;
         for entry in std::fs::read_dir(dump_dir).unwrap().filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("dxil") {
@@ -1616,13 +1862,15 @@ mod tests {
                         panic!("{}: dxil.dll validation failed: {e}", path.display())
                     });
                     ok += 1;
+                    total_clamps += rep.eliminated_clamps;
                     assert!(rep.replaced_loads > 0);
                 }
                 Err(_) => skipped += 1,
             }
         }
-        eprintln!("mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped");
+        eprintln!("mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped, {total_clamps} clamps eliminated");
         assert!(ok >= 40, "expected >=40 mf-dump DXILs to auto-specialize, got {ok}/{total}");
+        assert!(total_clamps >= 600, "expected >=600 UMin+UMax clamps eliminated across mf-dump, got {total_clamps}");
     }
 
     #[test]

@@ -937,6 +937,7 @@ impl HostPipeline {
                     target_idx: tidx,
                     user_dword: spec.user_dword,
                     entries: spec.entries,
+                    guards: spec.guards.clone(),
                 }))
             })();
             return Some(HostPipeline {
@@ -1035,6 +1036,7 @@ impl HostPipeline {
                     target_idx: tidx,
                     user_dword: spec.user_dword,
                     entries: spec.entries,
+                    guards: spec.guards.clone(),
                 }))
             })();
             return Some(HostPipeline {
@@ -1212,6 +1214,7 @@ impl HostPipeline {
                 target_idx: tidx,
                 user_dword: spec.user_dword,
                 entries: spec.entries,
+                guards: spec.guards.clone(),
             }))
         })();
         Some(HostPipeline {

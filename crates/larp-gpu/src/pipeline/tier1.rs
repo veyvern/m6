@@ -74,6 +74,7 @@ pub(crate) struct SpecializedDxil {
     pub(crate) dxil: Vec<u8>,
     pub(crate) user_dword: u32,
     pub(crate) entries: [usize; 4],
+    pub(crate) guards: Vec<(usize, u32)>,
 }
 
 pub(crate) struct Tier1Variant {
@@ -83,6 +84,8 @@ pub(crate) struct Tier1Variant {
     pub(crate) target_idx: usize,
     pub(crate) user_dword: u32,
     pub(crate) entries: [usize; 4],
+    /// Runtime bind-time `(entry, max_bias)` guards on `user_dword` for clamp elimination.
+    pub(crate) guards: Vec<(usize, u32)>,
 }
 
 // SAFETY: D3D12 root signatures and pipeline state objects are immutable and free-threaded.
@@ -143,12 +146,15 @@ pub(crate) fn specialized_dxil(
                     new_dwords = rep.new_ud_dwords,
                     replaced_loads = rep.replaced_loads,
                     matched = ?rep.matched_entries,
+                    eliminated_clamps = rep.eliminated_clamps,
+                    guards = ?rep.guards,
                     "tier1 mode-b: specialized and dxil.dll-validated"
                 );
                 Some(Arc::new(SpecializedDxil {
                     dxil,
                     user_dword: rep.user_dword,
                     entries: rep.entries,
+                    guards: rep.guards,
                 }))
             }
             Err(e) => {
@@ -166,13 +172,13 @@ pub(crate) fn specialized_dxil(
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let dir = super::blobs::dir()?.join("m6-tier1-v1");
+    let dir = super::blobs::dir()?.join("m6-tier1-v2");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir)
 }
 
 /// Creates a Tier-1 PSO using an isolated on-disk cached-blob directory
-/// (`<pipeline_cache>/m6-tier1-v1/`). Falls back cleanly on driver mismatch.
+/// (`<pipeline_cache>/m6-tier1-v2/`). Falls back cleanly on driver mismatch.
 pub(crate) fn cached_create_pso(
     kind: &str,
     root_blob: &[u8],
@@ -182,7 +188,7 @@ pub(crate) fn cached_create_pso(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let path = cache_dir().map(|dir| {
         let mut h = blake3::Hasher::new();
-        h.update(b"m6-tier1-pso-v1\0");
+        h.update(b"m6-tier1-pso-v2\0");
         h.update(kind.as_bytes());
         h.update(&(root_blob.len() as u64).to_le_bytes());
         h.update(root_blob);

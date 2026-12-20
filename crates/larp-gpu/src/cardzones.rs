@@ -963,6 +963,8 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     let mut first_stage: std::collections::HashMap<String, f64> = Default::default();
     let mut gq_census = [(0.0f64, 0usize); 4]; // 0=draws, 1=compute, 2=layer, 3=other
+    let mut cs_tier1_ms = 0.0f64;
+    let mut cs_baseline: Vec<(String, f64)> = Vec::new();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
@@ -994,6 +996,14 @@ pub(crate) fn report() {
                 };
                 gq_census[b].0 += m;
                 gq_census[b].1 += 1;
+                if let Some(rest) = name.strip_prefix("compute ") {
+                    let hash = rest.split_whitespace().next().unwrap_or(rest);
+                    if crate::pipeline::tier1::target_index(hash).is_some() {
+                        cs_tier1_ms += m;
+                    } else {
+                        cs_baseline.push((hash.to_owned(), m));
+                    }
+                }
             }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1070,6 +1080,10 @@ pub(crate) fn report() {
     let mut first_stage: Vec<(String, f64)> = first_stage.into_iter().collect();
     first_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let top_first: Vec<String> = first_stage.iter().take(12).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    cs_baseline.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum_top = |k: usize| cs_baseline.iter().take(k).map(|(_, m)| *m).sum::<f64>();
+    let base_tot: f64 = cs_baseline.iter().map(|(_, m)| *m).sum();
+    let top_cs: Vec<String> = cs_baseline.iter().take(24).map(|(h, m)| format!("{h} {m:.3}")).collect();
     tracing::info!(
         "gpu census (LARP_CARD_TIMES), ms/f over {frames:.0} frames: total {:.2} = draws {:.2} ({}) + compute {:.2} ({}) + layer {:.2} ({}) + other {:.2} ({}); top first-stage: {}",
         gq_census[0].0 + gq_census[1].0 + gq_census[2].0 + gq_census[3].0,
@@ -1083,6 +1097,20 @@ pub(crate) fn report() {
         gq_census[3].1,
         top_first.join("; "),
     );
+    if !cs_baseline.is_empty() || cs_tier1_ms > 0.0 {
+        tracing::info!(
+            "compute coverage (LARP_CARD_TIMES), ms/f over {frames:.0} frames: tier1_targets {:.2}, baseline {:.2} ({} kinds: top8 {:.2}, top16 {:.2}, top24 {:.2}, top32 {:.2}, top64 {:.2}); top24 baseline: {}",
+            cs_tier1_ms,
+            base_tot,
+            cs_baseline.len(),
+            sum_top(8),
+            sum_top(16),
+            sum_top(24),
+            sum_top(32),
+            sum_top(64),
+            top_cs.join("; "),
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

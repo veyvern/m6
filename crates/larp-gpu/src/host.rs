@@ -2668,20 +2668,32 @@ fn early_let_go() {
 }
 
 static EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_DETACH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_RETAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_PRESENT_ATTACH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
 pub(crate) fn report_early(frames: f64) {
     let ns = EARLY_NS.swap(0, Ordering::Relaxed);
+    let detach_ns = EARLY_DETACH_NS.swap(0, Ordering::Relaxed);
+    let copy_ns = EARLY_COPY_NS.swap(0, Ordering::Relaxed);
+    let retain_ns = EARLY_RETAIN_NS.swap(0, Ordering::Relaxed);
     let calls = EARLY_CALLS.swap(0, Ordering::Relaxed);
     let max_ns = EARLY_MAX_NS.swap(0, Ordering::Relaxed);
-    if calls == 0 && ns == 0 {
+    let pres = EARLY_PRESENT_ATTACH.swap(0, Ordering::Relaxed);
+    if calls == 0 && ns == 0 && pres == 0 {
         return;
     }
+    let ms = |v: u64| v as f64 / (frames * 1e6);
     tracing::info!(
-        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f ({:.1} calls/f, max {:.3} ms)",
-        ns as f64 / (frames * 1e6),
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, copy_send {:.3}, retain {:.3}; {:.1} calls/f, max {:.3} ms, present_attach {pres})",
+        ms(ns),
+        ms(detach_ns),
+        ms(copy_ns),
+        ms(retain_ns),
         calls as f64 / frames,
         max_ns as f64 / 1e6,
     );
@@ -2694,7 +2706,8 @@ pub(crate) fn report_early(frames: f64) {
 pub(crate) fn heap_early() {
     let Some(host) = host_if_initialized() else { return };
     let Ok(_submitted) = host.submitted.try_lock() else { return };
-    let t0 = crate::cardzones::times().then(std::time::Instant::now);
+    let timed = crate::cardzones::times();
+    let t0 = timed.then(std::time::Instant::now);
     early_let_go();
     let number = STARTED.load(Ordering::SeqCst) + 1;
     let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
@@ -2718,8 +2731,16 @@ pub(crate) fn heap_early() {
     if copies.is_empty() {
         return;
     }
+    let t1 = timed.then(std::time::Instant::now);
+    if let (Some(t0), Some(t1)) = (t0, t1) {
+        EARLY_DETACH_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
+    }
     host.copy_send_refs(number, &copies);
     drop(copies);
+    let t2 = timed.then(std::time::Instant::now);
+    if let (Some(t1), Some(t2)) = (t1, t2) {
+        EARLY_COPY_NS.fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+    }
     EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
     let mut buffers: Vec<ID3D12Resource> = Vec::new();
     let mut shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
@@ -2735,8 +2756,10 @@ pub(crate) fn heap_early() {
     if !buffers.is_empty() || !shadows.is_empty() {
         EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).push((number, buffers, shadows));
     }
-    if let Some(t0) = t0 {
-        let el = t0.elapsed().as_nanos() as u64;
+    if let (Some(t0), Some(t2)) = (t0, t2) {
+        let now = std::time::Instant::now();
+        EARLY_RETAIN_NS.fetch_add(now.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
+        let el = now.duration_since(t0).as_nanos() as u64;
         EARLY_NS.fetch_add(el, Ordering::Relaxed);
         EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
         EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
@@ -11538,6 +11561,11 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) {
+            EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
+        }
+        // Attach completion dependency for any early/object COPY work stamped with `number`.
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -11600,6 +11628,11 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) {
+            EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
+        }
+        // Attach completion dependency for any early/object COPY work stamped with `number`.
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {

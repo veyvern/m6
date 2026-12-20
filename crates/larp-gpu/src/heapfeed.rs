@@ -305,7 +305,10 @@ static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Queued bytes from which an announcement sends them to the copy queue
 /// at once, ahead of the next submission (`crate::host::heap_early`).
-pub(crate) const EARLY_BYTES: u64 = 128 << 10;
+/// Raised 128 KiB -> 1 MiB to cut ~85/f synchronous COPY ExecuteCommandLists
+/// calls (~15.9 ms/f CPU) by ~8x; remaining bytes flush on Host::submit's
+/// async copy-encode worker.
+pub(crate) const EARLY_BYTES: u64 = 1 << 20;
 
 fn early_due(queued: u64) -> bool {
     queued >= EARLY_BYTES

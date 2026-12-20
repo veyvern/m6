@@ -961,6 +961,8 @@ pub(crate) fn report() {
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
+    let mut first_stage: std::collections::HashMap<String, f64> = Default::default();
+    let mut gq_census = [(0.0f64, 0usize); 4]; // 0=draws, 1=compute, 2=layer, 3=other
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
@@ -979,9 +981,25 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            let m = ms(s.ticks) / frames;
+            if queue == crate::queues::GRAPHICS {
+                let b = if name.starts_with(DRAWS) {
+                    0
+                } else if name.starts_with("compute ") {
+                    1
+                } else if name.starts_with("layer: ") {
+                    2
+                } else {
+                    3
+                };
+                gq_census[b].0 += m;
+                gq_census[b].1 += 1;
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
-                *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+                *last_stage.entry(last.to_owned()).or_default() += m;
+                let first = programs.split(" + ").next().unwrap_or(programs);
+                *first_stage.entry(first.to_owned()).or_default() += m;
             }
         }
         all.extend(
@@ -1048,6 +1066,22 @@ pub(crate) fn report() {
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
+    );
+    let mut first_stage: Vec<(String, f64)> = first_stage.into_iter().collect();
+    first_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_first: Vec<String> = first_stage.iter().take(12).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    tracing::info!(
+        "gpu census (LARP_CARD_TIMES), ms/f over {frames:.0} frames: total {:.2} = draws {:.2} ({}) + compute {:.2} ({}) + layer {:.2} ({}) + other {:.2} ({}); top first-stage: {}",
+        gq_census[0].0 + gq_census[1].0 + gq_census[2].0 + gq_census[3].0,
+        gq_census[0].0,
+        gq_census[0].1,
+        gq_census[1].0,
+        gq_census[1].1,
+        gq_census[2].0,
+        gq_census[2].1,
+        gq_census[3].0,
+        gq_census[3].1,
+        top_first.join("; "),
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);

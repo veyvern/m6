@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
-/// Top 36 hot Compute (13) + Pixel (23) shader hashes from Run 131, Run 113 & Astra v5.0.
+/// Top 48 hot Compute (22) + Pixel (23) + Mesh (3) shader hashes from Run 131, Run 113, Run 152 & Carbon v7.0B.
 /// HLSL replacement shaders or shaders without eligible `t252` patterns skip safely.
-pub(crate) const TARGET_HASHES: [&str; 36] = [
-    // Compute (13)
+pub(crate) const TARGET_HASHES: [&str; 48] = [
+    // Compute (22)
     "2fe078146e7045ff",
     "1c4b3c0547e3e6fa",
     "a53a7977fe762268",
@@ -36,6 +36,15 @@ pub(crate) const TARGET_HASHES: [&str; 36] = [
     "5a51983c7d66607b",
     "bc6ca78d5425c179",
     "be6ce5d849d51127",
+    "87df99711607dd60",
+    "922e1d0ee1e19a85",
+    "940c2635dc1312f4",
+    "776d835da5ffa646",
+    "48426bae580a080c",
+    "17af15c4015cb4b6",
+    "a1f6cdf8874960a9",
+    "fdd56d97a806bcca",
+    "9209777e8face9dd",
     // Pixel (23)
     "19acd330dacc8f32",
     "3b8e20bfbc47af72",
@@ -60,16 +69,22 @@ pub(crate) const TARGET_HASHES: [&str; 36] = [
     "26319e68357cef57",
     "659fe9cae59dbd88",
     "48e74d16cbfa45e3",
+    // Mesh (3, single-active-stage stage_idx=0)
+    "9b330a4c15bc3e97",
+    "4adfa13bea1c556a",
+    "df4b2c7798c14c90",
 ];
 
+const NUM_TARGETS: usize = TARGET_HASHES.len();
+
 /// Hard cap on unique Tier-1 PSO creations per run.
-pub(crate) const MAX_TIER1_PSOS: u64 = 64;
+pub(crate) const MAX_TIER1_PSOS: u64 = 96;
 
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-static USED: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
-static FALLBACK: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
+static USED: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
+static FALLBACK: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
 
 pub(crate) struct SpecializedDxil {
     pub(crate) dxil: Vec<u8>,

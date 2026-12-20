@@ -1020,12 +1020,20 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
-                if !super::tier1::enabled() || quad || stages.len() != 2 {
+                if !super::tier1::enabled() || quad || stages.is_empty() || stages.len() > 2 {
                     return None;
                 }
-                let tidx = super::tier1::target_index(&stages[1].0.hash)?;
-                let (ud_param, _) = bound[1].user_data?;
-                let spec = super::tier1::specialized_dxil(tidx, dxil(1))?;
+                let (stage_idx, tidx, vis) = if stages.len() == 2
+                    && let Some(tidx) = super::tier1::target_index(&stages[1].0.hash)
+                {
+                    (1usize, tidx, D3D12_SHADER_VISIBILITY_PIXEL)
+                } else if let Some(tidx) = super::tier1::target_index(&stages[0].0.hash) {
+                    (0usize, tidx, windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH)
+                } else {
+                    return None;
+                };
+                let (ud_param, _) = bound[stage_idx].user_data?;
+                let spec = super::tier1::specialized_dxil(tidx, dxil(stage_idx))?;
                 let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
                 if root_dwords_cost(&params) + extra_dw > 64 {
                     return None;
@@ -1042,27 +1050,35 @@ impl HostPipeline {
                     .cbvs
                     .iter()
                     .map(|&(ud, entry, reg, span)| {
-                        let param = push_tier1_cbv_param(&mut t1_params, reg, D3D12_SHADER_VISIBILITY_PIXEL);
+                        let param = push_tier1_cbv_param(&mut t1_params, reg, vis);
                         (ud, entry, span, param)
                     })
                     .collect();
                 let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
-                let t1_ps = D3D12_SHADER_BYTECODE {
+                let t1_code = D3D12_SHADER_BYTECODE {
                     pShaderBytecode: spec.dxil.as_ptr().cast(),
                     BytecodeLength: spec.dxil.len(),
+                };
+                let (ms_code, ps_code) = if stage_idx == 1 { (code(0), t1_code) } else { (t1_code, code(1)) };
+                let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
+                    vec![dxil(0), &spec.dxil]
+                } else if stages.len() == 2 {
+                    vec![&spec.dxil, dxil(1)]
+                } else {
+                    vec![&spec.dxil]
                 };
                 let t1_pso = super::tier1::cached_create_pso(
                     "mesh",
                     &t1_root_blob,
-                    &[dxil(0), &spec.dxil],
+                    &cache_dxils,
                     &state,
                     |cached| {
-                        tier1_mesh_pipeline(&host.device, &t1_root, code(0), t1_ps, g, sample_mask, depth_bounds, cached)
+                        tier1_mesh_pipeline(&host.device, &t1_root, ms_code, ps_code, g, sample_mask, depth_bounds, cached)
                     },
                 )
                 .ok()?;
-                tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: mesh+pixel PSO created");
-                let ud = &bound[1].translated().host.user_data;
+                tracing::info!(shader = stages[stage_idx].0.hash, stage = stage_idx, cbvs = ?cbvs, "tier1 mode-b: mesh PSO created");
+                let ud = &bound[stage_idx].translated().host.user_data;
                 let user_table_slot = ud.iter().find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table).map(|u| u.slot);
                 let mut cbv_table_slots = [None; 2];
                 for (ci, &(cbv_ud, _, _, _)) in cbvs.iter().enumerate().take(2) {
@@ -1071,7 +1087,7 @@ impl HostPipeline {
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
-                    stage_idx: 1,
+                    stage_idx,
                     target_idx: tidx,
                     user_dword: spec.user_dword,
                     user_table_slot,

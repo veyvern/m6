@@ -2667,6 +2667,26 @@ fn early_let_go() {
     drop(gone);
 }
 
+static EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
+pub(crate) fn report_early(frames: f64) {
+    let ns = EARLY_NS.swap(0, Ordering::Relaxed);
+    let calls = EARLY_CALLS.swap(0, Ordering::Relaxed);
+    let max_ns = EARLY_MAX_NS.swap(0, Ordering::Relaxed);
+    if calls == 0 && ns == 0 {
+        return;
+    }
+    tracing::info!(
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f ({:.1} calls/f, max {:.3} ms)",
+        ns as f64 / (frames * 1e6),
+        calls as f64 / frames,
+        max_ns as f64 / 1e6,
+    );
+}
+
 /// The fed heap's queued copies (`crate::heapfeed`) and the uploads of
 /// taken buffers and buffer objects (`crate::shadow::owned_sends_up`) to
 /// the copy queue now, ahead of the next host submission rather than with
@@ -2674,6 +2694,7 @@ fn early_let_go() {
 pub(crate) fn heap_early() {
     let Some(host) = host_if_initialized() else { return };
     let Ok(_submitted) = host.submitted.try_lock() else { return };
+    let t0 = crate::cardzones::times().then(std::time::Instant::now);
     early_let_go();
     let number = STARTED.load(Ordering::SeqCst) + 1;
     let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
@@ -2713,6 +2734,12 @@ pub(crate) fn heap_early() {
     }
     if !buffers.is_empty() || !shadows.is_empty() {
         EARLY_HELD.lock().unwrap_or_else(|e| e.into_inner()).push((number, buffers, shadows));
+    }
+    if let Some(t0) = t0 {
+        let el = t0.elapsed().as_nanos() as u64;
+        EARLY_NS.fetch_add(el, Ordering::Relaxed);
+        EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
+        EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
     }
 }
 

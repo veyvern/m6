@@ -1053,6 +1053,7 @@ pub(crate) fn report() {
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     crate::mips::report_trim(frames);
+    crate::host::report_early(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

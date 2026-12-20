@@ -658,22 +658,30 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
         }
     };
     let resolve_addr = |addr: usize| -> Option<(u32, u32)> {
+        if let Some(&ud) = u_map.get(&addr) {
+            return Some((ud, 0));
+        }
         match ssa.get(&addr)? {
             S::Bin { op: 7, a, b } if const_i32.get(b) == Some(&2) => match ssa.get(a)? {
-                S::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => match ssa.get(x)? {
-                    S::Bin { op: 0, a: p, b: q } => {
-                        if let Some(&ud) = u_map.get(p) {
-                            let c = *const_i32.get(q)?;
-                            c.is_multiple_of(32).then_some((ud, c / 32))
-                        } else if let Some(&ud) = u_map.get(q) {
-                            let c = *const_i32.get(p)?;
-                            c.is_multiple_of(32).then_some((ud, c / 32))
-                        } else {
-                            None
-                        }
+                S::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => {
+                    if let Some(&ud) = u_map.get(x) {
+                        return Some((ud, 0));
                     }
-                    _ => None,
-                },
+                    match ssa.get(x)? {
+                        S::Bin { op: 0, a: p, b: q } => {
+                            if let Some(&ud) = u_map.get(p) {
+                                let c = *const_i32.get(q)?;
+                                c.is_multiple_of(32).then_some((ud, c / 32))
+                            } else if let Some(&ud) = u_map.get(q) {
+                                let c = *const_i32.get(p)?;
+                                c.is_multiple_of(32).then_some((ud, c / 32))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
                 S::Bin { op: 0, a: p, b: q } => {
                     if let Some(ud) = ushr5_of(*p) {
                         Some((ud, *const_i32.get(q)?))
@@ -1182,6 +1190,9 @@ pub(crate) fn specialize_mode_b(
     }
 
     let resolve_any_ud_entry = |addr_vid: usize| -> Option<(u32, u32)> {
+        if let Some(&ud) = all_u_vals.get(&addr_vid) {
+            return Some((ud, 0));
+        }
         let ushr5_of = |v: usize| -> Option<u32> {
             match ssa.get(&v)? {
                 Ssa::Bin { op: 8, a, b } if const_i32.get(b) == Some(&5) => all_u_vals.get(a).copied(),
@@ -1190,20 +1201,25 @@ pub(crate) fn specialize_mode_b(
         };
         match ssa.get(&addr_vid)? {
             Ssa::Bin { op: 7, a, b } if const_i32.get(b) == Some(&2) => match ssa.get(a)? {
-                Ssa::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => match ssa.get(x)? {
-                    Ssa::Bin { op: 0, a: p, b: q } => {
-                        if let Some(&ud) = all_u_vals.get(p) {
-                            let c = *const_i32.get(q)?;
-                            c.is_multiple_of(32).then_some((ud, c / 32))
-                        } else if let Some(&ud) = all_u_vals.get(q) {
-                            let c = *const_i32.get(p)?;
-                            c.is_multiple_of(32).then_some((ud, c / 32))
-                        } else {
-                            None
-                        }
+                Ssa::Bin { op: 8, a: x, b: y } if const_i32.get(y) == Some(&5) => {
+                    if let Some(&ud) = all_u_vals.get(x) {
+                        return Some((ud, 0));
                     }
-                    _ => None,
-                },
+                    match ssa.get(x)? {
+                        Ssa::Bin { op: 0, a: p, b: q } => {
+                            if let Some(&ud) = all_u_vals.get(p) {
+                                let c = *const_i32.get(q)?;
+                                c.is_multiple_of(32).then_some((ud, c / 32))
+                            } else if let Some(&ud) = all_u_vals.get(q) {
+                                let c = *const_i32.get(p)?;
+                                c.is_multiple_of(32).then_some((ud, c / 32))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
                 Ssa::Bin { op: 0, a: p, b: q } => {
                     if let Some(ud) = ushr5_of(*p) {
                         Some((ud, *const_i32.get(q)?))

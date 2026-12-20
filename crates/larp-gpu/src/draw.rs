@@ -500,6 +500,9 @@ pub(crate) struct State {
     last_staged_heap: (usize, bool),
     /// 1-entry cache for `list_views.get(&(heap_key, target))`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
+    /// 16-byte-aligned suballocation page inside a single `HostList::scratch_view`
+    /// reservation for `t252` descriptor-word lists (avoids per-table 256B rounding + scratch lock).
+    table_page: TablePage,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -832,6 +835,23 @@ impl Scratch {
 
 /// Memory the list handed out for the CPU to write and the GPU to read at
 /// the same address, the list's until its reset: ours, from our heap, not
+/// Size of each `t252` descriptor-word suballocation page inside `HostList` scratch.
+const TABLE_PAGE_BYTES: usize = 4096;
+
+/// Suballocation page for 16-byte-aligned `t252` descriptor-word lists inside
+/// one `HostList::scratch_view` reservation (never used for CBVs).
+#[derive(Default)]
+struct TablePage {
+    list_id: u64,
+    part: u64,
+    heap_key: usize,
+    chunk: usize,
+    offset: u64,
+    mapped: usize,
+    cursor: usize,
+    end: usize,
+}
+
 /// title memory. A root view bound inside it shows the block's bytes as
 /// they are when the list is submitted, in the host list's upload memory;
 /// no copy of title memory is made for it.
@@ -895,6 +915,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.last_list_view = (0, 0, 0);
+        self.table_page = TablePage::default();
         self.byte_views.clear();
         self.tables_gone = true;
     }
@@ -2578,6 +2599,7 @@ impl State {
             byte_views,
             last_staged_heap,
             last_list_view,
+            table_page,
             tables_gone,
             upload_blocks,
             part,
@@ -2652,6 +2674,7 @@ impl State {
         byte_views.reuse();
         *last_staged_heap = (0, false);
         *last_list_view = (0, 0, 0);
+        *table_page = TablePage::default();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6415,9 +6438,27 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let bytes = n.checked_mul(4)?;
+        let aligned = (bytes + 15) & !15;
+        let list_id = list.id();
+        if aligned <= TABLE_PAGE_BYTES
+            && self.table_page.list_id == list_id
+            && self.table_page.part == self.part
+            && self.table_page.heap_key == heap_key
+            && aligned <= self.table_page.end.saturating_sub(self.table_page.cursor)
+        {
+            let cur = self.table_page.cursor;
+            self.table_page.cursor = cur + aligned;
+            return Some((
+                self.table_page.chunk,
+                self.table_page.offset + cur as u64,
+                (self.table_page.mapped + cur) as *mut u32,
+            ));
+        }
+        let alloc_bytes = if aligned <= TABLE_PAGE_BYTES { TABLE_PAGE_BYTES } else { bytes };
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let Some((buffer, offset, _, to)) = list.scratch_view(alloc_bytes as u64) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6428,6 +6469,18 @@ impl State {
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+        }
+        if aligned <= TABLE_PAGE_BYTES {
+            self.table_page = TablePage {
+                list_id,
+                part: self.part,
+                heap_key,
+                chunk,
+                offset,
+                mapped: to as usize,
+                cursor: aligned,
+                end: TABLE_PAGE_BYTES,
+            };
         }
         Some((chunk, offset, to.cast()))
     }

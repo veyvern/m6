@@ -601,16 +601,23 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    t1_qpc: u64,
+    t2_qpc: u64,
+    t3_qpc: u64,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (clock, t2_qpc) = host.queue_clock_pair(queue).map_or((0, 0), |(gpu, cpu, _)| (gpu, cpu));
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            t1_qpc: ENTRY_QPC.get(),
+            t2_qpc,
+            t3_qpc: 0,
         }
     }
 }
@@ -618,7 +625,43 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const {
+        Cell::new(Sending { submission: 0, clock: 0, behind: 0, t1_qpc: 0, t2_qpc: 0, t3_qpc: 0 })
+    };
+    /// CPU QPC captured at title queue entry (`queue::execute`) for `T0 -> T1 -> T2` attribution.
+    static ENTRY_QPC: Cell<u64> = const { Cell::new(0) };
+}
+
+/// RAII guard for title queue entry QPC (`T1`).
+pub(crate) struct SubmitEntry(bool);
+
+impl Drop for SubmitEntry {
+    fn drop(&mut self) {
+        if self.0 {
+            ENTRY_QPC.set(0);
+        }
+    }
+}
+
+/// Mark title queue entry (`T1`) on the calling thread when `LARP_CARD_TIMES` is active.
+pub(crate) fn enter_submit() -> SubmitEntry {
+    if !times() || ENTRY_QPC.get() != 0 {
+        return SubmitEntry(false);
+    }
+    ENTRY_QPC.set(crate::hitch::qpc_now());
+    SubmitEntry(true)
+}
+
+/// Mark completion of the submission's first physical `ExecuteCommandLists` (`T3`).
+pub(crate) fn sent_ecl() {
+    if !times() {
+        return;
+    }
+    let mut s = SENT.get();
+    if s.submission != 0 && s.t3_qpc == 0 {
+        s.t3_qpc = crate::hitch::qpc_now();
+        SENT.set(s);
+    }
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -898,16 +941,35 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    let hitch_ticks = if hz > 0 { (hz as f64 * crate::hitch::HITCH_GAP_MS / 1e3) as u64 } else { u64::MAX };
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
-            let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
+            let same_sub = s.sent.submission != 0 && s.sent.submission == spans.submission;
+            if gap >= hitch_ticks {
+                crate::hitch::log_gap(
+                    queue,
+                    spans.submission,
+                    s.sent.submission,
+                    same_sub,
+                    behind_name(s.sent.behind & 15),
+                    spans.last.as_ref(),
+                    spans.reach,
+                    s.start,
+                    s.sent.clock,
+                    s.sent.t1_qpc,
+                    s.sent.t2_qpc,
+                    s.sent.t3_qpc,
+                    hz,
+                );
+            }
+            let had = if same_sub {
                 gaps.inside.add(gap);
                 gap
             } else if s.sent.clock == 0 {
@@ -972,7 +1034,7 @@ pub(crate) fn report() {
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };

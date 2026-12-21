@@ -677,6 +677,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                 }
                 if error.is_none() && emitted && let Some(ref queue) = job.publish_queue {
                     let t_sub = timed.then(std::time::Instant::now);
+                    let qpc_sub0 = if timed { crate::hitch::qpc_now() } else { 0 };
                     // SAFETY: single-writer FIFO copy_queue serialized by Host::submitted + EARLY_PENDING.
                     let pub_res = unsafe {
                         (|| -> windows::core::Result<()> {
@@ -687,6 +688,19 @@ fn copy_encoder() -> &'static CopyEncoder {
                     };
                     if let Some(t) = t_sub {
                         worker_sub_ns = t.elapsed().as_nanos() as u64;
+                        if worker_sub_ns >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+                            let seq = match job.kind {
+                                EncodeKind::Early { seq, .. } => seq,
+                                EncodeKind::Submission { number } => number,
+                            };
+                            crate::hitch::push_event(
+                                crate::hitch::EventKind::WorkerSub,
+                                qpc_sub0,
+                                crate::hitch::qpc_now(),
+                                seq,
+                                local[0] + local[2] + local[4],
+                            );
+                        }
                     }
                     match pub_res {
                         Ok(()) => published = true,
@@ -2937,6 +2951,7 @@ pub(crate) fn heap_early() {
     let Ok(_submitted) = host.submitted.try_lock() else { return };
     let timed = crate::cardzones::times();
     let t0 = timed.then(std::time::Instant::now);
+    let qpc0 = if timed { crate::hitch::qpc_now() } else { 0 };
     // Reap any already-completed early worker results non-blocking first.
     host.try_finish_ready_early();
     // Never hold 3 detached batches: if 2 tickets are already in flight, finish oldest first.
@@ -3009,6 +3024,15 @@ pub(crate) fn heap_early() {
                             EARLY_NS.fetch_add(el, Ordering::Relaxed);
                             EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
                             EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
+                            if el >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+                                crate::hitch::push_event(
+                                    crate::hitch::EventKind::Early,
+                                    qpc0,
+                                    crate::hitch::qpc_now(),
+                                    total as u64,
+                                    batch_bytes,
+                                );
+                            }
                         }
                         return;
                     }
@@ -3056,6 +3080,15 @@ pub(crate) fn heap_early() {
                     EARLY_NS.fetch_add(el, Ordering::Relaxed);
                     EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
                     EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
+                    if el >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+                        crate::hitch::push_event(
+                            crate::hitch::EventKind::Early,
+                            qpc0,
+                            crate::hitch::qpc_now(),
+                            total as u64,
+                            batch_bytes,
+                        );
+                    }
                 }
                 return;
             }
@@ -3100,6 +3133,15 @@ pub(crate) fn heap_early() {
         EARLY_NS.fetch_add(el, Ordering::Relaxed);
         EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
         EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
+        if el >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+            crate::hitch::push_event(
+                crate::hitch::EventKind::Early,
+                qpc0,
+                crate::hitch::qpc_now(),
+                total as u64,
+                batch_bytes,
+            );
+        }
     }
 }
 
@@ -11478,11 +11520,16 @@ impl Host {
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        self.queue_clock_pair(queue).map(|(card, _, hz)| (card, hz))
+    }
+
+    /// Calibrated `(gpu_ticks, cpu_qpc, gpu_hz)` pair for host queue `queue`.
+    pub(crate) fn queue_clock_pair(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
         }
     }
 
@@ -11598,6 +11645,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            crate::cardzones::sent_ecl();
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11633,6 +11681,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            crate::cardzones::sent_ecl();
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -12136,13 +12185,19 @@ impl Host {
             let gq = &self.queues[crate::queues::GRAPHICS];
             let ready_val = self.present_ready_sent.fetch_add(1, Ordering::Relaxed) + 1;
             let done_val = self.present_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            let timed_pq = crate::cardzones::times();
+            let pq_qpc0 = if timed_pq { crate::hitch::qpc_now() } else { 0 };
+            let ready_done_before = if timed_pq { unsafe { self.present_ready_fence.GetCompletedValue() } } else { 0 };
+            let done_completed_before = if timed_pq { unsafe { self.present_fence.GetCompletedValue() } } else { 0 };
             // SAFETY: live queues, fences, and closed command list; ordering guarantees
             // `copy` runs strictly after prior graphics work and `GRAPHICS` waits for
             // `copy_done` before overwriting the source texture or retiring the flight.
             unsafe {
                 gq.Signal(&self.present_ready_fence, ready_val)?;
                 pq.Wait(&self.present_ready_fence, ready_val)?;
+                let pq_ecl0 = if timed_pq { crate::hitch::qpc_now() } else { 0 };
                 pq.ExecuteCommandLists(&[list.list.cast().ok()]);
+                let pq_ecl_qpc = if timed_pq { crate::hitch::qpc_now().saturating_sub(pq_ecl0) } else { 0 };
                 pq.Signal(&self.present_fence, done_val)?;
                 gq.Wait(&self.present_fence, done_val)?;
                 crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_PRESENT);
@@ -12150,6 +12205,18 @@ impl Host {
                 gq.Signal(&self.fences[crate::queues::GRAPHICS], next)?;
                 submitted[crate::queues::GRAPHICS] = next;
                 self.signalled[crate::queues::GRAPHICS].store(next, Ordering::Release);
+                if timed_pq {
+                    crate::hitch::push_pq(crate::hitch::PqHandoff {
+                        qpc_start: pq_qpc0,
+                        qpc_end: crate::hitch::qpc_now(),
+                        pq_ecl_qpc,
+                        ready_val,
+                        done_val,
+                        ready_done_before,
+                        done_completed_before,
+                        gq_fence: next,
+                    });
+                }
                 Ok(next)
             }
         });

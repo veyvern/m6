@@ -117,7 +117,7 @@ thread_local! {
 }
 
 /// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+pub(crate) struct Timed(Option<(Call, Instant, u64)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
@@ -130,18 +130,27 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    Timed(Some((what, Instant::now(), crate::hitch::qpc_now())))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let Some((what, since)) = self.0 else { return };
+        let Some((what, since, qpc0)) = self.0 else { return };
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
         sum[2].fetch_max(us, Relaxed);
+        if us >= crate::hitch::SLOW_EVENT_MS * 1000 {
+            crate::hitch::push_event(
+                crate::hitch::EventKind::Call,
+                qpc0,
+                crate::hitch::qpc_now(),
+                what as u64,
+                us,
+            );
+        }
     }
 }
 
@@ -158,7 +167,7 @@ pub(crate) fn slept(us: u64) {
 /// theirs, the microseconds from the signal's call to the value, the
 /// longest.
 struct Fences {
-    pending: Vec<(usize, u64, Instant)>,
+    pending: Vec<(usize, u64, Instant, u64)>,
     sums: Vec<(usize, [u64; 3])>,
 }
 
@@ -178,7 +187,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
     if fences.pending.len() >= PENDING_MOST {
         fences.pending.clear();
     }
-    fences.pending.push((fence, value, Instant::now()));
+    fences.pending.push((fence, value, Instant::now(), crate::hitch::qpc_now()));
 }
 
 /// `fence` has taken `value`: the title's signals of it up to there have
@@ -189,7 +198,7 @@ pub(crate) fn reached(fence: usize, value: u64) {
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     let Fences { pending, sums } = &mut *fences;
-    pending.retain(|&(f, v, since)| {
+    pending.retain(|&(f, v, since, qpc0)| {
         if f != fence || v > value {
             return true;
         }
@@ -200,6 +209,15 @@ pub(crate) fn reached(fence: usize, value: u64) {
         });
         let sum = &mut sums[at].1;
         (sum[0], sum[1], sum[2]) = (sum[0] + 1, sum[1] + us, sum[2].max(us));
+        if us >= crate::hitch::SLOW_FENCE_MS * 1000 {
+            crate::hitch::push_event(
+                crate::hitch::EventKind::Fence,
+                qpc0,
+                crate::hitch::qpc_now(),
+                fence as u64,
+                v,
+            );
+        }
         false
     });
 }
@@ -254,6 +272,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     let key = at + 1;
     let sums = place(key);
     let began = Instant::now();
+    let qpc0 = crate::hitch::qpc_now();
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
     {
@@ -264,9 +283,19 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     }
     sleep();
     let returned = Instant::now();
+    let elapsed_ns = returned.duration_since(began).as_nanos() as u64;
     sums[0].fetch_add(1, Relaxed);
-    sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+    sums[1].fetch_add(elapsed_ns, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
+    if elapsed_ns >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+        crate::hitch::push_event(
+            crate::hitch::EventKind::Sleep,
+            qpc0,
+            crate::hitch::qpc_now(),
+            at as u64,
+            u64::from(ms),
+        );
+    }
     LAST_SLEEP.set(Some((key, returned)));
 }
 

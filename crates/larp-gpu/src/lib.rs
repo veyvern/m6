@@ -91,6 +91,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub(crate) mod hitch;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;

@@ -449,12 +449,36 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    });
+}
+
+/// Immediately before a standalone `ExecuteCommandLists` of `ahead=true` pre-lists
+/// (not merged into the submission's main `send_lists`/`send_groups` batch).
+pub(crate) fn layers_sent_now(host: &crate::host::Host, queue: usize) {
+    if !times() {
+        return;
+    }
+    let s = Sending::now(host, queue);
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut() {
+            if layer.ahead && layer.sent.submission == 0 {
+                layer.sent = s;
+            }
+        }
+    });
+}
+
+/// Immediately after the standalone `ExecuteCommandLists` paired with [`layers_sent_now`].
+pub(crate) fn layers_sent_ecl() {
+    if !times() {
+        return;
+    }
+    let t3 = crate::hitch::qpc_now();
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut() {
+            if layer.ahead && layer.sent.submission != 0 && layer.sent.t3_qpc == 0 {
+                layer.sent.t3_qpc = t3;
             }
         }
     });
@@ -738,7 +762,8 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        let s = if layer.ahead && layer.sent.submission != 0 { layer.sent } else { sent };
+        landed_on(layer.queue, &layer.zones, s);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -1178,6 +1203,8 @@ pub(crate) fn report() {
     crate::descriptor::stage::ways::report(frames);
     crate::mips::report_trim(frames);
     crate::host::report_early(frames);
+    crate::host::report_begin(frames);
+    crate::draw::report_stand(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

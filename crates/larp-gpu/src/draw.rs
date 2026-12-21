@@ -6017,7 +6017,9 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let sample = crate::cardzones::times() && stand_sample_hit();
         if !stands {
+            let t_enum = sample.then(std::time::Instant::now);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -6082,7 +6084,12 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            if let Some(t) = t_enum {
+                STAND_STAGE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let (mut carry_ns, mut resolve_ns) = (0u64, 0u64);
             for i in 0..built.entries.len() {
+                let t_it = sample.then(std::time::Instant::now);
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -6114,6 +6121,9 @@ impl State {
                             built.bytes.push(slot);
                         }
                         carried += 1;
+                        if let Some(t) = t_it {
+                            carry_ns += t.elapsed().as_nanos() as u64;
+                        }
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -6122,6 +6132,10 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                if let Some(t) = t_it {
+                    carry_ns += t.elapsed().as_nanos() as u64;
+                }
+                let t_res = sample.then(std::time::Instant::now);
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
@@ -6144,10 +6158,21 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+                if let Some(t) = t_res {
+                    resolve_ns += t.elapsed().as_nanos() as u64;
+                }
             }
+            if sample {
+                STAND_STAGE_NS[1].fetch_add(carry_ns, std::sync::atomic::Ordering::Relaxed);
+                STAND_STAGE_NS[2].fetch_add(resolve_ns, std::sync::atomic::Ordering::Relaxed);
+            }
+            let t_pub = sample.then(std::time::Instant::now);
             built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+            }
+            if let Some(t) = t_pub {
+                STAND_STAGE_NS[3].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6165,6 +6190,7 @@ impl State {
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        let _t_ready = sample.then(|| StandReadyGuard(std::time::Instant::now()));
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
@@ -9021,4 +9047,46 @@ mod picks_tests {
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
     }
+}
+
+const STAND_SAMPLE_STRIDE: u64 = 16;
+static STAND_STAGE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static STAND_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn stand_sample_hit() -> bool {
+    thread_local! {
+        static CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let n = CTR.get();
+    CTR.set(n.wrapping_add(1));
+    if (n & 15) == 0 {
+        STAND_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+struct StandReadyGuard(std::time::Instant);
+impl Drop for StandReadyGuard {
+    fn drop(&mut self) {
+        STAND_STAGE_NS[4].fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn report_stand(frames: f64) {
+    let samples = STAND_SAMPLES.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let ns: [u64; 5] = std::array::from_fn(|i| STAND_STAGE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if samples == 0 {
+        return;
+    }
+    let ms = |v: u64| (v as f64 * STAND_SAMPLE_STRIDE as f64) / (frames * 1e6);
+    let (le, ca, re, pu, rd) = (ms(ns[0]), ms(ns[1]), ms(ns[2]), ms(ns[3]), ms(ns[4]));
+    let tot = le + ca + re + pu + rd;
+    let rem = le + ca + pu;
+    tracing::info!(
+        "stand gate (LARP_CARD_TIMES, 1/{STAND_SAMPLE_STRIDE} sampled, CPU-sum ms/f over {frames:.0} frames, {} samples): total {:.2} [layout_enum {:.2}, carry {:.2}, resolve {:.2}, publish {:.2}, readiness {:.2}; removable(enum+carry+pub) {:.2}]",
+        samples, tot, le, ca, re, pu, rd, rem,
+    );
 }

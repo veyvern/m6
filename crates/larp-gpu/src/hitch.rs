@@ -48,6 +48,7 @@ pub(crate) enum EventKind {
     Fence,
     Early,
     WorkerSub,
+    BeginSub,
 }
 
 #[derive(Clone, Copy)]
@@ -144,6 +145,7 @@ fn delta_gpu_to_qpc(delta_gpu: u64, gpu_hz: u64, qpc_hz: u64) -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GapBreakdown {
     pub cal_ok: bool,
+    pub ecl_known: bool,
     pub gap_ms: f64,
     pub t0_t1_ms: f64,
     pub t1_t2_ms: f64,
@@ -177,6 +179,7 @@ pub(crate) fn classify_gap(
     if !cal_ok {
         return GapBreakdown {
             cal_ok: false,
+            ecl_known: false,
             gap_ms: ms_gpu(gap),
             t0_t1_ms: 0.0,
             t1_t2_ms: 0.0,
@@ -189,7 +192,8 @@ pub(crate) fn classify_gap(
         };
     }
     let prep_qpc = if t1_qpc != 0 && t1_qpc <= t2_qpc { t2_qpc - t1_qpc } else { 0 };
-    let ecl_qpc = if t3_qpc >= t2_qpc { t3_qpc - t2_qpc } else { 0 };
+    let ecl_known = t3_qpc != 0 && t3_qpc >= t2_qpc;
+    let ecl_qpc = if ecl_known { t3_qpc - t2_qpc } else { 0 };
     let t1_gpu = t2_gpu.saturating_sub(delta_qpc_to_gpu(prep_qpc, gpu_hz, qpc_hz));
     let t3_gpu = t2_gpu.saturating_add(delta_qpc_to_gpu(ecl_qpc, gpu_hz, qpc_hz));
     let t1_c = t1_gpu.clamp(t0, t4);
@@ -207,6 +211,7 @@ pub(crate) fn classify_gap(
     };
     GapBreakdown {
         cal_ok: true,
+        ecl_known,
         gap_ms: ms_gpu(gap),
         t0_t1_ms: ms_gpu(t1_c - t0),
         t1_t2_ms: ms_gpu(t2_c - t1_c),
@@ -259,6 +264,17 @@ pub(crate) fn log_gap(
                     EventKind::Fence => format!("fence({:#x},v={})={dur:.1}ms", ev.detail0, ev.detail1),
                     EventKind::Early => format!("early(n={},b={})={dur:.1}ms", ev.detail0, ev.detail1),
                     EventKind::WorkerSub => format!("worker_sub(seq={},n={})={dur:.1}ms", ev.detail0, ev.detail1),
+                    EventKind::BeginSub => {
+                        let name = match ev.detail0 {
+                            0 => "make_waiting",
+                            1 => "slotfree",
+                            2 => "ordering",
+                            3 => "object_send",
+                            4 => "shadow_prep",
+                            _ => "other",
+                        };
+                        format!("begin:{name}={dur:.1}ms")
+                    }
                     EventKind::None => continue,
                 };
                 corr.push(tag);
@@ -291,18 +307,18 @@ pub(crate) fn log_gap(
         }
     }
     let corr_str = if corr.is_empty() { "none".to_owned() } else { corr.join(", ") };
+    let ecl_clip = if bd.ecl_known { format!("{:.2}ms", bd.t2_t3_ms) } else { "unknown".to_owned() };
+    let ecl_raw = if bd.ecl_known { format!("{:.2}ms", bd.ecl_raw_ms) } else { "unknown".to_owned() };
     tracing::info!(
         "hitch (>100ms, LARP_CARD_TIMES): {qname} gap={:.2}ms sub={prev_sub}->{sub} same_sub={same_sub} cal={} \
-         [T0->T1(up)={:.2}ms T1->T2(prep)={:.2}ms T2->T3(ecl)={:.2}ms T3->T4(gpu)={:.2}ms] \
-         raw(prep={:.2}ms ecl={:.2}ms) behind=\"{behind_label}\" after=\"{last_mark}\" corr=[{corr_str}]",
+         [T0->T1(up)={:.2}ms T1->T2(prep)={:.2}ms T2->T3(ecl)={ecl_clip} T3->T4(gpu)={:.2}ms] \
+         raw(prep={:.2}ms ecl={ecl_raw}) behind=\"{behind_label}\" after=\"{last_mark}\" corr=[{corr_str}]",
         bd.gap_ms,
         if bd.cal_ok { "ok" } else { "invalid" },
         bd.t0_t1_ms,
         bd.t1_t2_ms,
-        bd.t2_t3_ms,
         bd.t3_t4_ms,
         bd.prep_raw_ms,
-        bd.ecl_raw_ms,
     );
 }
 
@@ -351,5 +367,13 @@ mod tests {
         assert!((bd.t2_t3_ms - 5.0).abs() < 1e-3);
         assert!((bd.t3_t4_ms - 135.0).abs() < 1e-3);
         assert!((bd.prep_raw_ms - 60.0).abs() < 1e-3);
+        assert!(bd.ecl_known);
+    }
+
+    #[test]
+    fn classify_gap_marks_missing_t3_as_unknown() {
+        let bd = classify_gap(1_000_000_000, 1_150_000_000, 1_010_000_000, 49_000_000, 50_000_000, 0, 1_000_000_000, 10_000_000);
+        assert!(bd.cal_ok);
+        assert!(!bd.ecl_known);
     }
 }

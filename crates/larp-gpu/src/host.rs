@@ -2921,6 +2921,33 @@ pub(crate) fn report_early(frames: f64) {
     );
 }
 
+static BEGIN_SUB_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static BEGIN_SUB_MAX_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[inline]
+fn record_begin_sub(idx: usize, qpc0: u64, start: std::time::Instant) {
+    let ns = start.elapsed().as_nanos() as u64;
+    BEGIN_SUB_NS[idx].fetch_add(ns, Ordering::Relaxed);
+    BEGIN_SUB_MAX_NS[idx].fetch_max(ns, Ordering::Relaxed);
+    if ns >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
+        crate::hitch::push_event(crate::hitch::EventKind::BeginSub, qpc0, crate::hitch::qpc_now(), idx as u64, ns);
+    }
+}
+
+pub(crate) fn report_begin(frames: f64) {
+    let ns: [u64; 5] = std::array::from_fn(|i| BEGIN_SUB_NS[i].swap(0, Ordering::Relaxed));
+    let mx: [u64; 5] = std::array::from_fn(|i| BEGIN_SUB_MAX_NS[i].swap(0, Ordering::Relaxed));
+    if ns.iter().all(|&v| v == 0) {
+        return;
+    }
+    let ms = |v: u64| v as f64 / (frames * 1e6);
+    let mm = |v: u64| v as f64 / 1e6;
+    tracing::info!(
+        "begin sub (LARP_CARD_TIMES), ms/f (max ms) over {frames:.0} frames: make_waiting {:.3} ({:.2}), slotfree {:.3} ({:.2}), ordering {:.3} ({:.2}), object_send {:.3} ({:.2}), shadow_prep {:.3} ({:.2})",
+        ms(ns[0]), mm(mx[0]), ms(ns[1]), mm(mx[1]), ms(ns[2]), mm(mx[2]), ms(ns[3]), mm(mx[3]), ms(ns[4]), mm(mx[4]),
+    );
+}
+
 fn retain_early_batch(
     number: u64,
     up: Vec<crate::shadow::OwnedSend>,
@@ -10168,7 +10195,9 @@ impl Host {
                 } else {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::cardzones::layers_sent_now(self, crate::queues::GRAPHICS);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::cardzones::layers_sent_ecl();
                         Ok(())
                     })?;
                 }
@@ -12404,12 +12433,18 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let timed_begin = crate::cardzones::times();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        let b0 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::descriptor::make_waiting();
+        if let Some((q, t)) = b0 { record_begin_sub(0, q, t); }
         // The title's freed view slots whose lists have finished go back to its pool.
+        let b1 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::slotfree::send();
+        if let Some((q, t)) = b1 { record_begin_sub(1, q, t); }
+        let b2 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         let this_submission = active.advance_started();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -12438,6 +12473,7 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        if let Some((q, t)) = b2 { record_begin_sub(2, q, t); }
         // Coalesce pre-submission GRAPHICS command lists (object_send, texevents,
         // mips_send, readback copies, card_before) into send_groups (or one
         // batched call) to eliminate standalone WDDM ExecuteCommandLists kicks
@@ -12446,9 +12482,13 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): recorded ahead of every list
         // of this submission and coalesced into `pre_lists`.
+        let b3 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         self.object_send(this_submission, Some(&mut pre_lists));
+        if let Some((q, t)) = b3 { record_begin_sub(3, q, t); }
         // The ranges shaders write are counted for it (with the relay).
+        let b4 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::shadow::preparing(this_submission);
+        if let Some((q, t)) = b4 { record_begin_sub(4, q, t); }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -12796,8 +12836,10 @@ impl Host {
         } else {
             if !pre_lists.is_empty() {
                 crate::submitzones::host(|| {
+                    crate::cardzones::layers_sent_now(self, crate::queues::GRAPHICS);
                     // SAFETY: closed host lists and our graphics queue.
                     unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&pre_lists) };
+                    crate::cardzones::layers_sent_ecl();
                 });
                 self.card_sent(crate::queues::GRAPHICS);
             }

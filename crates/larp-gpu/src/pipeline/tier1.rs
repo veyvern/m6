@@ -209,6 +209,7 @@ pub(crate) fn specialized_dxil(
                     replaced_loads = rep.replaced_loads,
                     matched = ?rep.matched_entries,
                     eliminated_clamps = rep.eliminated_clamps,
+                    fused_loads = rep.fused_loads,
                     guards = ?rep.guards,
                     cbvs = ?rep.cbvs,
                     "tier1 mode-b: specialized and dxil.dll-validated"

@@ -415,6 +415,8 @@ pub(crate) struct RewriteReport {
     pub(crate) guards: Vec<(usize, u32)>,
     /// Independent native Root CBVs (`b0`/`b1, space99`) replacing fixed-offset payload loads.
     pub(crate) cbvs: Vec<CbvPromo>,
+    /// Number of scalar post-clamp `rawBufferLoad`s eliminated by 4-wide affine vector fusion.
+    pub(crate) fused_loads: usize,
 }
 
 /// Auto-discovers the busiest `(user_dword, [e0, e1, e2, e3])` `t252` descriptor
@@ -824,6 +826,7 @@ pub(crate) fn specialize_mode_b(
     let mut pending_struct_name: Option<String> = None;
     let mut ud_array_ty_id: Option<usize> = None;
     let mut ud_struct_ty_id: Option<usize> = None;
+    let mut i8_ty_id: Option<u64> = None;
     let mut i32_ty_id: Option<u64> = None;
     let mut f32_ty_id: Option<u64> = None;
     let mut void_ty_id: Option<u64> = None;
@@ -884,6 +887,8 @@ pub(crate) fn specialize_mode_b(
                                 void_ty_id = Some(tid as u64);
                             } else if *code == 3 {
                                 f32_ty_id = Some(tid as u64);
+                            } else if *code == 7 && ops.first() == Some(&8) {
+                                i8_ty_id = Some(tid as u64);
                             } else if *code == 7 && ops.first() == Some(&32) {
                                 i32_ty_id = Some(tid as u64);
                             } else if *code == 20
@@ -1897,6 +1902,198 @@ pub(crate) fn specialize_mode_b(
         removable_loads.retain(|l| keep_loads.contains(l));
     }
 
+    // Astra v10.0 Rank 2: Post-clamp 4-wide affine `rawBufferLoad.{i32,f32}` fusion.
+    // Fuses 4 scalar (`mask=1`, `align=4`) loads in the same basic block sharing
+    // `(fvid, handle, elem_off, align, affine_base_terms)` at byte offsets `K, K+4, K+8, K+12`
+    // into one `mask=15` vector load at `l0` (`ri0 < ri1, ri2, ri3`).
+    // Bit-exactness: every fused load's address is in `clamp_replace`, which already proves
+    // `eff_addr <= CLAMP_MAX = 0x7FFF_FFC0` under the existing runtime `(entry, max_bias)` guards,
+    // so `eff_addr + 12 <= 0x7FFF_FFCC < u32::MAX` (zero 32-bit wrap), and no store/atomic/barrier
+    // intervenes in `ri0..=max_ri`.
+    let mut fuse_wide_loads = HashSet::<usize>::new();
+    let mut fuse_delete_loads = Vec::<usize>::new();
+    let mut fuse_patch_ext = HashMap::<usize, (usize, u64)>::new();
+    if i8_ty_id.is_some() && !clamp_replace.is_empty() {
+        let already_dead: HashSet<usize> = removable_loads
+            .iter()
+            .copied()
+            .chain(cbv_plans.iter().flat_map(|p| p.removable_cbv_loads.iter().copied()))
+            .collect();
+        let mut fuse_cands = HashMap::<usize, (usize, usize, usize, usize, usize)>::new();
+        for (&v, node) in &ssa {
+            if already_dead.contains(&v) {
+                continue;
+            }
+            if let Ssa::Call { fvid, args } = node
+                && (*fvid == f_raw || Some(*fvid) == f_raw_load_f32)
+                && args.len() >= 6
+                && !t252_handles.contains(&args[1])
+                && !t253_handles.contains(&args[1])
+                && const_i32.get(&args[4]) == Some(&1)
+                && const_i32.get(&args[5]) == Some(&4)
+                && let Some(&eff_addr) = clamp_replace.get(&args[2])
+            {
+                fuse_cands.insert(v, (*fvid, args[1], eff_addr, args[3], args[5]));
+            }
+        }
+        if fuse_cands.len() >= 4 {
+            let mut fuse_bad = HashSet::<usize>::new();
+            let mut fuse_exts = HashMap::<usize, Vec<usize>>::new();
+            for (ri, r) in fn_recs.iter().enumerate() {
+                let cur_v = r.val_id.unwrap_or_else(|| {
+                    fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+                });
+                if r.code == 26
+                    && let Some(ev) = r.val_id
+                {
+                    let agg = cur_v - r.ops[0] as usize;
+                    if fuse_cands.contains_key(&agg) {
+                        if r.ops[1] == 0 {
+                            fuse_exts.entry(agg).or_default().push(ev);
+                        } else {
+                            fuse_bad.insert(agg);
+                        }
+                        continue;
+                    }
+                }
+                let mut mark_bad = |used: usize| {
+                    if fuse_cands.contains_key(&used) {
+                        fuse_bad.insert(used);
+                    }
+                };
+                match r.code {
+                    2 | 28 => {
+                        mark_bad(cur_v - r.ops[0] as usize);
+                        mark_bad(cur_v - r.ops[1] as usize);
+                    }
+                    3 | 20 | 26 => mark_bad(cur_v - r.ops[0] as usize),
+                    29 => {
+                        mark_bad(cur_v - r.ops[0] as usize);
+                        mark_bad(cur_v - r.ops[1] as usize);
+                        mark_bad(cur_v - r.ops[2] as usize);
+                    }
+                    34 => {
+                        for &rel in &r.ops[4..] {
+                            mark_bad(cur_v - rel as usize);
+                        }
+                    }
+                    16 => {
+                        for pair in r.ops[1..].chunks_exact(2) {
+                            mark_bad((cur_v as i64 - svbr_decode(pair[0])) as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn decompose_affine(
+                v: usize,
+                ssa: &HashMap<usize, Ssa>,
+                const_i32: &HashMap<usize, u32>,
+                depth: u32,
+                terms: &mut Vec<usize>,
+                off: &mut u32,
+            ) -> bool {
+                if depth > 8 {
+                    terms.push(v);
+                    return true;
+                }
+                if let Some(&c) = const_i32.get(&v) {
+                    if c > 0x1000_0000 {
+                        return false;
+                    }
+                    let Some(sum) = off.checked_add(c) else { return false };
+                    *off = sum;
+                    return true;
+                }
+                if let Some(Ssa::Bin { op: 0, a, b }) = ssa.get(&v) {
+                    return decompose_affine(*a, ssa, const_i32, depth + 1, terms, off)
+                        && decompose_affine(*b, ssa, const_i32, depth + 1, terms, off);
+                }
+                terms.push(v);
+                true
+            }
+            type FuseKey = (usize, usize, usize, usize, usize, Vec<usize>);
+            let mut groups = HashMap::<FuseKey, Vec<(u32, usize, usize)>>::new();
+            for (&lv, &(fvid, handle, eff_addr, elem_off, align_vid)) in &fuse_cands {
+                if fuse_bad.contains(&lv) || !fuse_exts.contains_key(&lv) {
+                    continue;
+                }
+                let Some(&ri) = vid_to_rec.get(&lv) else { continue };
+                let mut terms = Vec::new();
+                let mut off = 0u32;
+                if !decompose_affine(eff_addr, &ssa, &const_i32, 0, &mut terms, &mut off) {
+                    continue;
+                }
+                terms.sort_unstable();
+                groups.entry((bb_of_ri[ri], fvid, handle, elem_off, align_vid, terms)).or_default().push((off, ri, lv));
+            }
+            let is_mem_safe_rec = |ri: usize| -> bool {
+                let r = &fn_recs[ri];
+                match r.code {
+                    38 | 44 | 46 => false, // ATOMICRMW, STORE, CMPXCHG
+                    34 => {
+                        let cur_v = r.val_id.unwrap_or_else(|| {
+                            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+                        });
+                        let Some(fvid) = r.ops.get(3).and_then(|&rel| cur_v.checked_sub(rel as usize)) else {
+                            return false;
+                        };
+                        let Some(name) = names.get(&fvid) else { return false };
+                        !name.contains("Store")
+                            && !name.contains("Atomic")
+                            && !name.contains("Barrier")
+                            && !name.contains("Discard")
+                            && !name.contains("Emit")
+                            && !name.contains("Cut")
+                    }
+                    _ => true,
+                }
+            };
+            for mut items_g in groups.into_values() {
+                if items_g.len() < 4 {
+                    continue;
+                }
+                items_g.sort_unstable();
+                // Keep first occurrence per distinct byte offset.
+                let mut uniq = Vec::<(u32, usize, usize)>::with_capacity(items_g.len());
+                for item in items_g {
+                    if uniq.last().is_none_or(|p| p.0 != item.0) {
+                        uniq.push(item);
+                    }
+                }
+                let mut i = 0usize;
+                while i + 3 < uniq.len() {
+                    let (o0, ri0, l0) = uniq[i];
+                    let (o1, ri1, l1) = uniq[i + 1];
+                    let (o2, ri2, l2) = uniq[i + 2];
+                    let (o3, ri3, l3) = uniq[i + 3];
+                    if o1 == o0.wrapping_add(4)
+                        && o2 == o0.wrapping_add(8)
+                        && o3 == o0.wrapping_add(12)
+                        && ri0 < ri1
+                        && ri0 < ri2
+                        && ri0 < ri3
+                    {
+                        let max_ri = ri1.max(ri2).max(ri3);
+                        if (ri0..=max_ri).all(&is_mem_safe_rec) {
+                            fuse_wide_loads.insert(l0);
+                            fuse_delete_loads.extend([l1, l2, l3]);
+                            for (lane, lk) in [(1u64, l1), (2u64, l2), (3u64, l3)] {
+                                for &ev in &fuse_exts[&lk] {
+                                    fuse_patch_ext.insert(ev, (l0, lane));
+                                }
+                            }
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    let fused_loads = fuse_delete_loads.len();
+
     let delete_vids: HashSet<usize> = replace_ext
         .keys()
         .copied()
@@ -1904,6 +2101,7 @@ pub(crate) fn specialize_mode_b(
         .chain(clamp_replace.keys().copied())
         .chain(cbv_plans.iter().flat_map(|p| p.replace_cbv_ext.keys().copied()))
         .chain(cbv_plans.iter().flat_map(|p| p.removable_cbv_loads.iter().copied()))
+        .chain(fuse_delete_loads)
         .collect();
 
     // 3. Apply edits to TYPE_BLOCK (`UserData` array length += 4, plus optional `%Tier1Cbv{0,1}`).
@@ -2061,6 +2259,22 @@ pub(crate) fn specialize_mode_b(
             });
         }
     }
+    let c_i8_15: Option<usize> = if !fuse_wide_loads.is_empty() {
+        let i8_ty = i8_ty_id.ok_or("no i8_ty for fuse mask")?;
+        if let Some((ci, _)) = consts.iter().enumerate().find(|(_, (ty, code, ops))| {
+            *ty == i8_ty && *code == 4 && !ops.is_empty() && svbr_decode(ops[0]) == 15
+        }) {
+            Some(n_globals + n_funcs + ci)
+        } else {
+            let v = next_const_vid;
+            next_const_vid += 1;
+            added_consts.push(Item::Rec { code: 1, ops: vec![i8_ty] });
+            added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(15)] });
+            Some(v)
+        }
+    } else {
+        None
+    };
     let const_delta = next_const_vid - old_base;
 
     // 5. Update `METADATA_BLOCK` CBV `b0` size (`old_ud_bytes` -> `new_ud_bytes`).
@@ -2364,7 +2578,16 @@ pub(crate) fn specialize_mode_b(
                 ops[1] = remap(ops[1]).ok_or("remap bin1")?;
             }
             3 | 20 | 26 => {
-                ops[0] = remap(ops[0]).ok_or("remap unary")?;
+                if r.code == 26
+                    && let Some(ov) = r.val_id
+                    && let Some(&(base_load, lane)) = fuse_patch_ext.get(&ov)
+                {
+                    let mapped_base = *old_to_new.get(&base_load).ok_or("remap fuse ext base")?;
+                    ops[0] = cur_new_v.checked_sub(mapped_base).ok_or("remap fuse ext rel")? as u64;
+                    ops[1] = lane;
+                } else {
+                    ops[0] = remap(ops[0]).ok_or("remap unary")?;
+                }
             }
             29 => {
                 ops[0] = remap(ops[0]).ok_or("remap sel0")?;
@@ -2378,6 +2601,13 @@ pub(crate) fn specialize_mode_b(
                 }
                 if r.val_id == Some(b0_h) && ops.len() >= 7 {
                     ops[6] = cur_new_v.checked_sub(c_new_b0_props).ok_or("remap b0_props")? as u64;
+                }
+                if let Some(ov) = r.val_id
+                    && fuse_wide_loads.contains(&ov)
+                    && ops.len() >= 9
+                {
+                    let c15 = c_i8_15.ok_or("no c_i8_15")?;
+                    ops[8] = cur_new_v.checked_sub(c15).ok_or("remap fuse mask")? as u64;
                 }
             }
             16 => {
@@ -2540,6 +2770,7 @@ pub(crate) fn specialize_mode_b(
             eliminated_clamps,
             guards,
             cbvs: cbv_reports,
+            fused_loads,
         },
     ))
 }
@@ -2738,6 +2969,8 @@ mod tests {
         let mut total_clamps = 0usize;
         let mut total_cbv_loads = 0usize;
         let mut total_cbv_shaders = 0usize;
+        let mut total_fused_loads = 0usize;
+        let mut total_fused_shaders = 0usize;
         for entry in std::fs::read_dir(dump_dir).unwrap().filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("dxil") {
@@ -2752,6 +2985,16 @@ mod tests {
                     });
                     ok += 1;
                     total_clamps += rep.eliminated_clamps;
+                    if rep.fused_loads > 0 {
+                        total_fused_shaders += 1;
+                        total_fused_loads += rep.fused_loads;
+                        eprintln!(
+                            "  FUSED {} -> -{} scalar rawBufferLoads ({} 4-wide groups)",
+                            path.file_name().unwrap().to_string_lossy(),
+                            rep.fused_loads,
+                            rep.fused_loads / 3,
+                        );
+                    }
                     if !rep.cbvs.is_empty() {
                         total_cbv_shaders += 1;
                         for c in &rep.cbvs {
@@ -2775,11 +3018,12 @@ mod tests {
             }
         }
         eprintln!(
-            "mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped, {total_clamps} clamps, {total_cbv_shaders} CBV shaders ({total_cbv_loads} loads -> ULDC)"
+            "mf-dump auto Mode B: {ok}/{total} validated OK, {skipped} skipped, {total_clamps} clamps, {total_cbv_shaders} CBV shaders ({total_cbv_loads} loads -> ULDC), {total_fused_shaders} fused shaders (-{total_fused_loads} scalar loads)"
         );
         assert!(ok >= 40, "expected >=40 mf-dump DXILs to auto-specialize, got {ok}/{total}");
         assert!(total_clamps >= 600, "expected >=600 UMin+UMax clamps eliminated across mf-dump, got {total_clamps}");
         assert!(total_cbv_loads >= 500, "expected >=500 rawBufferLoads promoted to Root CBV, got {total_cbv_loads}");
+        assert!(total_fused_loads >= 84, "expected >=84 scalar rawBufferLoads eliminated by 4-wide fusion, got {total_fused_loads}");
     }
 
     #[test]

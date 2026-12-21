@@ -1037,6 +1037,9 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
+    /// Non-zero byte fingerprint of `layout` when `entries` was decoded from it
+    /// ([`crate::tablefill::transient_layout_hash`]); 0 if not cached.
+    layout_hash: u64,
     records: Vec<Option<[u64; 4]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -1108,6 +1111,7 @@ impl Built {
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
+        self.layout_hash = 0;
         self.owed = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
@@ -6023,47 +6027,57 @@ impl State {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
-            // the title's list, host list, live serial and view heap, with
-            // no staged slot moved since its words were taken, and the
+            // the title's list, host list, live serial and view heap, and the
             // layout is the same one and, read now, names the same entries.
             let layout = match described {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
-            let from_before = std::mem::take(&mut built.prior)
+            let same_context = std::mem::take(&mut built.prior)
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
                 && built.list == list.id()
                 && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.counts.moved == now.moved;
+                && built.heap == heap_key;
+            let same_moved = built.counts.moved == now.moved;
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
             built.bytes.clear();
             built.cbv_vas.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            if from_before
-                && built.entries.len() == built.before.len()
-                && (built.records.len() != built.entries.len()
-                    || !sized_for(count, built.words.len(), built.at.len()))
-            {
-                // (Issue 3844: such a build wrote a record past the end.)
-                once!(
-                    entries = built.entries.len(),
-                    records = built.records.len(),
-                    words = built.words.len(),
-                    at = built.at.len(),
-                    count,
-                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
-                );
-            }
-            let from_before = from_before
-                && count == built.count
-                && names_the_same(&built.entries, &built.before, built.records.len())
-                && sized_for(count, built.words.len(), built.at.len());
+            let cur_hash = if layout != 0 { tablefill::transient_layout_hash(layout).unwrap_or(0) } else { 0 };
+            let layout_fast = same_context
+                && cur_hash != 0
+                && built.layout_hash == cur_hash
+                && built.records.len() == built.entries.len()
+                && sized_for(built.count, built.words.len(), built.at.len());
+            let (count, from_before) = if layout_fast {
+                (built.count, true)
+            } else {
+                std::mem::swap(&mut built.entries, &mut built.before);
+                built.entries.clear();
+                let count = tablefill::entries(described, &mut built.entries)?;
+                if same_context
+                    && built.entries.len() == built.before.len()
+                    && (built.records.len() != built.entries.len()
+                        || !sized_for(count, built.words.len(), built.at.len()))
+                {
+                    // (Issue 3844: such a build wrote a record past the end.)
+                    once!(
+                        entries = built.entries.len(),
+                        records = built.records.len(),
+                        words = built.words.len(),
+                        at = built.at.len(),
+                        count,
+                        "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                    );
+                }
+                let ok = same_context
+                    && count == built.count
+                    && names_the_same(&built.entries, &built.before, built.records.len())
+                    && sized_for(count, built.words.len(), built.at.len());
+                (count, ok)
+            };
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6080,9 +6094,16 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
-            built.found.clear();
             if from_before {
-                built.found.resize(built.words.len().div_ceil(64), 0);
+                let want_words = built.words.len().div_ceil(64);
+                if built.found.len() == want_words {
+                    built.found.fill(0);
+                } else {
+                    built.found.clear();
+                    built.found.resize(want_words, 0);
+                }
+            } else {
+                built.found.clear();
             }
             if let Some(t) = t_enum {
                 STAND_STAGE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -6098,15 +6119,26 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let prev_entry = if layout_fast { e } else { built.before.get(i).copied().unwrap_or(0) };
+                let before = (from_before && record.is_some() && built.records[i] == record).then_some(prev_entry);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
-                // Carried: a staged view's slot or the null slot, bytes'
-                // place, the place of constants the card reads in place.
-                let carries = |old: u32| match Own::of(old) {
-                    Own::None => true,
-                    Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
-                    Own::View | Own::Refused => false,
+                // Carried: when `same_moved`, a staged view's slot or the null
+                // slot, bytes' place, or fed-heap constants (`CONSTANTS_IN_HEAP`).
+                // Across a `stage::moved()` bump (`!same_moved`), carry ONLY
+                // fed-heap constants (direct heap offset, independent of staging).
+                let carries = |old: u32| {
+                    if same_moved {
+                        match Own::of(old) {
+                            Own::None => true,
+                            Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+                            Own::View | Own::Refused => false,
+                        }
+                    } else {
+                        Own::of(old) == Own::Place
+                            && !was_bytes
+                            && built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0
+                    }
                 };
                 let kept = match before {
                     Some(old) if carries(old) => {
@@ -6127,9 +6159,8 @@ impl State {
                         continue;
                     }
                     // A single slot of the list's own with a view of the
-                    // record: taken again for the same record, as at a walk
-                    // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                    // record: taken again for the same record (only when `same_moved`).
+                    Some(old) if same_moved && Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
                 if let Some(t) = t_it {
@@ -6176,7 +6207,7 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.layout, built.layout_hash, built.made) = (now, count, layout, cur_hash, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -9046,6 +9077,31 @@ mod picks_tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    #[test]
+    fn transient_layout_hash_detects_in_place_byte_mutation_and_reuse_clears_it() {
+        // Build a synthetic rage_desc_table_layout in stack memory:
+        // +8: count=4 (u16), +11: SRV=2, +13: UAV=0, +15: CBV=1 -> N=3 words at +24..+36.
+        let mut buf = [0u8; 40];
+        buf[8..10].copy_from_slice(&4u16.to_le_bytes());
+        buf[11] = 2;
+        buf[15] = 1;
+        buf[24..28].copy_from_slice(&((0u32 << 16) | 1).to_le_bytes());
+        buf[28..32].copy_from_slice(&((1u32 << 16) | 2).to_le_bytes());
+        buf[32..36].copy_from_slice(&((2u32 << 16) | 3).to_le_bytes());
+        let ptr = buf.as_ptr() as u64;
+        let h1 = crate::tablefill::transient_layout_hash(ptr).unwrap();
+        assert_ne!(h1, 0);
+        // Mutate destination slot in entry word 2 at same pointer -> hash must change.
+        buf[32..36].copy_from_slice(&((3u32 << 16) | 3).to_le_bytes());
+        let h2 = crate::tablefill::transient_layout_hash(ptr).unwrap();
+        assert_ne!(h1, h2);
+        // Built::reuse must clear layout_hash.
+        let mut b = crate::draw::Built::default();
+        b.layout_hash = h2;
+        b.reuse();
+        assert_eq!(b.layout_hash, 0);
     }
 }
 

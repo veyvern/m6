@@ -113,6 +113,30 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// Fast 64-bit byte fingerprint of a transient `rage_desc_table_layout`'s active
+/// fields (`+8..+16` header + `+24..+24+4N` entry words, ~40 B mean). Returns
+/// `None` if `layout == 0`. Used to validate cached `Built::entries` without
+/// trusting layout pointer identity alone.
+#[inline]
+pub(crate) fn transient_layout_hash(layout: u64) -> Option<u64> {
+    if layout == 0 {
+        return None;
+    }
+    // SAFETY: transient layout pointer from the title's descriptor table fill;
+    // same validity contract as `entries()`.
+    let hdr = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let n = (((hdr >> 24) & 0xFF) + ((hdr >> 40) & 0xFF) + ((hdr >> 56) & 0xFF)) as usize;
+    let mut h = hdr.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (n as u64);
+    let mut at = layout + 24;
+    for _ in 0..n {
+        // SAFETY: as above, the layout's `N` entry words.
+        let word = unsafe { (at as *const u32).read_unaligned() };
+        at += 4;
+        h = h.rotate_left(13).wrapping_mul(0x517C_C1B7_2722_0A95) ^ u64::from(word);
+    }
+    Some(h.max(1))
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or

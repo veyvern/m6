@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
-/// Top 48 hot Compute (22) + Pixel (23) + Mesh (3) shader hashes from Run 131, Run 113, Run 152 & Carbon v7.0B.
+/// Top 72 hot Compute (46) + Pixel (23) + Mesh (3) shader hashes from Run 131, Run 113, Run 152, Carbon v7.0B & Run 161 compute census.
 /// HLSL replacement shaders or shaders without eligible `t252` patterns skip safely.
-pub(crate) const TARGET_HASHES: [&str; 48] = [
-    // Compute (22)
+pub(crate) const TARGET_HASHES: [&str; 72] = [
+    // Compute (46)
     "2fe078146e7045ff",
     "1c4b3c0547e3e6fa",
     "a53a7977fe762268",
@@ -45,6 +45,31 @@ pub(crate) const TARGET_HASHES: [&str; 48] = [
     "a1f6cdf8874960a9",
     "fdd56d97a806bcca",
     "9209777e8face9dd",
+    // Run 161 top-24 baseline compute census (3.57 ms/f med coverage)
+    "34fb51b8a0312e82",
+    "fd46520032208bed",
+    "f0c91b4d2578f5bf",
+    "0908c3a85098c08c",
+    "eae3498e6553afa8",
+    "b80cd30e37e3fa05",
+    "3592426e3e9142d8",
+    "2bf91065944bcff4",
+    "8cb27ccf2d50c606",
+    "577248728544d74b",
+    "ddff4833d895caf0",
+    "811d22a5c9d794db",
+    "0a5d4f9047b3dce4",
+    "27eda70a9b51b1b7",
+    "9146291b38ea9ce1",
+    "2c21eabe9e9c0bd4",
+    "84cab312955c0693",
+    "3b471c122be79b3e",
+    "6bb493a39685ddcc",
+    "4a1a6cda9de2974b",
+    "a25ed0e3d4d521ba",
+    "5cf00dc39042edaf",
+    "f8425d3c03df62a0",
+    "a5dcdb5ab74beaeb",
     // Pixel (23)
     "19acd330dacc8f32",
     "3b8e20bfbc47af72",
@@ -78,7 +103,7 @@ pub(crate) const TARGET_HASHES: [&str; 48] = [
 const NUM_TARGETS: usize = TARGET_HASHES.len();
 
 /// Hard cap on unique Tier-1 PSO creations per run.
-pub(crate) const MAX_TIER1_PSOS: u64 = 96;
+pub(crate) const MAX_TIER1_PSOS: u64 = 128;
 
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);

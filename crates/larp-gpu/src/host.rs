@@ -551,6 +551,7 @@ struct CopyEncodeResult {
     emitted: bool,
     published: bool,
     worker_plan_ns: u64,
+    worker_sort_ns: u64,
     worker_emit_ns: u64,
     worker_close_ns: u64,
     worker_sub_ns: u64,
@@ -576,6 +577,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                 let mut emitted = false;
                 let mut published = false;
                 let mut worker_plan_ns = 0u64;
+                let mut worker_sort_ns = 0u64;
                 let mut worker_emit_ns = 0u64;
                 let mut worker_close_ns = 0u64;
                 let mut worker_sub_ns = 0u64;
@@ -645,7 +647,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                                 if r_idx > 0 {
                                     job.list7.Barrier(&[group]);
                                 }
-                                runs.emit(r_idx, info, true, |i, len| {
+                                worker_sort_ns += runs.emit_timed(r_idx, info, true, timed, |i, len| {
                                     let c = &copies[i];
                                     job.small.1.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
                                     local[2 * c.class as usize] += 1;
@@ -654,7 +656,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                             }
                         }
                         if let Some(t) = t_emit {
-                            worker_emit_ns = t.elapsed().as_nanos() as u64;
+                            worker_emit_ns = (t.elapsed().as_nanos() as u64).saturating_sub(worker_sort_ns);
                         }
                         let t_close = timed.then(std::time::Instant::now);
                         // SAFETY: open copy list owned exclusively here.
@@ -703,6 +705,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                         emitted,
                         published,
                         worker_plan_ns,
+                        worker_sort_ns,
                         worker_emit_ns,
                         worker_close_ns,
                         worker_sub_ns,
@@ -2735,6 +2738,7 @@ static EARLY_RETAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static EARLY_JOIN_EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_JOIN_SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_WORKER_PLAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_WORKER_SORT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_WORKER_EMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_WORKER_CLOSE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_WORKER_SUB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2861,9 +2865,11 @@ pub(crate) fn report_early(frames: f64) {
     let join_e_ns = EARLY_JOIN_EARLY_NS.swap(0, Ordering::Relaxed);
     let join_s_ns = EARLY_JOIN_SUBMIT_NS.swap(0, Ordering::Relaxed);
     let w_plan_ns = EARLY_WORKER_PLAN_NS.swap(0, Ordering::Relaxed);
+    let w_sort_ns = EARLY_WORKER_SORT_NS.swap(0, Ordering::Relaxed);
     let w_emit_ns = EARLY_WORKER_EMIT_NS.swap(0, Ordering::Relaxed);
     let w_close_ns = EARLY_WORKER_CLOSE_NS.swap(0, Ordering::Relaxed);
     let w_sub_ns = EARLY_WORKER_SUB_NS.swap(0, Ordering::Relaxed);
+    let (recl_a, press_a, made_a) = crate::staging::take_trim_stats();
     let calls = EARLY_CALLS.swap(0, Ordering::Relaxed);
     let async_calls = EARLY_ASYNC_CALLS.swap(0, Ordering::Relaxed);
     let in_off = EARLY_INLINE_OFF.swap(0, Ordering::Relaxed);
@@ -2884,7 +2890,7 @@ pub(crate) fn report_early(frames: f64) {
     }
     let ms = |v: u64| v as f64 / (frames * 1e6);
     tracing::info!(
-        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_plan {:.3}, worker_emit {:.3}, worker_close {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], d2 [ok {d2_ok}, reaped {reaped}, rej ram {d2_ram} batch {d2_batch} arena {d2_arena} list {d2_list}], max {:.3} ms, present_attach {pres})",
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_plan {:.3}, worker_sort {:.3}, worker_com {:.3}, worker_close {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], d2 [ok {d2_ok}, reaped {reaped}, rej ram {d2_ram} batch {d2_batch} arena {d2_arena} list {d2_list}], arenas [recl {recl_a} ({press_a} press), made {made_a}], max {:.3} ms, present_attach {pres})",
         ms(ns),
         ms(detach_ns),
         ms(join_e_ns),
@@ -2892,6 +2898,7 @@ pub(crate) fn report_early(frames: f64) {
         ms(retain_ns),
         ms(join_s_ns),
         ms(w_plan_ns),
+        ms(w_sort_ns),
         ms(w_emit_ns),
         ms(w_close_ns),
         ms(w_sub_ns),
@@ -8953,6 +8960,9 @@ impl Host {
         retain_early_batch(expected.number, res.up, res.heap);
         if res.worker_plan_ns != 0 {
             EARLY_WORKER_PLAN_NS.fetch_add(res.worker_plan_ns, Ordering::Relaxed);
+        }
+        if res.worker_sort_ns != 0 {
+            EARLY_WORKER_SORT_NS.fetch_add(res.worker_sort_ns, Ordering::Relaxed);
         }
         if res.worker_emit_ns != 0 {
             EARLY_WORKER_EMIT_NS.fetch_add(res.worker_emit_ns, Ordering::Relaxed);

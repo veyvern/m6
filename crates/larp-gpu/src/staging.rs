@@ -25,6 +25,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -34,6 +36,22 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Accelerated spare-arena idle timeout when available physical RAM < `PRESSURE_RAM_BYTES`.
+const PRESSURE_IDLE_MS: u64 = 1_000;
+const PRESSURE_RAM_BYTES: u64 = 2_500 << 20;
+
+static TRIM_RECLAIMED_ARENAS: AtomicU64 = AtomicU64::new(0);
+static TRIM_PRESSURE_ARENAS: AtomicU64 = AtomicU64::new(0);
+static ARENAS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(reclaimed_arenas, pressure_reclaimed_arenas, new_arenas_made)` since last call (each = 16 MiB).
+pub(crate) fn take_trim_stats() -> (u64, u64, u64) {
+    (
+        TRIM_RECLAIMED_ARENAS.swap(0, Relaxed),
+        TRIM_PRESSURE_ARENAS.swap(0, Relaxed),
+        ARENAS_MADE.swap(0, Relaxed),
+    )
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -71,8 +89,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -226,10 +249,21 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let under_pressure = crate::host::available_physical_ram().is_some_and(|a| a < PRESSURE_RAM_BYTES);
+        let idle_ms = if under_pressure { PRESSURE_IDLE_MS } else { IDLE_MS };
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current
+                && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms))
+            {
                 released.push(slot.take().unwrap().buffer);
+            }
+        }
+        if !released.is_empty() {
+            let n = released.len() as u64;
+            TRIM_RECLAIMED_ARENAS.fetch_add(n, Relaxed);
+            if under_pressure {
+                TRIM_PRESSURE_ARENAS.fetch_add(n, Relaxed);
             }
         }
         released
@@ -255,6 +289,9 @@ impl Want {
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
+        }
+        if !self.own {
+            ARENAS_MADE.fetch_add(1, Relaxed);
         }
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })

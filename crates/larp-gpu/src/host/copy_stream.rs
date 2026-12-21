@@ -51,26 +51,49 @@ impl Runs {
         batch: bool,
         copy: impl FnMut(usize, u64),
     ) {
+        let _ = self.emit_timed(k, info, batch, false, copy);
+    }
+
+    /// Emits run `k`; when `timed` is true, returns nanoseconds spent in the
+    /// indexed-run `sort_unstable_by_key` step.
+    pub(super) fn emit_timed(
+        &mut self,
+        k: usize,
+        info: impl Fn(usize) -> Info,
+        batch: bool,
+        timed: bool,
+        copy: impl FnMut(usize, u64),
+    ) -> u64 {
         match self {
-            Self::Direct(n) => send(0..*n, info, batch, copy),
-            Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
+            Self::Direct(n) => {
+                send(0..*n, info, batch, copy);
+                0
+            }
+            Self::Indexed(r) => emit_timed_slice(&mut r[k], info, batch, timed, copy),
         }
     }
 }
 
-fn emit(
+fn emit_timed_slice(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
     batch: bool,
+    timed: bool,
     copy: impl FnMut(usize, u64),
-) {
+) -> u64 {
+    let mut sort_ns = 0u64;
     if batch && run.len() > 2 {
+        let t = timed.then(std::time::Instant::now);
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
         });
+        if let Some(t) = t {
+            sort_ns = t.elapsed().as_nanos() as u64;
+        }
     }
     send(run.iter().copied(), info, batch, copy);
+    sort_ns
 }
 
 // Fold adjacent source and destination spans only within the same barrier

@@ -6109,6 +6109,7 @@ impl State {
                 STAND_STAGE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             let (mut carry_ns, mut resolve_ns) = (0u64, 0u64);
+            let mut res_sub_ns = [0u64; 5]; // 0=bytes, 1=quick, 2=take, 3=cbv, 4=other
             for i in 0..built.entries.len() {
                 let t_it = sample.then(std::time::Instant::now);
                 let e = built.entries[i];
@@ -6170,14 +6171,29 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let staged_rec = record.and_then(crate::descriptor::staged_record_from_words);
+                let mut res_kind = 0u8;
+                let entry = match staged_rec.as_ref().and_then(|r| bytes_word_rec(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
                         let mut cbv_va = None;
-                        let ent = self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, &mut cbv_va)?;
+                        let ent = self.list_entry(
+                            list,
+                            title(k),
+                            host,
+                            heap_key,
+                            staged_here,
+                            handle(k),
+                            Some(staged_rec),
+                            entry_kind(e),
+                            reads.has(k),
+                            kept,
+                            &mut cbv_va,
+                            &mut res_kind,
+                        )?;
                         if let Some((va, room)) = cbv_va {
                             built.cbv_vas.push((slot, va, room));
                         }
@@ -6190,12 +6206,19 @@ impl State {
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
                 if let Some(t) = t_res {
-                    resolve_ns += t.elapsed().as_nanos() as u64;
+                    let el = t.elapsed().as_nanos() as u64;
+                    resolve_ns += el;
+                    res_sub_ns[(res_kind as usize).min(4)] += el;
                 }
             }
             if sample {
                 STAND_STAGE_NS[1].fetch_add(carry_ns, std::sync::atomic::Ordering::Relaxed);
                 STAND_STAGE_NS[2].fetch_add(resolve_ns, std::sync::atomic::Ordering::Relaxed);
+                for (si, &v) in res_sub_ns.iter().enumerate() {
+                    if v > 0 {
+                        STAND_RES_NS[si].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             let t_pub = sample.then(std::time::Instant::now);
             built.owe();
@@ -6240,8 +6263,9 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let mut cbv_va = None;
+                let mut _rk = 0u8;
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept, &mut cbv_va);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), None, entry_kind(*e), reads.has(k), kept, &mut cbv_va, &mut _rk);
                 if let Some((va, room)) = cbv_va {
                     if let Some(slot_va) = built.cbv_vas.iter_mut().find(|(s, _, _)| *s == k as TableSlot) {
                         slot_va.1 = va;
@@ -6368,7 +6392,8 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, &mut None)
+            let mut _rk = 0u8;
+            self.list_entry(list, title, host, heap_key, staged_here, handle, None, entry_kind(old), false, None, &mut None, &mut _rk)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6594,10 +6619,12 @@ impl State {
         heap_key: usize,
         staged_here: bool,
         handle: u64,
+        pre_record: Option<Option<crate::descriptor::Record>>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
         cbv_va: &mut Option<(u64, u32)>,
+        res_kind: &mut u8,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -6623,10 +6650,11 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
         if title.is_none() {
+            *res_kind = 4;
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = pre_record.unwrap_or_else(|| crate::descriptor::staged_record(handle));
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6644,6 +6672,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
+                *res_kind = 1;
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -6707,6 +6736,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
+                    *res_kind = 2;
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -6750,6 +6780,7 @@ impl State {
             // the shader reads it through. (A raw view of its scratch would
             // hold no fewer than four bytes, which no fill writes.)
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
+                *res_kind = 3;
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
@@ -6758,7 +6789,9 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => {
+                *res_kind = 3;
+                match table_constants(list, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -6791,8 +6824,9 @@ impl State {
                     count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
-            },
+            }},
             Some(view) => {
+                *res_kind = 4;
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
                     None => {
@@ -7830,9 +7864,14 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_rec(list, host, &r)
+}
+
+fn bytes_word_rec(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -9107,6 +9146,7 @@ mod picks_tests {
 
 const STAND_SAMPLE_STRIDE: u64 = 16;
 static STAND_STAGE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static STAND_RES_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 static STAND_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -9134,15 +9174,17 @@ impl Drop for StandReadyGuard {
 pub(crate) fn report_stand(frames: f64) {
     let samples = STAND_SAMPLES.swap(0, std::sync::atomic::Ordering::Relaxed);
     let ns: [u64; 5] = std::array::from_fn(|i| STAND_STAGE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let rns: [u64; 5] = std::array::from_fn(|i| STAND_RES_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if samples == 0 {
         return;
     }
     let ms = |v: u64| (v as f64 * STAND_SAMPLE_STRIDE as f64) / (frames * 1e6);
     let (le, ca, re, pu, rd) = (ms(ns[0]), ms(ns[1]), ms(ns[2]), ms(ns[3]), ms(ns[4]));
+    let (rb, rq, rt, rc, ro) = (ms(rns[0]), ms(rns[1]), ms(rns[2]), ms(rns[3]), ms(rns[4]));
     let tot = le + ca + re + pu + rd;
     let rem = le + ca + pu;
     tracing::info!(
-        "stand gate (LARP_CARD_TIMES, 1/{STAND_SAMPLE_STRIDE} sampled, CPU-sum ms/f over {frames:.0} frames, {} samples): total {:.2} [layout_enum {:.2}, carry {:.2}, resolve {:.2}, publish {:.2}, readiness {:.2}; removable(enum+carry+pub) {:.2}]",
-        samples, tot, le, ca, re, pu, rd, rem,
+        "stand gate (LARP_CARD_TIMES, 1/{STAND_SAMPLE_STRIDE} sampled, CPU-sum ms/f over {frames:.0} frames, {} samples): total {:.2} [layout_enum {:.2}, carry {:.2}, resolve {:.2} (bytes {:.2}, quick {:.2}, take {:.2}, cbv {:.2}, other {:.2}), publish {:.2}, readiness {:.2}; removable(enum+carry+pub) {:.2}]",
+        samples, tot, le, ca, re, rb, rq, rt, rc, ro, pu, rd, rem,
     );
 }

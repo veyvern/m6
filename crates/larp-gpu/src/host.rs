@@ -2808,23 +2808,25 @@ static EARLY_PENDING: Mutex<EarlyPending> = Mutex::new(EarlyPending::new());
 /// Fast lock-free count (`0`, `1`, or `2`) mirroring `EARLY_PENDING.len()`.
 static EARLY_PENDING_COUNT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const EARLY_ASYNC_MAX_COPIES: usize = 4096;
-const EARLY_DEPTH2_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const EARLY_DEPTH2_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const EARLY_DEPTH2_MIN_RAM: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Opt-in 2-ticket `heap_early()` pipeline (`LARP_EARLY_DEPTH=2`, default `1`).
+/// Bounded 2-ticket `heap_early()` pipeline (`LARP_EARLY_DEPTH=1` disables to depth 1).
 fn early_depth_2() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_EARLY_DEPTH")
+        let off = std::env::var("LARP_EARLY_DEPTH")
             .ok()
-            .is_some_and(|v| v.trim() == "2");
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "0" | "off" | "false"));
+        let on = !off;
         tracing::info!(depth = if on { 2 } else { 1 }, "heap_early pipeline depth (LARP_EARLY_DEPTH)");
         on
     })
 }
 
-/// Returns `(heap_only_arena, total_bytes)` if `up` is empty and every queued copy
-/// belongs to the same existing staging arena.
+/// Returns `(first_arena, total_bytes, arena_backed)` where `arena_backed` is true
+/// iff every queued `heapfeed` copy is backed by an already-allocated staging arena
+/// (already-detached `up` shadow uploads are permitted under the 8 MiB / 2 GiB RAM cap).
 fn early_batch_meta(
     up: &[crate::shadow::OwnedSend],
     heap: &Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
@@ -2833,23 +2835,21 @@ fn early_batch_meta(
     for s in up {
         bytes = bytes.saturating_add(s.len);
     }
-    let mut arena: Option<usize> = None;
-    let mut same_arena = up.is_empty();
+    let mut first_arena: Option<usize> = None;
+    let mut arena_backed = true;
     if let Some((queued, _)) = heap {
         for q in queued {
             bytes = bytes.saturating_add(q.len);
-            if same_arena {
-                match (arena, q.arena) {
-                    (None, Some(a)) => arena = Some(a),
-                    (Some(a), Some(b)) if a == b => {}
-                    _ => same_arena = false,
+            if let Some(a) = q.arena {
+                if first_arena.is_none() {
+                    first_arena = Some(a);
                 }
+            } else {
+                arena_backed = false;
             }
         }
-    } else {
-        same_arena = false;
     }
-    (if same_arena { arena } else { None }, bytes, same_arena && arena.is_some())
+    (first_arena, bytes, arena_backed)
 }
 
 /// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
@@ -2967,7 +2967,7 @@ pub(crate) fn heap_early() {
             let agg_bytes = first.bytes.checked_add(batch_bytes);
             let batch_ok = agg_copies <= EARLY_ASYNC_MAX_COPIES
                 && agg_bytes.is_some_and(|b| b <= EARLY_DEPTH2_MAX_BYTES);
-            let arena_ok = first.heap_only && batch_heap_only && first.arena.is_some() && first.arena == batch_arena;
+            let arena_ok = first.heap_only && batch_heap_only;
             if !ram_ok {
                 EARLY_DEPTH2_REJ_RAM.fetch_add(1, Ordering::Relaxed);
             } else if !batch_ok {

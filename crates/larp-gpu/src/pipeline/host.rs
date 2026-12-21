@@ -901,6 +901,9 @@ impl HostPipeline {
                 let tidx = super::tier1::target_index(&stages[0].0.hash)?;
                 let (ud_param, _) = bound[0].user_data?;
                 let spec = super::tier1::specialized_dxil(tidx, dxil(0))?;
+                if tidx >= super::tier1::PROMO_ONLY_START && !spec.has_promotion() {
+                    return None;
+                }
                 let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
                 if root_dwords_cost(&params) + extra_dw > 64 {
                     return None;

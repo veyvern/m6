@@ -19,9 +19,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 
-/// Top 72 hot Compute (46) + Pixel (23) + Mesh (3) shader hashes from Run 131, Run 113, Run 152, Carbon v7.0B & Run 161 compute census.
-/// HLSL replacement shaders or shaders without eligible `t252` patterns skip safely.
-pub(crate) const TARGET_HASHES: [&str; 72] = [
+/// Top 100 hot Compute (46 + 28 promo-qualified) + Pixel (23) + Mesh (3) shader hashes.
+/// Entries at `idx >= PROMO_ONLY_START` only create a Tier-1 PSO if Root CBV promotion,
+/// clamp elimination, or 4-wide affine fusion actually fires (`spec.has_promotion()`).
+pub(crate) const PROMO_ONLY_START: usize = 72;
+
+pub(crate) const TARGET_HASHES: [&str; 100] = [
     // Compute (46)
     "2fe078146e7045ff",
     "1c4b3c0547e3e6fa",
@@ -98,6 +101,35 @@ pub(crate) const TARGET_HASHES: [&str; 72] = [
     "9b330a4c15bc3e97",
     "4adfa13bea1c556a",
     "df4b2c7798c14c90",
+    // Promotion-qualified Compute expansion (28, Runs 165+166 corrected baseline top-28 = 2.14 ms/f)
+    "8a7b68076089f7a8",
+    "e71c92f2a86c8760",
+    "ba8d7e9186d13c60",
+    "b58eb3ca6ee46427",
+    "982f3cccd5c04294",
+    "93cbd0fbe56c13e3",
+    "5964b734c70b91eb",
+    "b22a16a178976e1b",
+    "71883e40620a567a",
+    "8f9eb68d0c6dd5cf",
+    "6697dff15287e544",
+    "cc7b23cc0b6a8eba",
+    "731a39171b568298",
+    "84eafa50504bc9ef",
+    "c519f7a7946e3702",
+    "00167d58cc5a78d7",
+    "2561af9577c47289",
+    "764ca63daec9c616",
+    "bad01f53f53248e5",
+    "17e736204a05a105",
+    "5ed77e9e8f084dea",
+    "f64bac83df2ea939",
+    "a3d1a26ad0c8c2cd",
+    "627936a28dc0045d",
+    "8b566eecfb71cacc",
+    "6f225b641c5b0708",
+    "ec982aaadc623a49",
+    "5ee34f7a7bdae85b",
 ];
 
 const NUM_TARGETS: usize = TARGET_HASHES.len();
@@ -120,6 +152,14 @@ pub(crate) struct SpecializedDxil {
     pub(crate) guards: Vec<(usize, u32)>,
     /// Independent promoted Root CBVs (`b0`/`b1, space99`): `(user_dword, entry, shader_reg, span_bytes)`.
     pub(crate) cbvs: Vec<(u32, usize, u32, u32)>,
+    pub(crate) fused_loads: usize,
+}
+
+impl SpecializedDxil {
+    #[inline]
+    pub(crate) fn has_promotion(&self) -> bool {
+        !self.cbvs.is_empty() || !self.guards.is_empty() || self.fused_loads > 0
+    }
 }
 
 pub(crate) struct Tier1Variant {
@@ -224,6 +264,7 @@ pub(crate) fn specialized_dxil(
                         .iter()
                         .map(|c| (c.user_dword, c.entry, c.shader_register, c.span_bytes))
                         .collect(),
+                    fused_loads: rep.fused_loads,
                 }))
             }
             Err(e) => {

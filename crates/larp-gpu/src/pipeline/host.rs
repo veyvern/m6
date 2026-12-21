@@ -1027,21 +1027,26 @@ impl HostPipeline {
                 if !super::tier1::enabled() || quad || stages.is_empty() || stages.len() > 2 {
                     return None;
                 }
-                let (stage_idx, tidx, vis) = if stages.len() == 2
-                    && let Some(tidx) = super::tier1::target_index(&stages[1].0.hash)
-                {
-                    (1usize, tidx, D3D12_SHADER_VISIBILITY_PIXEL)
-                } else if let Some(tidx) = super::tier1::target_index(&stages[0].0.hash) {
-                    (0usize, tidx, windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH)
-                } else {
-                    return None;
-                };
-                let (ud_param, _) = bound[stage_idx].user_data?;
-                let spec = super::tier1::specialized_dxil(tidx, dxil(stage_idx))?;
-                let extra_dw = 4 + (spec.cbvs.len() as u32) * 2;
-                if root_dwords_cost(&params) + extra_dw > 64 {
-                    return None;
+                let mut chosen = None;
+                let candidates: [(usize, D3D12_SHADER_VISIBILITY); 2] = [
+                    (1, D3D12_SHADER_VISIBILITY_PIXEL),
+                    (0, windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_MESH),
+                ];
+                for (sidx, v) in candidates {
+                    if sidx >= stages.len() {
+                        continue;
+                    }
+                    let Some(ti) = super::tier1::target_index(&stages[sidx].0.hash) else { continue };
+                    let Some((udp, _)) = bound[sidx].user_data else { continue };
+                    let Some(sp) = super::tier1::specialized_dxil(ti, dxil(sidx)) else { continue };
+                    let extra_dw = 4 + (sp.cbvs.len() as u32) * 2;
+                    if root_dwords_cost(&params) + extra_dw > 64 {
+                        continue;
+                    }
+                    chosen = Some((sidx, ti, v, udp, sp));
+                    break;
                 }
+                let (stage_idx, tidx, vis, ud_param, spec) = chosen?;
                 if !super::tier1::reserve_pso_slot() {
                     return None;
                 }

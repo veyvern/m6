@@ -2039,12 +2039,37 @@ pub(crate) fn specialize_mode_b(
                             return false;
                         };
                         let Some(name) = names.get(&fvid) else { return false };
-                        !name.contains("Store")
-                            && !name.contains("Atomic")
-                            && !name.contains("Barrier")
-                            && !name.contains("Discard")
-                            && !name.contains("Emit")
-                            && !name.contains("Cut")
+                        // Fail-closed whitelist of proven side-effect-free / read-only DXIL intrinsics.
+                        // Rejects atomics (`dx.op.atomicBinOp`), `dx.op.barrier`, `dx.op.discard`,
+                        // `dx.op.emitIndices`, all stores, and any unknown callee.
+                        const SAFE_PREFIXES: &[&str] = &[
+                            "dx.op.rawBufferLoad.",
+                            "dx.op.cbufferLoadLegacy.",
+                            "dx.op.bufferLoad.",
+                            "dx.op.textureLoad.",
+                            "dx.op.sample",
+                            "dx.op.binary.",
+                            "dx.op.unary.",
+                            "dx.op.unaryBits.",
+                            "dx.op.tertiary.",
+                            "dx.op.quaternary.",
+                            "dx.op.dot",
+                            "dx.op.annotateHandle",
+                            "dx.op.createHandle",
+                            "dx.op.loadInput.",
+                            "dx.op.threadId",
+                            "dx.op.groupId",
+                            "dx.op.flattenedThreadId",
+                            "dx.op.legacyF",
+                            "dx.op.makeDouble",
+                            "dx.op.splitDouble",
+                            "dx.op.isSpecialFloat",
+                            "dx.op.getDimensions",
+                            "dx.op.calculateLOD",
+                            "dx.op.tempRegLoad.",
+                            "dx.op.minPrecXRegLoad.",
+                        ];
+                        SAFE_PREFIXES.iter().any(|p| name.starts_with(p))
                     }
                     _ => true,
                 }

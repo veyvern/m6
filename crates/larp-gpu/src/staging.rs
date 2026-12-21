@@ -213,6 +213,15 @@ impl Staging {
         }
     }
 
+    /// Pins arena `arena` through submission `number` without decrementing `waiting`
+    /// (used for zero-credit split fragments whose sibling credit was dropped).
+    pub(crate) fn pin(&mut self, arena: Option<usize>, number: u64) {
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
@@ -276,6 +285,21 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn pin_prevents_reuse_when_credit_dropped_on_split_fragment() {
+        // Reproduces Astra v11.1 counterexample: arena X starts at sent_in=40, waiting=1.
+        // Original [A][B][C] splits into A (pieces=1) and C (pieces=0); A is overwritten and
+        // calls taken(X, 0), dropping waiting to 0 while leaving sent_in=40 (<= FINISHED=40).
+        // Pinning C raises sent_in to 41 so X is NOT reusable until submission 41 finishes.
+        let mut usage = Usage { waiting: 1, sent_in: 40, idle_since: None };
+        usage.waiting = usage.waiting.saturating_sub(1);
+        usage.sent_in = usage.sent_in.max(0);
+        assert!(usage.reusable(40), "without pin, arena X would be prematurely reusable");
+        usage.sent_in = usage.sent_in.max(41);
+        assert!(!usage.reusable(40), "pin keeps arena X busy while submission 41 is in flight");
+        assert!(usage.reusable(41), "arena X becomes reusable once submission 41 finishes");
     }
 
     #[test]

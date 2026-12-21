@@ -2125,6 +2125,13 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             queued = kept;
         }
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        // Zero-credit split fragments (whose sibling credit was dropped by overwrite filtering)
+        // must still pin their backing arena through submission `number`.
+        for q in &queued {
+            if q.pieces == 0 {
+                feed.staging.pin(q.arena, number);
+            }
+        }
         if queued.is_empty() {
             // Every copy was in the card's own ranges now: nothing is sent.
             None

@@ -542,7 +542,9 @@ struct CopyEncodeResult {
     local: [u64; 2 * COPY_CLASSES],
     emitted: bool,
     published: bool,
-    worker_enc_ns: u64,
+    worker_plan_ns: u64,
+    worker_emit_ns: u64,
+    worker_close_ns: u64,
     worker_sub_ns: u64,
     error: Option<windows::core::Error>,
 }
@@ -561,11 +563,13 @@ fn copy_encoder() -> &'static CopyEncoder {
         let _ = std::thread::Builder::new().name("larp-copy-encode".into()).spawn(move || {
             while let Ok(job) = job_rx.recv() {
                 let timed = crate::cardzones::times();
-                let t_enc = timed.then(std::time::Instant::now);
+                let t_plan = timed.then(std::time::Instant::now);
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 let mut emitted = false;
                 let mut published = false;
-                let mut worker_enc_ns = 0u64;
+                let mut worker_plan_ns = 0u64;
+                let mut worker_emit_ns = 0u64;
+                let mut worker_close_ns = 0u64;
                 let mut worker_sub_ns = 0u64;
                 let mut error = None;
                 {
@@ -610,8 +614,12 @@ fn copy_encoder() -> &'static CopyEncoder {
                         (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
                     };
                     let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(&copies));
+                    if let Some(t) = t_plan {
+                        worker_plan_ns = t.elapsed().as_nanos() as u64;
+                    }
                     let count = runs.len();
                     if count > 0 {
+                        let t_emit = timed.then(std::time::Instant::now);
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -624,36 +632,40 @@ fn copy_encoder() -> &'static CopyEncoder {
                             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                         };
                         // SAFETY: exclusive ownership of open copy list + live buffers.
-                        let res = unsafe {
-                            (|| -> windows::core::Result<()> {
-                                for r_idx in 0..count {
-                                    if r_idx > 0 {
-                                        job.list7.Barrier(&[group]);
-                                    }
-                                    runs.emit(r_idx, info, true, |i, len| {
-                                        let c = &copies[i];
-                                        job.small.1.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
-                                        local[2 * c.class as usize] += 1;
-                                        local[2 * c.class as usize + 1] += len;
-                                    });
+                        unsafe {
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    job.list7.Barrier(&[group]);
                                 }
-                                job.small.1.Close()?;
-                                Ok(())
-                            })()
-                        };
-                        match res {
+                                runs.emit(r_idx, info, true, |i, len| {
+                                    let c = &copies[i];
+                                    job.small.1.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                                    local[2 * c.class as usize] += 1;
+                                    local[2 * c.class as usize + 1] += len;
+                                });
+                            }
+                        }
+                        if let Some(t) = t_emit {
+                            worker_emit_ns = t.elapsed().as_nanos() as u64;
+                        }
+                        let t_close = timed.then(std::time::Instant::now);
+                        // SAFETY: open copy list owned exclusively here.
+                        let close_res = unsafe { job.small.1.Close() };
+                        if let Some(t) = t_close {
+                            worker_close_ns = t.elapsed().as_nanos() as u64;
+                        }
+                        match close_res {
                             Ok(()) => emitted = true,
                             Err(e) => error = Some(e),
                         }
                     } else {
-                        // SAFETY: close empty list before returning lease to pool.
-                        let _ = unsafe { job.small.1.Close() };
+                        // SAFETY: close empty list before returning lease to pool; propagate error.
+                        if let Err(e) = unsafe { job.small.1.Close() } {
+                            error = Some(e);
+                        }
                     }
                 }
-                if let Some(t) = t_enc {
-                    worker_enc_ns = t.elapsed().as_nanos() as u64;
-                }
-                if emitted && let Some(ref queue) = job.publish_queue {
+                if error.is_none() && emitted && let Some(ref queue) = job.publish_queue {
                     let t_sub = timed.then(std::time::Instant::now);
                     // SAFETY: single-writer FIFO copy_queue serialized by Host::submitted + EARLY_PENDING.
                     let pub_res = unsafe {
@@ -671,6 +683,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                         Err(e) => error = Some(e),
                     }
                 }
+                let failed = error.is_some();
                 if res_tx
                     .send(CopyEncodeResult {
                         pieces: job.pieces,
@@ -680,11 +693,14 @@ fn copy_encoder() -> &'static CopyEncoder {
                         local,
                         emitted,
                         published,
-                        worker_enc_ns,
+                        worker_plan_ns,
+                        worker_emit_ns,
+                        worker_close_ns,
                         worker_sub_ns,
                         error,
                     })
                     .is_err()
+                    || failed
                 {
                     break;
                 }
@@ -2709,7 +2725,9 @@ static EARLY_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static EARLY_RETAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_JOIN_EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_JOIN_SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static EARLY_WORKER_ENC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_WORKER_PLAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_WORKER_EMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_WORKER_CLOSE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_WORKER_SUB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_ASYNC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2732,7 +2750,9 @@ pub(crate) fn report_early(frames: f64) {
     let retain_ns = EARLY_RETAIN_NS.swap(0, Ordering::Relaxed);
     let join_e_ns = EARLY_JOIN_EARLY_NS.swap(0, Ordering::Relaxed);
     let join_s_ns = EARLY_JOIN_SUBMIT_NS.swap(0, Ordering::Relaxed);
-    let w_enc_ns = EARLY_WORKER_ENC_NS.swap(0, Ordering::Relaxed);
+    let w_plan_ns = EARLY_WORKER_PLAN_NS.swap(0, Ordering::Relaxed);
+    let w_emit_ns = EARLY_WORKER_EMIT_NS.swap(0, Ordering::Relaxed);
+    let w_close_ns = EARLY_WORKER_CLOSE_NS.swap(0, Ordering::Relaxed);
     let w_sub_ns = EARLY_WORKER_SUB_NS.swap(0, Ordering::Relaxed);
     let calls = EARLY_CALLS.swap(0, Ordering::Relaxed);
     let async_calls = EARLY_ASYNC_CALLS.swap(0, Ordering::Relaxed);
@@ -2748,14 +2768,16 @@ pub(crate) fn report_early(frames: f64) {
     }
     let ms = |v: u64| v as f64 / (frames * 1e6);
     tracing::info!(
-        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_enc {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], max {:.3} ms, present_attach {pres})",
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_plan {:.3}, worker_emit {:.3}, worker_close {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], max {:.3} ms, present_attach {pres})",
         ms(ns),
         ms(detach_ns),
         ms(join_e_ns),
         ms(copy_ns),
         ms(retain_ns),
         ms(join_s_ns),
-        ms(w_enc_ns),
+        ms(w_plan_ns),
+        ms(w_emit_ns),
+        ms(w_close_ns),
         ms(w_sub_ns),
         calls as f64 / frames,
         max_ns as f64 / 1e6,
@@ -8729,15 +8751,7 @@ impl Host {
         }
         if res.emitted {
             if !res.published {
-                let sent = unsafe {
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        self.copy_queue.ExecuteCommandLists(&[Some(res.small.1.cast()?)]);
-                        Ok(())
-                    })
-                };
-                if let Err(e) = sent {
-                    fail(format_args!("early copies could not be sent on the copy queue ({e})"));
-                }
+                fail(format_args!("early copy batch was emitted without worker publication"));
             }
             for (idx, val) in res.local.into_iter().enumerate() {
                 if val != 0 {
@@ -8749,8 +8763,14 @@ impl Host {
         }
         keep_copy(number, res.small);
         retain_early_batch(number, res.up, res.heap);
-        if res.worker_enc_ns != 0 {
-            EARLY_WORKER_ENC_NS.fetch_add(res.worker_enc_ns, Ordering::Relaxed);
+        if res.worker_plan_ns != 0 {
+            EARLY_WORKER_PLAN_NS.fetch_add(res.worker_plan_ns, Ordering::Relaxed);
+        }
+        if res.worker_emit_ns != 0 {
+            EARLY_WORKER_EMIT_NS.fetch_add(res.worker_emit_ns, Ordering::Relaxed);
+        }
+        if res.worker_close_ns != 0 {
+            EARLY_WORKER_CLOSE_NS.fetch_add(res.worker_close_ns, Ordering::Relaxed);
         }
         if res.worker_sub_ns != 0 {
             EARLY_WORKER_SUB_NS.fetch_add(res.worker_sub_ns, Ordering::Relaxed);
@@ -11462,6 +11482,7 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        self.finish_pending_early(false);
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
@@ -11877,6 +11898,7 @@ impl Host {
             return;
         };
         let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.behind_copies(crate::queues::GRAPHICS);
         let gq = &self.queues[crate::queues::GRAPHICS];
         let ready_val = self.present_ready_sent.fetch_add(1, Ordering::Relaxed) + 1;
         let done_val = self.present_sent.fetch_add(1, Ordering::Relaxed) + 1;

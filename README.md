@@ -28,11 +28,12 @@ Other forks require rebuilding the entire Tier-0 shader cache whenever a binding
 - **Descriptor-Word Forwarding (`t252` -> `b0` `UserData`):** Auto-discovers the hottest `(user_dword, [e0..e3])` table family (including constant-folded `entry == 0` addresses) and forwards those 4 descriptor words directly in root constants, eliminating dependent `t252` `rawBufferLoad` chains.
 - **Bind-Time Guarded Clamp Elimination:** Proves overflow-wrap `UMin`/`UMax` clamps (`0x7FFFFFC0`) inactive at bind time using runtime table bounds and strips them from hot loops with zero new CFG blocks.
 - **Independent Dual Native Root CBV Promotion (`b0` + `b1, space99`):** Promotes up to two hot constant-offset `t252` descriptor bindings (`>= 16` loads each) into native D3D12 Root CBVs (`ULDC` constant loads on Ada) with 16-byte fed-heap row-shift packing and use-local row materialization.
-- **Single-Active-Stage Mesh Specialization (`stage_idx = 0`):** Extends Tier-1 to depth-only mesh pipelines and `[HLSL]`-PS-paired mesh pipelines (`VISIBILITY_MESH`) with zero `draw.rs` changes.
-- **GPU-Census-Driven Compute Coverage:** Expanded from 35 to **72 target hashes** (`MAX_TIER1_PSOS = 128`, **84 active warm PSOs** across **48 shaders**, **`0` binding fallbacks**), raising Tier-1 compute coverage from `5.45` to `7.69–8.20 ms/f`.
+- **Post-Clamp 4-Wide Affine `rawBufferLoad` Vector Fusion (`tier1_dxil.rs`):** Fuses contiguous `K, K+4, K+8, K+12` scalar (`mask=1`, `align=4`) post-clamp loads into single `mask=15` vector loads under a fail-closed pure/read-only `dx.op.*` whitelist (`-111` scalar loads -> `37` vector loads across 6 live shaders, `dxil.dll`-validated on all 48 retained DXILs).
+- **Single-Active-Stage Mesh Specialization & Fallback (`stage_idx = 0`):** Extends Tier-1 to depth-only mesh pipelines and falls back to mesh specialization (`df4b2c77`, `9,998/0` draws/fb) when a targeted `[HLSL]`-replaced pixel shader skips specialization.
+- **Promotion-Qualified Compute Coverage:** Expanded to **100 target hashes** (`MAX_TIER1_PSOS = 128`, **98 active warm PSOs** across **62+ shaders**), gating new compute candidates on actual Root CBV, clamp, or affine-fusion yield (`0` slots burned on non-promoted shaders).
 
-### 2. Asynchronous `COPY` Pipeline, Present-Queue Isolation & Lifetime Safety (`Cache: NONE`)
-- **Single-Ticket Asynchronous `heap_early()` (`host.rs`, `heapfeed.rs`):** Profiling revealed that upstream's `EARLY_BYTES = 128 KiB` triggered `~85` synchronous `COPY` `ExecuteCommandLists` calls/frame (`~15.9 ms/f` CPU) on calling title threads, with `63–130 ms` single-call spikes. M6 raises `EARLY_BYTES` to **`1 MiB`** (cutting calls `85 -> 16/f`) and offloads `heap_early()` encoding (`32 <= total <= 4096`) onto the existing `larp-copy-encode` worker with strict FIFO `finish_pending_early()` drains across all 5 ordering boundaries (`heap_early`, `begin_async_copy_encode`, `copy_send_refs`, `signal_copies`/`behind_copies`, and `settle`). This dropped `copy_send` from **`9.14 -> 1.53 ms/f`** and cut GPU starvation (`ns`) by **`-3.94 to -4.64 ms/f`**.
+### 2. Asynchronous 2-Ticket `COPY` Pipeline, Present-Queue Isolation & Lifetime Safety (`Cache: NONE`)
+- **Bounded 2-Ticket Worker-Published `heap_early()` (`host.rs`, `allocators.rs`, `staging.rs`, `heapfeed.rs`):** Profiling revealed upstream's `EARLY_BYTES = 128 KiB` triggered `~85` synchronous `COPY` `ExecuteCommandLists` calls/frame (`~15.9 ms/f` CPU). M6 raises `EARLY_BYTES` to **`1 MiB`**, moves `COPY.ExecuteCommandLists` off-thread onto `larp-copy-encode` (`99.8%` async), detaches batch B before joining batch A, and pipelines up to **2 in-flight FIFO tickets** (`M6_EARLY_DEPTH=2` default, `M6_EARLY_DEPTH=1` rollback) using allocation-free `allocators::try_open_existing()` + `copy_list_existing()`, non-blocking result reaping (`try_finish_ready_early()`), and strict memory guards (`>= 2 GiB` free RAM, `<= 8 MiB` / `<= 4,096` copies). Combined with pressure-aware `1s` idle staging-arena retirement (`< 2.5 GiB` RAM) and `Staging::pin()` for zero-credit split fragments, `heap_early` dropped from **`15.89 -> 3.32 ms/f`** (`join_e = 1.14 ms/f`, `76.5%` depth-2 admission).
 - **Dedicated GPU Presentation Queue & Lifetime Race Fix (`LARP_PRESENT_QUEUE`):** Moves `Present(0)` copy execution off `GRAPHICS` onto a dedicated D3D12 presentation queue and `larp-present` thread. M6 also fixes a live upstream D3D12 lifetime race where `execute_own` and `execute_own_present` consumed `number = STARTED + 1` without calling `behind_copies(GRAPHICS)` (measured firing on **16.6% of all frames**), preventing premature staging-buffer or copy-allocator reuse while `COPY` work is still in flight.
 - **Parallel Copy Encoding & Off-Thread Mip Precreation:** Overlaps `Host::submit` `COPY` list encoding with `texture_send` on `larp-copy-encode` and moves mip texture creation onto streaming workers (`mips_ops` `3.98 -> 1.45 ms/f`).
 
@@ -68,11 +69,14 @@ Unlike standard top-40 profilers that hide long-tail GPU time, M6's `cardzones` 
 | **`+ Tier-1 Expand + 1 MiB heap_early` (`30bd3af`)** | Profiled | 35 (3,193) | 7,935 | 17.80 | 56.1 ms | 40.40 | 16.19 / 11.26 | 72.40 ms | 16.20 ms | **0 / 35** | 0 / 35 |
 | **`+ packed-tables` (`7a61acf`)** | Profiled | 34 (3,400) | 7,574 | 18.15 | 55.1 ms | 41.28 | 15.34 / 10.37 | 76.90 ms | 16.70 ms | **0 / 34** | 0 / 34 |
 | **`+ Present COPY wait + heap_early async` (`7f904b3`)** | Profiled | 38 (3,885) | 6,754 | 19.30 | 51.8 ms | 39.04 | 12.07 / 7.50 | 69.75 ms | 16.25 ms | 1 / 38 | 0 / 38 |
-| **`+ Tier-1 Top-24 Compute (84 PSOs)` (`3dbdb36`)** | Profiled | 44 (4,572) | 6,340 | **19.95** | **50.2 ms** | **38.48** | **11.42 / 6.72** | **68.35 ms** | **15.25 ms** | **0 / 44** | 0 / 44 |
-| **Current `m6/main` (`e726486`, `84/84` warm)** | **Unprofiled** | **18 (1,913)** | **6,510** | **20.65** *(22.5)* | **48.5 ms** | — | — | **66.95 ms** | **15.65 ms** | — | **0 / 18** |
-| **Current `m6/main` `>8k` band (`9,742` draws)** | **Unprofiled** | **3 (297)** | **9,742** | **18.80** *(20.9)* | **53.2 ms** | — | — | **65.10 ms** | **12.50 ms** | — | **0 / 3** |
+| **`+ Tier-1 Top-24 Compute (84 PSOs)` (`3dbdb36`)** | Profiled | 44 (4,572) | 6,340 | 19.95 | 50.2 ms | 38.48 | 11.42 / 6.72 | 68.35 ms | 15.25 ms | **0 / 44** | 0 / 44 |
+| **`+ Worker-Publish + Affine Fuse + 98 PSOs` (`1db1c56`)** | Profiled | 42 (4,524) | 6,530 | 20.40 *(25.7)* | 49.1 ms | **36.42** | 10.52 / 5.73 | 64.70 ms | 14.15 ms | 1 / 42 | 0 / 42 |
+| **`+ 2-Ticket COPY + RAM Arena Trim` (`fa8287e`, 6k–8k)** | Profiled | 7 (760) | 7,677 | **20.90** *(22.3)* | **47.8 ms** | 39.13 | **7.39 / 4.26** | **64.00 ms** | **12.60 ms** | **0 / 7** | 0 / 7 |
+| **`+ 2-Ticket COPY + RAM Arena Trim` (`fa8287e`, >8k)** | Profiled | 18 (1,795) | 8,780 | **19.50** *(20.3)* | **51.3 ms** | 39.45 | 11.82 / 7.29 | **68.90 ms** | 19.20 ms | 1 / 18 | 0 / 18 |
+| **`copy-pipe-2` `6k–8k` (`f6f43c0`, `98/98` warm)** | **Unprofiled** | **9 (963)** | **7,617** | **20.70** *(22.9)* | **48.3 ms** | — | — | **67.90 ms** | **18.50 ms** | — | **0 / 9** |
+| **`copy-pipe-2` `>8k` heavy city (`9,546` draws)** | **Unprofiled** | **21 (2,074)** | **9,546** | **19.40** *(20.4)* | **51.5 ms** | — | — | **69.90 ms** | **15.00 ms** | — | **0 / 21** |
 
-*Unprofiled Run 164 worst single frame across all 1,913 frames was `164.0 ms` (`71.5 ms` in `>8k` at `9,742` draws), with `363 MB` minimum sampled local VRAM headroom and `0` errors.*
+*Unprofiled Run 173 (`copy-pipe-2 depth=2`) logged a **`101.6 ms`** worst single frame across all `3,144` heavy frames (**`89.2 ms`** max across all `2,074` `>8k`-draw heavy-city frames — `0` frames `>= 90 ms`), with `0` errors and `0` WDDM VRAM overshoots.*
 
 ---
 
@@ -120,7 +124,8 @@ M6 outputs `m6.exe` and natively bridges **`M6_*`** environment variables into `
 
 | Environment Variable | Default | Purpose |
 |---|---|---|
-| `M6_TIER1_SPEC` | `1` | Enables isolated Tier-1 Mode B specialization (`m6-tier1-v7`, up to 128 PSOs, zero Tier-0 invalidation); set `0` for A/B |
+| `M6_TIER1_SPEC` | `1` | Enables isolated Tier-1 Mode B specialization (`m6-tier1-v7`, 100 targets, up to 128 PSOs, zero Tier-0 invalidation); set `0` for A/B |
+| `M6_EARLY_DEPTH` | `2` | Bounded 2-ticket FIFO async `heap_early()` pipeline (`<= 8 MiB`, `>= 2 GiB` RAM, allocation-free 2nd ticket); set `1` for single-ticket rollback |
 | `M6_PRESENT_QUEUE` | `1` | Isolates DXGI `Present(0)` copy execution onto a dedicated presentation queue |
 | `M6_GPU_DETILE` | `1` (on `<10 GiB`) | Enables GPU Sw4Kb `8×8` Wave32 microtile mip detiling |
 | `M6_TEXHEAP_FAST_SEARCH` | `1` | Enables narrow worst-case TLSF heap search in `texheap` |

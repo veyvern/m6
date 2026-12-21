@@ -998,7 +998,7 @@ pub(crate) fn report() {
                 gq_census[b].1 += 1;
                 if let Some(rest) = name.strip_prefix("compute ") {
                     let hash = rest.split_whitespace().next().unwrap_or(rest);
-                    if crate::pipeline::tier1::target_index(hash).is_some() {
+                    if crate::pipeline::tier1::is_created(hash) {
                         cs_tier1_ms += m;
                     } else {
                         cs_baseline.push((hash.to_owned(), m));

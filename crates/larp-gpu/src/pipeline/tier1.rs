@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
@@ -110,6 +110,7 @@ static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static USED: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
 static FALLBACK: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
+static CREATED: [AtomicBool; NUM_TARGETS] = [const { AtomicBool::new(false) }; NUM_TARGETS];
 
 pub(crate) struct SpecializedDxil {
     pub(crate) dxil: Vec<u8>,
@@ -163,6 +164,16 @@ pub(crate) fn enabled() -> bool {
 #[inline]
 pub(crate) fn target_index(hash: &str) -> Option<usize> {
     TARGET_HASHES.iter().position(|&h| h == hash)
+}
+
+#[inline]
+pub(crate) fn record_created(target_idx: usize) {
+    CREATED[target_idx].store(true, Relaxed);
+}
+
+#[inline]
+pub(crate) fn is_created(hash: &str) -> bool {
+    target_index(hash).is_some_and(|i| CREATED[i].load(Relaxed))
 }
 
 /// Reserves one slot under `MAX_TIER1_PSOS`; returns `false` once the cap is reached.

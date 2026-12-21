@@ -360,6 +360,35 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
 }
 
+/// Opens `list` on an existing non-recording allocator of `kind` from this thread's
+/// taken/home pool, WITHOUT ever calling `CreateCommandAllocator`. Returns `None` if
+/// no existing allocator is available or `Reset` fails.
+pub(crate) fn try_open_existing(kind: usize, list: &ID3D12GraphicsCommandList) -> Option<Lease> {
+    let frame = crate::queue::presented();
+    let pooled = TAKEN
+        .try_with(|taken| -> Option<Arc<Pooled>> {
+            let mut taken = taken.borrow_mut();
+            if taken.frame != frame {
+                taken.let_go();
+                taken.frame = frame;
+            }
+            if let Some(p) = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned() {
+                return Some(p);
+            }
+            let p = taken.home.as_ref()?.pop(kind, &FREE_COUNT)?;
+            lock(&p).taken = true;
+            claim(&p, frame);
+            taken.by_kind[kind].push(p.clone());
+            Some(p)
+        })
+        .ok()??;
+    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    COUNTS[LISTS].fetch_add(1, Relaxed);
+    // SAFETY: closed list reset onto an allocator of its type no other list is recording on.
+    unsafe { list.Reset(&lease.pooled.allocator, None) }.ok()?;
+    Some(lease)
+}
+
 /// A new list of `kind`, open for recording on one of this thread's
 /// allocators, and its lease.
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {

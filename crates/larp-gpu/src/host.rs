@@ -518,14 +518,21 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// Minimum copy count to offload `copy_send_refs` encoding onto `larp-copy-encode`.
 const ASYNC_COPY_ENCODE_MIN: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncodeKind {
+    Early { seq: u64, number: u64 },
+    Submission { number: u64 },
+}
+
 struct CopyEncodeJob {
+    kind: EncodeKind,
     pieces: Vec<CopyUp>,
     up: Vec<crate::shadow::OwnedSend>,
     heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     small: Small,
     list7: ID3D12GraphicsCommandList7,
     /// When `Some`, the worker submits the closed list directly onto `copy_queue`
-    /// (used for `heap_early()`, serialized under `Host::submitted` + 1-ticket `EARLY_PENDING`).
+    /// (used for `heap_early()`, serialized under `Host::submitted` + bounded FIFO `EARLY_PENDING`).
     publish_queue: Option<ID3D12CommandQueue>,
 }
 // SAFETY: Exclusive ownership of the open copy list, its allocator lease,
@@ -535,6 +542,7 @@ struct CopyEncodeJob {
 unsafe impl Send for CopyEncodeJob {}
 
 struct CopyEncodeResult {
+    kind: EncodeKind,
     pieces: Vec<CopyUp>,
     up: Vec<crate::shadow::OwnedSend>,
     heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
@@ -558,8 +566,8 @@ struct CopyEncoder {
 fn copy_encoder() -> &'static CopyEncoder {
     static ENCODER: OnceLock<CopyEncoder> = OnceLock::new();
     ENCODER.get_or_init(|| {
-        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<CopyEncodeJob>(1);
-        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<CopyEncodeResult>(1);
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<CopyEncodeJob>(2);
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<CopyEncodeResult>(2);
         let _ = std::thread::Builder::new().name("larp-copy-encode".into()).spawn(move || {
             while let Ok(job) = job_rx.recv() {
                 let timed = crate::cardzones::times();
@@ -686,6 +694,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                 let failed = error.is_some();
                 if res_tx
                     .send(CopyEncodeResult {
+                        kind: job.kind,
                         pieces: job.pieces,
                         up: job.up,
                         heap: job.heap,
@@ -2737,10 +2746,111 @@ static EARLY_INLINE_NO_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 static EARLY_INLINE_NO_LIST7: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EARLY_PRESENT_ATTACH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Submission number of the single in-flight async `heap_early()` job on `larp-copy-encode` (0 = idle).
+static EARLY_DEPTH2_ADMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_DEPTH2_REJ_RAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_DEPTH2_REJ_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_DEPTH2_REJ_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_DEPTH2_REJ_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EARLY_READY_REAPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EarlyTicket {
+    seq: u64,
+    number: u64,
+    copies: u32,
+    bytes: u64,
+    arena: Option<usize>,
+    heap_only: bool,
+}
+
+/// Fixed 2-slot FIFO of in-flight async `heap_early()` tickets on `larp-copy-encode`.
 /// Read and written strictly under `Host::submitted` lock.
-static EARLY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+struct EarlyPending {
+    slots: [Option<EarlyTicket>; 2],
+    next_seq: u64,
+}
+
+impl EarlyPending {
+    const fn new() -> Self {
+        Self { slots: [None, None], next_seq: 1 }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.slots[0].is_some()) + usize::from(self.slots[1].is_some())
+    }
+
+    fn front(&self) -> Option<EarlyTicket> {
+        self.slots[0]
+    }
+
+    fn push(&mut self, number: u64, copies: u32, bytes: u64, arena: Option<usize>, heap_only: bool) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let t = EarlyTicket { seq, number, copies, bytes, arena, heap_only };
+        if self.slots[0].is_none() {
+            self.slots[0] = Some(t);
+        } else if self.slots[1].is_none() {
+            self.slots[1] = Some(t);
+        } else {
+            panic!("EarlyPending overflow (>2 tickets)");
+        }
+        seq
+    }
+
+    fn pop_front(&mut self) -> Option<EarlyTicket> {
+        let out = self.slots[0].take();
+        self.slots[0] = self.slots[1].take();
+        out
+    }
+}
+
+static EARLY_PENDING: Mutex<EarlyPending> = Mutex::new(EarlyPending::new());
+/// Fast lock-free count (`0`, `1`, or `2`) mirroring `EARLY_PENDING.len()`.
+static EARLY_PENDING_COUNT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const EARLY_ASYNC_MAX_COPIES: usize = 4096;
+const EARLY_DEPTH2_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const EARLY_DEPTH2_MIN_RAM: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Opt-in 2-ticket `heap_early()` pipeline (`LARP_EARLY_DEPTH=2`, default `1`).
+fn early_depth_2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EARLY_DEPTH")
+            .ok()
+            .is_some_and(|v| v.trim() == "2");
+        tracing::info!(depth = if on { 2 } else { 1 }, "heap_early pipeline depth (LARP_EARLY_DEPTH)");
+        on
+    })
+}
+
+/// Returns `(heap_only_arena, total_bytes)` if `up` is empty and every queued copy
+/// belongs to the same existing staging arena.
+fn early_batch_meta(
+    up: &[crate::shadow::OwnedSend],
+    heap: &Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+) -> (Option<usize>, u64, bool) {
+    let mut bytes = 0u64;
+    for s in up {
+        bytes = bytes.saturating_add(s.len);
+    }
+    let mut arena: Option<usize> = None;
+    let mut same_arena = up.is_empty();
+    if let Some((queued, _)) = heap {
+        for q in queued {
+            bytes = bytes.saturating_add(q.len);
+            if same_arena {
+                match (arena, q.arena) {
+                    (None, Some(a)) => arena = Some(a),
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => same_arena = false,
+                }
+            }
+        }
+    } else {
+        same_arena = false;
+    }
+    (if same_arena { arena } else { None }, bytes, same_arena && arena.is_some())
+}
 
 /// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
 pub(crate) fn report_early(frames: f64) {
@@ -2763,12 +2873,18 @@ pub(crate) fn report_early(frames: f64) {
     let inline_calls = in_off + in_gt + in_nolist + in_nolist7;
     let max_ns = EARLY_MAX_NS.swap(0, Ordering::Relaxed);
     let pres = EARLY_PRESENT_ATTACH.swap(0, Ordering::Relaxed);
+    let d2_ok = EARLY_DEPTH2_ADMITTED.swap(0, Ordering::Relaxed);
+    let d2_ram = EARLY_DEPTH2_REJ_RAM.swap(0, Ordering::Relaxed);
+    let d2_batch = EARLY_DEPTH2_REJ_BATCH.swap(0, Ordering::Relaxed);
+    let d2_arena = EARLY_DEPTH2_REJ_ARENA.swap(0, Ordering::Relaxed);
+    let d2_list = EARLY_DEPTH2_REJ_LIST.swap(0, Ordering::Relaxed);
+    let reaped = EARLY_READY_REAPED.swap(0, Ordering::Relaxed);
     if calls == 0 && ns == 0 && pres == 0 && join_e_ns == 0 && join_s_ns == 0 {
         return;
     }
     let ms = |v: u64| v as f64 / (frames * 1e6);
     tracing::info!(
-        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_plan {:.3}, worker_emit {:.3}, worker_close {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], max {:.3} ms, present_attach {pres})",
+        "heap_early gate (LARP_CARD_TIMES), over {frames:.0} frames: {:.3} ms/f (detach {:.3}, join_e {:.3}, copy_send {:.3}, retain {:.3}; join_s {:.3}, worker_plan {:.3}, worker_emit {:.3}, worker_close {:.3}, worker_sub {:.3}; {:.1} calls/f [async {async_calls}, inline {inline_calls} (off {in_off}, gt4096 {in_gt}, nolist {in_nolist}, nolist7 {in_nolist7})], d2 [ok {d2_ok}, reaped {reaped}, rej ram {d2_ram} batch {d2_batch} arena {d2_arena} list {d2_list}], max {:.3} ms, present_attach {pres})",
         ms(ns),
         ms(detach_ns),
         ms(join_e_ns),
@@ -2814,8 +2930,15 @@ pub(crate) fn heap_early() {
     let Ok(_submitted) = host.submitted.try_lock() else { return };
     let timed = crate::cardzones::times();
     let t0 = timed.then(std::time::Instant::now);
-    // Detach the new batch BEFORE joining the previous worker ticket so CPU
-    // detachment overlaps batch A's off-thread encoding + COPY submit.
+    // Reap any already-completed early worker results non-blocking first.
+    host.try_finish_ready_early();
+    // Never hold 3 detached batches: if 2 tickets are already in flight, finish oldest first.
+    if EARLY_PENDING_COUNT.load(Ordering::Acquire) >= 2 {
+        host.finish_oldest_early(true);
+    }
+    let t_det = timed.then(std::time::Instant::now);
+    // Detach the new batch BEFORE joining any remaining ticket so CPU detachment
+    // overlaps the worker's encoding + COPY submit.
     early_let_go();
     let number = STARTED.load(Ordering::SeqCst) + 1;
     let up = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends_up(number) } else { Vec::new() };
@@ -2824,10 +2947,75 @@ pub(crate) fn heap_early() {
     if total == 0 {
         return;
     }
+    let (batch_arena, batch_bytes, batch_heap_only) = early_batch_meta(&up, &heap);
     let t1 = timed.then(std::time::Instant::now);
-    if let (Some(t0), Some(t1)) = (t0, t1) {
-        EARLY_DETACH_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
+    if let (Some(td), Some(t1)) = (t_det, t1) {
+        EARLY_DETACH_NS.fetch_add(t1.duration_since(td).as_nanos() as u64, Ordering::Relaxed);
     }
+
+    // Reap again in case ticket A completed during detach.
+    host.try_finish_ready_early();
+
+    // Speculative depth-2 admission (opt-in `LARP_EARLY_DEPTH=2`): admit 2nd ticket
+    // without blocking only when all RAM, batch, same-arena, and existing-list/allocator
+    // guards pass. Otherwise drain ticket A and use the established 1-ticket path.
+    if early_depth_2() && EARLY_PENDING_COUNT.load(Ordering::Acquire) == 1 && crate::perf_flags::opt_copy_batch() {
+        let first = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).front();
+        if let Some(first) = first {
+            let ram_ok = available_physical_ram().is_some_and(|a| a >= EARLY_DEPTH2_MIN_RAM);
+            let agg_copies = (first.copies as usize).saturating_add(total);
+            let agg_bytes = first.bytes.checked_add(batch_bytes);
+            let batch_ok = agg_copies <= EARLY_ASYNC_MAX_COPIES
+                && agg_bytes.is_some_and(|b| b <= EARLY_DEPTH2_MAX_BYTES);
+            let arena_ok = first.heap_only && batch_heap_only && first.arena.is_some() && first.arena == batch_arena;
+            if !ram_ok {
+                EARLY_DEPTH2_REJ_RAM.fetch_add(1, Ordering::Relaxed);
+            } else if !batch_ok {
+                EARLY_DEPTH2_REJ_BATCH.fetch_add(1, Ordering::Relaxed);
+            } else if !arena_ok {
+                EARLY_DEPTH2_REJ_ARENA.fetch_add(1, Ordering::Relaxed);
+            } else if let Some(small) = host.copy_list_existing() {
+                if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
+                    let seq = {
+                        let mut p = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                        let s = p.push(number, total as u32, batch_bytes, batch_arena, batch_heap_only);
+                        EARLY_PENDING_COUNT.store(p.len() as u8, Ordering::Release);
+                        s
+                    };
+                    let job = CopyEncodeJob {
+                        kind: EncodeKind::Early { seq, number },
+                        pieces: Vec::new(),
+                        up,
+                        heap,
+                        small,
+                        list7,
+                        publish_queue: Some(host.copy_queue.clone()),
+                    };
+                    if copy_encoder().tx.send(job).is_ok() {
+                        EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+                        EARLY_ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                        EARLY_DEPTH2_ADMITTED.fetch_add(1, Ordering::Relaxed);
+                        if let (Some(t0), Some(t1)) = (t0, t1) {
+                            let now = std::time::Instant::now();
+                            EARLY_COPY_NS.fetch_add(now.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+                            let el = now.duration_since(t0).as_nanos() as u64;
+                            EARLY_NS.fetch_add(el, Ordering::Relaxed);
+                            EARLY_CALLS.fetch_add(1, Ordering::Relaxed);
+                            EARLY_MAX_NS.fetch_max(el, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                    fail(format_args!("larp-copy-encode worker exited unexpectedly"));
+                }
+                EARLY_DEPTH2_REJ_LIST.fetch_add(1, Ordering::Relaxed);
+                let _ = unsafe { small.1.Close() };
+                keep_copy(number, small);
+            } else {
+                EARLY_DEPTH2_REJ_LIST.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     host.finish_pending_early(true);
     let t2 = timed.then(std::time::Instant::now);
     if !crate::perf_flags::opt_copy_batch() {
@@ -2836,7 +3024,14 @@ pub(crate) fn heap_early() {
         EARLY_INLINE_GT4096.fetch_add(1, Ordering::Relaxed);
     } else if let Some(small) = host.copy_list() {
         if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
+            let seq = {
+                let mut p = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                let s = p.push(number, total as u32, batch_bytes, batch_arena, batch_heap_only);
+                EARLY_PENDING_COUNT.store(p.len() as u8, Ordering::Release);
+                s
+            };
             let job = CopyEncodeJob {
+                kind: EncodeKind::Early { seq, number },
                 pieces: Vec::new(),
                 up,
                 heap,
@@ -2845,7 +3040,6 @@ pub(crate) fn heap_early() {
                 publish_queue: Some(host.copy_queue.clone()),
             };
             if copy_encoder().tx.send(job).is_ok() {
-                EARLY_PENDING.store(number, Ordering::Release);
                 EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
                 EARLY_ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
                 if let (Some(t0), Some(t2)) = (t0, t2) {
@@ -8730,22 +8924,16 @@ impl Host {
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// Detaches pending COPY uploads and, for batches >= `ASYNC_COPY_ENCODE_MIN`,
     /// hands command-list encoding to `larp-copy-encode` so it overlaps `texture_send`.
-    /// Collects the single pending asynchronous `heap_early()` batch (if any) in
-    /// strict FIFO order. Must be called under `self.submitted` lock before any
-    /// subsequent COPY encoding, COPY execution, COPY fence signal, or settle.
-    fn finish_pending_early(&self, from_early: bool) {
-        let number = EARLY_PENDING.load(Ordering::Acquire);
-        if number == 0 {
-            return;
+    /// Retires one completed early worker result in strict FIFO order and verifies
+    /// its `(seq, number)` matches `expected`.
+    fn retire_early_result(&self, expected: EarlyTicket, res: CopyEncodeResult) {
+        if res.kind != (EncodeKind::Early { seq: expected.seq, number: expected.number }) {
+            fail(format_args!(
+                "early copy ticket mismatch: expected {:?}, got {:?}",
+                EncodeKind::Early { seq: expected.seq, number: expected.number },
+                res.kind
+            ));
         }
-        EARLY_PENDING.store(0, Ordering::Release);
-        let t0 = crate::cardzones::times().then(std::time::Instant::now);
-        let res = copy_encoder()
-            .rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recv()
-            .unwrap_or_else(|_| fail(format_args!("larp-copy-encode worker dropped early result")));
         if let Some(e) = res.error {
             fail(format_args!("early copies could not be encoded/sent on larp-copy-encode ({e})"));
         }
@@ -8761,8 +8949,8 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
-        keep_copy(number, res.small);
-        retain_early_batch(number, res.up, res.heap);
+        keep_copy(expected.number, res.small);
+        retain_early_batch(expected.number, res.up, res.heap);
         if res.worker_plan_ns != 0 {
             EARLY_WORKER_PLAN_NS.fetch_add(res.worker_plan_ns, Ordering::Relaxed);
         }
@@ -8775,6 +8963,52 @@ impl Host {
         if res.worker_sub_ns != 0 {
             EARLY_WORKER_SUB_NS.fetch_add(res.worker_sub_ns, Ordering::Relaxed);
         }
+    }
+
+    /// Reaps any already-finished early worker results without blocking.
+    /// Must be called under `self.submitted` lock.
+    fn try_finish_ready_early(&self) {
+        while EARLY_PENDING_COUNT.load(Ordering::Acquire) > 0 {
+            let rx_res = copy_encoder().rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+            match rx_res {
+                Ok(res) => {
+                    let expected = {
+                        let mut p = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                        let t = p.pop_front().unwrap_or_else(|| fail(format_args!("unexpected early copy result")));
+                        EARLY_PENDING_COUNT.store(p.len() as u8, Ordering::Release);
+                        t
+                    };
+                    self.retire_early_result(expected, res);
+                    EARLY_READY_REAPED.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    fail(format_args!("larp-copy-encode worker disconnected with pending early ticket"));
+                }
+            }
+        }
+    }
+
+    /// Blocks for and retires the oldest pending early ticket.
+    /// Must be called under `self.submitted` lock.
+    fn finish_oldest_early(&self, from_early: bool) {
+        if EARLY_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let t0 = crate::cardzones::times().then(std::time::Instant::now);
+        let res = copy_encoder()
+            .rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .unwrap_or_else(|_| fail(format_args!("larp-copy-encode worker dropped early result")));
+        let expected = {
+            let mut p = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let t = p.pop_front().unwrap_or_else(|| fail(format_args!("missing pending early ticket")));
+            EARLY_PENDING_COUNT.store(p.len() as u8, Ordering::Release);
+            t
+        };
+        self.retire_early_result(expected, res);
         if let Some(t0) = t0 {
             let el = t0.elapsed().as_nanos() as u64;
             if from_early {
@@ -8782,6 +9016,15 @@ impl Host {
             } else {
                 EARLY_JOIN_SUBMIT_NS.fetch_add(el, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Drains EVERY pending asynchronous `heap_early()` batch in strict FIFO order.
+    /// Must be called under `self.submitted` lock before any subsequent COPY encoding,
+    /// COPY execution, COPY fence signal, tile-fence wait, present handoff, or settle.
+    fn finish_pending_early(&self, from_early: bool) {
+        while EARLY_PENDING_COUNT.load(Ordering::Acquire) > 0 {
+            self.finish_oldest_early(from_early);
         }
     }
 
@@ -8811,7 +9054,15 @@ impl Host {
                     crate::sparse::send(self);
                     self.copies_behind_tiles();
                 }
-                let job = CopyEncodeJob { pieces, up, heap, small, list7, publish_queue: None };
+                let job = CopyEncodeJob {
+                    kind: EncodeKind::Submission { number },
+                    pieces,
+                    up,
+                    heap,
+                    small,
+                    list7,
+                    publish_queue: None,
+                };
                 if copy_encoder().tx.send(job).is_ok() {
                     return PendingCopy::Async { owned };
                 }
@@ -8834,12 +9085,22 @@ impl Host {
         match pending {
             PendingCopy::Async { owned } => {
                 crate::submitzones::to(crate::submitzones::Place::CopySendRefs);
+                if EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
+                    fail(format_args!("early copy FIFO not empty at finish_async_copy_encode"));
+                }
                 let res = copy_encoder()
                     .rx
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .recv()
                     .unwrap_or_else(|_| fail(format_args!("larp-copy-encode worker dropped result")));
+                if res.kind != (EncodeKind::Submission { number }) {
+                    fail(format_args!(
+                        "copy encode result mismatch: expected {:?}, got {:?}",
+                        EncodeKind::Submission { number },
+                        res.kind
+                    ));
+                }
                 if let Some(e) = res.error {
                     fail(format_args!("copies could not be encoded on larp-copy-encode ({e})"));
                 }
@@ -9146,6 +9407,31 @@ impl Host {
                 tracing::warn!(error = %e, "copy queue: no list");
                 None
             }
+        }
+    }
+
+    /// Allocation-free variant of [`Host::copy_list`] for speculative depth-2 tickets:
+    /// requires an already-completed COPY list AND an existing claimable COPY allocator.
+    /// Never calls `CreateCommandList` or `CreateCommandAllocator`.
+    fn copy_list_existing(&self) -> Option<Small> {
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let kept = {
+            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+            }
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+        };
+        drop(dropped_leases);
+        let list = kept?;
+        if let Some(lease) = crate::allocators::try_open_existing(crate::allocators::COPY, &list) {
+            Some((lease, list))
+        } else {
+            COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((0, None, list));
+            None
         }
     }
 
@@ -11756,7 +12042,7 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
-        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING.load(Ordering::Acquire) != 0 {
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
             EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
         }
         // Attach completion dependency for any early/object COPY work stamped with `number`.
@@ -11823,7 +12109,7 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
-        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING.load(Ordering::Acquire) != 0 {
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
             EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
         }
         // Attach completion dependency for any early/object COPY work stamped with `number`.
@@ -21333,5 +21619,27 @@ mod layouts_for_read_copy_tests {
         });
         super::wait_present_thread();
         assert!(done.load(Ordering::SeqCst), "wait_present_thread must wait until Present finishes");
+    }
+
+    #[test]
+    fn early_pending_fifo_preserves_order_and_monotonic_seq() {
+        let mut p = super::EarlyPending::new();
+        assert_eq!(p.len(), 0);
+        assert!(p.front().is_none());
+        let s1 = p.push(41, 100, 1_048_576, Some(0), true);
+        let s2 = p.push(41, 200, 1_572_864, Some(0), true);
+        assert_eq!((s1, s2), (1, 2));
+        assert_eq!(p.len(), 2);
+        let t1 = p.pop_front().unwrap();
+        assert_eq!((t1.seq, t1.number, t1.copies), (1, 41, 100));
+        assert_eq!(p.len(), 1);
+        let s3 = p.push(42, 50, 524_288, Some(1), true);
+        assert_eq!(s3, 3);
+        let t2 = p.pop_front().unwrap();
+        let t3 = p.pop_front().unwrap();
+        assert_eq!((t2.seq, t2.number), (2, 41));
+        assert_eq!((t3.seq, t3.number), (3, 42));
+        assert_eq!(p.len(), 0);
+        assert!(p.pop_front().is_none());
     }
 }

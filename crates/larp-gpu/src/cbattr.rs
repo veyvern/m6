@@ -7,7 +7,8 @@ use crate::host::HostList;
 use crate::pipeline::host::HostPipeline;
 
 /// Hard caps to keep memory and log output bounded (`<< 2 MiB`).
-const MAX_PSOS_PER_LIST: usize = 64;
+const MAX_PSOS_PER_LIST: usize = 512;
+const MAX_BIND_RANGES: usize = 48;
 const MAX_CBS_PER_FRAME: usize = 512;
 const MAX_DUMPS: u32 = 5;
 const WARMUP_FRAMES: u64 = 240;
@@ -52,10 +53,21 @@ impl PsoRec {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct BindRange {
+    pso_idx: u16,
+    ei_disp: u16,
+    disp: u16,
+    ei_mesh: u16,
+    dm: u16,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ListAttr {
     psos: Vec<PsoRec>,
     current: Option<usize>,
+    overflow_psos: u32,
+    bind_seq: Vec<BindRange>,
     barriers: [u32; 5],
 }
 
@@ -63,27 +75,38 @@ impl ListAttr {
     pub(crate) fn clear(&mut self) {
         self.psos.clear();
         self.current = None;
+        self.overflow_psos = 0;
+        self.bind_seq.clear();
         self.barriers = [0; 5];
     }
 
     pub(crate) fn bind(&mut self, pso_raw: usize, tier1: bool, tag: &'static str, name: &str) {
-        if let Some(idx) = self.psos.iter().position(|r| r.pso_raw == pso_raw && r.tier1 == tier1) {
-            self.current = Some(idx);
-            return;
-        }
-        if self.psos.len() >= MAX_PSOS_PER_LIST {
+        let idx = if let Some(i) = self.psos.iter().position(|r| r.pso_raw == pso_raw && r.tier1 == tier1) {
+            i
+        } else if self.psos.len() >= MAX_PSOS_PER_LIST {
+            self.overflow_psos = self.overflow_psos.saturating_add(1);
             self.current = None;
             return;
+        } else {
+            let i = self.psos.len();
+            self.psos.push(PsoRec {
+                pso_raw,
+                tier1,
+                tag,
+                name: name.to_owned(),
+                counts: [0; 8],
+            });
+            i
+        };
+        if self.current != Some(idx) {
+            self.current = Some(idx);
+            if self.bind_seq.len() < MAX_BIND_RANGES {
+                self.bind_seq.push(BindRange {
+                    pso_idx: idx as u16,
+                    ..Default::default()
+                });
+            }
         }
-        let idx = self.psos.len();
-        self.psos.push(PsoRec {
-            pso_raw,
-            tier1,
-            tag,
-            name: name.to_owned(),
-            counts: [0; 8],
-        });
-        self.current = Some(idx);
     }
 
     pub(crate) fn action(&mut self, kind: Action) {
@@ -91,6 +114,17 @@ impl ListAttr {
             && let Some(rec) = self.psos.get_mut(idx)
         {
             rec.counts[kind as usize] = rec.counts[kind as usize].saturating_add(1);
+            if let Some(br) = self.bind_seq.last_mut()
+                && br.pso_idx as usize == idx
+            {
+                match kind {
+                    Action::IndirectDispatch => br.ei_disp = br.ei_disp.saturating_add(1),
+                    Action::Dispatch => br.disp = br.disp.saturating_add(1),
+                    Action::IndirectMesh => br.ei_mesh = br.ei_mesh.saturating_add(1),
+                    Action::DispatchMesh => br.dm = br.dm.saturating_add(1),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -119,6 +153,8 @@ struct CbSummary {
     cb_index: u32,
     totals: [u32; 8],
     barriers: [u32; 5],
+    overflow_psos: u32,
+    bind_seq: Vec<BindRange>,
     psos: Vec<PsoRec>,
 }
 
@@ -129,6 +165,10 @@ impl CbSummary {
 
     fn dm(&self) -> u32 {
         self.totals[4]
+    }
+
+    fn cs_total(&self) -> u32 {
+        self.totals[3] + self.totals[7]
     }
 
     fn total_actions(&self) -> u32 {
@@ -193,6 +233,8 @@ pub(crate) fn on_submit_graphics(runs: &[&HostList]) {
             cb_index,
             totals,
             barriers: attr.barriers,
+            overflow_psos: attr.overflow_psos,
+            bind_seq: attr.bind_seq,
             psos: attr.psos,
         });
     }
@@ -259,6 +301,10 @@ fn emit_dump(frame: u64, dump_id: u32, cb_count: u32, mut cbs: Vec<CbSummary>) {
         "cb_attr: frame summary"
     );
 
+    if dump_id == 1 || dump_id == 3 {
+        crate::pipeline::log_translation_census(dump_id);
+    }
+
     // Rank CBs by (ExecuteIndirect + DispatchMesh) descending to isolate CB42-class lists.
     cbs.sort_by(|a, b| {
         (b.ei_total() + b.dm())
@@ -278,6 +324,8 @@ fn emit_dump(frame: u64, dump_id: u32, cb_count: u32, mut cbs: Vec<CbSummary>) {
             dm = cb.dm(),
             draw = cb.totals[5] + cb.totals[6],
             disp = cb.totals[7],
+            unique_psos = cb.psos.len(),
+            ovf = cb.overflow_psos,
             bar = format_args!(
                 "tg={} tt={} wi={} ow={} sw={}",
                 cb.barriers[0], cb.barriers[1], cb.barriers[2], cb.barriers[3], cb.barriers[4]
@@ -308,6 +356,47 @@ fn emit_dump(frame: u64, dump_id: u32, cb_count: u32, mut cbs: Vec<CbSummary>) {
                     "cb_attr: cb pso"
                 );
             }
+        }
+    }
+
+    // Rank compute-dominant CBs (CB110/111 class) and emit exact binding-order ranges (captures bindings #3 & #19).
+    cbs.sort_by(|a, b| {
+        b.cs_total()
+            .cmp(&a.cs_total())
+            .then_with(|| b.psos.len().cmp(&a.psos.len()))
+    });
+    for cb in cbs.iter().filter(|c| c.cs_total() >= 50 || c.psos.len() >= 100).take(6) {
+        tracing::info!(
+            dump = dump_id,
+            cb = cb.cb_index,
+            ei_disp = cb.totals[3],
+            disp = cb.totals[7],
+            ei_mesh = cb.totals[2],
+            dm = cb.dm(),
+            unique_psos = cb.psos.len(),
+            ovf = cb.overflow_psos,
+            binds = cb.bind_seq.len(),
+            bar = format_args!(
+                "tg={} tt={} wi={} ow={} sw={}",
+                cb.barriers[0], cb.barriers[1], cb.barriers[2], cb.barriers[3], cb.barriers[4]
+            ),
+            "cb_attr: top compute cb"
+        );
+        for (ord, br) in cb.bind_seq.iter().take(32).enumerate() {
+            let Some(p) = cb.psos.get(br.pso_idx as usize) else { continue };
+            tracing::info!(
+                dump = dump_id,
+                cb = cb.cb_index,
+                bind = ord + 1,
+                tag = p.tag,
+                t1 = p.tier1,
+                ei_disp = br.ei_disp,
+                disp = br.disp,
+                ei_mesh = br.ei_mesh,
+                dm = br.dm,
+                pso = %p.name,
+                "cb_attr: bind order"
+            );
         }
     }
 
@@ -361,6 +450,10 @@ mod tests {
         assert_eq!(attr.psos[1].tier1, true);
         assert_eq!(attr.barriers[BarrierKind::TitleGlobal as usize], 2);
         assert_eq!(attr.barriers[BarrierKind::WidenedIndirect as usize], 1);
+        assert_eq!(attr.bind_seq.len(), 3);
+        assert_eq!(attr.bind_seq[0].ei_mesh, 2);
+        assert_eq!(attr.bind_seq[0].dm, 1);
+        assert_eq!(attr.bind_seq[1].ei_mesh, 1);
     }
 
     #[test]
@@ -371,6 +464,8 @@ mod tests {
             attr.action(Action::Draw);
         }
         assert_eq!(attr.psos.len(), MAX_PSOS_PER_LIST);
+        assert_eq!(attr.overflow_psos, 16);
+        assert_eq!(attr.bind_seq.len(), MAX_BIND_RANGES);
         assert_eq!(attr.totals()[Action::Draw as usize], MAX_PSOS_PER_LIST as u32);
     }
 }

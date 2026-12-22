@@ -92,6 +92,76 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// P1 census (`M6_CB_ATTR=1`): measures retained shader container and translated
+/// DXIL bytes in `SHADERS`, split by compute vs graphics and `Arc::strong_count`.
+pub(crate) fn log_translation_census(dump: u32) {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = shaders.as_ref() else { return };
+    let (mut total, mut gfx_total, mut cs_total) = (0u64, 0u64, 0u64);
+    let (mut cont_b, mut gfx_cont_b) = (0u64, 0u64);
+    let (mut tr_cnt, mut tr_b, mut gfx_tr_cnt, mut gfx_tr_b, mut quad_cnt, mut quad_b) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut strong1_cnt, mut strong1_cont_b, mut strong1_tr_b) = (0u64, 0u64, 0u64);
+    for s in map.values() {
+        let cb = s.container.len() as u64;
+        let is_cs = s.stage == "compute";
+        total += 1;
+        cont_b += cb;
+        if is_cs {
+            cs_total += 1;
+        } else {
+            gfx_total += 1;
+            gfx_cont_b += cb;
+        }
+        let mut s_tr_b = 0u64;
+        if let Some(Some(t)) = s.translated.get() {
+            let db = t.host.dxil.len() as u64;
+            tr_cnt += 1;
+            tr_b += db;
+            s_tr_b += db;
+            if !is_cs {
+                gfx_tr_cnt += 1;
+                gfx_tr_b += db;
+            }
+        }
+        if let Some(Some(q)) = s.quad.get() {
+            let qb = q.host.dxil.len() as u64;
+            quad_cnt += 1;
+            quad_b += qb;
+            s_tr_b += qb;
+        }
+        if Arc::strong_count(s) == 1 {
+            strong1_cnt += 1;
+            strong1_cont_b += cb;
+            strong1_tr_b += s_tr_b;
+        }
+    }
+    let k = kept();
+    let mb = |b: u64| format!("{:.1}", b as f64 / (1024.0 * 1024.0));
+    tracing::info!(
+        dump,
+        total,
+        cs = cs_total,
+        gfx = gfx_total,
+        cont_mb = %mb(cont_b),
+        gfx_cont_mb = %mb(gfx_cont_b),
+        tr_cnt,
+        tr_mb = %mb(tr_b),
+        gfx_tr_cnt,
+        gfx_tr_mb = %mb(gfx_tr_b),
+        quad_cnt,
+        quad_mb = %mb(quad_b),
+        strong1_cnt,
+        strong1_cont_mb = %mb(strong1_cont_b),
+        strong1_tr_mb = %mb(strong1_tr_b),
+        kept_cont = k[0],
+        kept_cont_mb = %mb(k[1]),
+        kept_tr = k[2],
+        kept_tr_mb = %mb(k[3]),
+        "cb_attr: shader translation census"
+    );
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))

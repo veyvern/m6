@@ -921,11 +921,15 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
             Vec<u8>,
+            Vec<u32>,
+            Vec<(u64, u64, u32, u32)>,
             Spans,
             FastMap<usize, GenSpans>,
             Vec<u64>,
             u32,
         )> = std::cell::RefCell::new((
+            Vec::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Spans::default(),
@@ -935,18 +939,26 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         ));
     }
     COPY_RUNS_SCRATCH.with(|cell| {
-        let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
+        let (items, state, round, depth_buf, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
         if items.capacity() < n {
             items.reserve(n - items.capacity());
         }
         let mut any_zero = false;
+        let mut any_overflow = false;
         for i in 0..n {
             let (to, at, len) = get(i);
             if len == 0 {
                 any_zero = true;
             }
-            items.push((to, at, at.saturating_add(len), i as u32));
+            let (end_at, ov) = at.overflowing_add(len);
+            let end_at = if ov {
+                any_overflow = true;
+                u64::MAX
+            } else {
+                end_at
+            };
+            items.push((to, at, end_at, i as u32));
         }
         if n >= 16 && ordered_copies(items) {
             return vec![(0..n).collect()];
@@ -958,6 +970,12 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         // 0 = dropped (covered by later copies), 1 = kept & disjoint, 2 = kept & clustered.
         state.clear();
         state.resize(n, 1);
+        let use_exact_depth = !any_zero && !any_overflow;
+        if use_exact_depth {
+            round.clear();
+            round.resize(n, 0);
+        }
+        let mut max_rounds = 1usize;
         let mut any_clustered = false;
         let mut kept_count = n;
 
@@ -994,6 +1012,11 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 } else {
                     state[a.3 as usize] = 2;
                     state[b.3 as usize] = 2;
+                    if use_exact_depth {
+                        round[a.3 as usize] = 0;
+                        round[b.3 as usize] = 1;
+                        max_rounds = max_rounds.max(2);
+                    }
                     any_clustered = true;
                 }
             } else if !any_zero
@@ -1028,9 +1051,56 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     }
                 }
                 if survivors >= 2 {
-                    for &(_, _, _, idx) in cluster.iter() {
-                        if state[idx as usize] != 0 {
-                            state[idx as usize] = 2;
+                    if use_exact_depth {
+                        if survivors <= 64 {
+                            // `cluster` is already in descending original-index order:
+                            // compute exact reverse dependency depth per surviving write.
+                            depth_buf.clear();
+                            let mut comp_max_d = 1u32;
+                            for &(_, at, end_at, idx) in cluster.iter() {
+                                if state[idx as usize] == 0 {
+                                    continue;
+                                }
+                                state[idx as usize] = 2;
+                                let mut max_later = 0u32;
+                                for &(lat, lend, _, ldepth) in depth_buf.iter() {
+                                    if at < lend && lat < end_at && ldepth > max_later {
+                                        max_later = ldepth;
+                                    }
+                                }
+                                let d = max_later + 1;
+                                if d > comp_max_d {
+                                    comp_max_d = d;
+                                }
+                                depth_buf.push((at, end_at, idx, d));
+                            }
+                            for &(_, _, idx, d) in depth_buf.iter() {
+                                round[idx as usize] = comp_max_d - d;
+                            }
+                            max_rounds = max_rounds.max(comp_max_d as usize);
+                        } else {
+                            // Large connected component (> 64 survivors): O(k) local greedy waves.
+                            cluster_spans.0.clear();
+                            let mut wave = 0u32;
+                            for &(_, at, end_at, idx) in cluster.iter().rev() {
+                                if state[idx as usize] == 0 {
+                                    continue;
+                                }
+                                state[idx as usize] = 2;
+                                if cluster_spans.meets(at, end_at) {
+                                    wave += 1;
+                                    cluster_spans.0.clear();
+                                }
+                                cluster_spans.add(at, end_at, scratch);
+                                round[idx as usize] = wave;
+                            }
+                            max_rounds = max_rounds.max(wave as usize + 1);
+                        }
+                    } else {
+                        for &(_, _, _, idx) in cluster.iter() {
+                            if state[idx as usize] != 0 {
+                                state[idx as usize] = 2;
+                            }
                         }
                     }
                     any_clustered = true;
@@ -1053,6 +1123,15 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 }
             }
             return vec![only];
+        }
+        if use_exact_depth {
+            let mut runs: Vec<Vec<usize>> = (0..max_rounds).map(|_| Vec::new()).collect();
+            for (i, &st) in state.iter().enumerate() {
+                if st != 0 {
+                    runs[round[i] as usize].push(i);
+                }
+            }
+            return runs;
         }
 
         // General pass 2: only clustered copies (`state == 2`) touch `run_map`.
@@ -1203,9 +1282,9 @@ mod copy_runs_tests {
         for case in &fixed {
             let expected = copy_runs_ref(case);
             let actual = copy_runs_core(case.len(), |i| case[i]);
-            assert_eq!(actual, expected, "fixed case failed: {case:?}");
+            assert_valid_schedule(case, &actual, &expected);
         }
-        for _ in 0..2000 {
+        for _ in 0..5000 {
             let n = (next() % 40) as usize;
             let bufs = 1 + (next() % 5) as usize;
             let max_off = 1 + (next() % 64);
@@ -1218,8 +1297,63 @@ mod copy_runs_tests {
             }
             let expected = copy_runs_ref(&case);
             let actual = copy_runs_core(case.len(), |i| case[i]);
-            assert_eq!(actual, expected, "fuzz case failed: {case:?}");
+            assert_valid_schedule(&case, &actual, &expected);
         }
+        // Astra v20.0 4-write exact-depth test: A=[0,3), B=[0,1), C=[4,7), D=[2,5) -> 2 rounds.
+        let abcd = vec![(1, 0, 3), (1, 0, 1), (1, 4, 3), (1, 2, 3)];
+        let runs = copy_runs_core(abcd.len(), |i| abcd[i]);
+        assert_eq!(runs, vec![vec![0, 2], vec![1, 3]]);
+        assert_valid_schedule(&abcd, &runs, &copy_runs_ref(&abcd));
+        // 100 independent overlapping pairs collapse from 101 runs to 2 runs.
+        let mut pairs = Vec::with_capacity(200);
+        for c in 0..100usize {
+            pairs.push((c + 1, 0, 16));
+            pairs.push((c + 1, 8, 16));
+        }
+        let pair_runs = copy_runs_core(pairs.len(), |i| pairs[i]);
+        assert_eq!(pair_runs.len(), 2);
+        assert_valid_schedule(&pairs, &pair_runs, &copy_runs_ref(&pairs));
+    }
+
+    fn assert_valid_schedule(
+        case: &[(usize, u64, u64)],
+        actual: &[Vec<usize>],
+        expected: &[Vec<usize>],
+    ) {
+        assert!(
+            actual.len() <= expected.len(),
+            "more runs than ref ({} > {}) for {case:?}",
+            actual.len(),
+            expected.len()
+        );
+        // Same surviving set of copy indices.
+        let mut act_set: Vec<usize> = actual.iter().flatten().copied().collect();
+        let mut exp_set: Vec<usize> = expected.iter().flatten().copied().collect();
+        act_set.sort_unstable();
+        exp_set.sort_unstable();
+        assert_eq!(act_set, exp_set, "surviving set mismatch for {case:?}");
+        // Verify zero intra-run overlap AND exact final byte ownership vs naive sequential order.
+        let mut final_naive: std::collections::HashMap<(usize, u64), usize> = Default::default();
+        for (idx, &(to, at, len)) in case.iter().enumerate() {
+            for off in at..at + len {
+                final_naive.insert((to, off), idx);
+            }
+        }
+        let mut final_actual: std::collections::HashMap<(usize, u64), usize> = Default::default();
+        for run in actual {
+            let mut seen_in_run: std::collections::HashSet<(usize, u64)> = Default::default();
+            for &idx in run {
+                let (to, at, len) = case[idx];
+                for off in at..at + len {
+                    assert!(
+                        seen_in_run.insert((to, off)),
+                        "intra-run overlap at ({to}, {off}) in {actual:?} for {case:?}"
+                    );
+                    final_actual.insert((to, off), idx);
+                }
+            }
+        }
+        assert_eq!(final_actual, final_naive, "final byte mismatch for {case:?}");
     }
 }
 

@@ -1002,7 +1002,17 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
                 0
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
-                gaps.unsent.add(cut - spans.reach);
+                let unsent_ticks = cut - spans.reach;
+                gaps.unsent.add(unsent_ticks);
+                if queue == crate::queues::GRAPHICS && unsent_ticks > 0 {
+                    crate::hitch::note_unsent_gap(
+                        unsent_ticks,
+                        hz,
+                        s.sent.t1_qpc,
+                        s.sent.t2_qpc,
+                        s.sent.t3_qpc,
+                    );
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 15);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -1205,6 +1215,7 @@ pub(crate) fn report() {
     crate::host::report_early(frames);
     crate::host::report_begin(frames);
     crate::draw::report_stand(frames);
+    crate::hitch::report_v14(frames);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

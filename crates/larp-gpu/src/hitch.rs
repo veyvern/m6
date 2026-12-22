@@ -322,6 +322,102 @@ pub(crate) fn log_gap(
     );
 }
 
+// ----- Astra v14.0 causal telemetry (zero hot allocs, LARP_CARD_TIMES) -----
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static UNSENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static UNSENT_US: AtomicU64 = AtomicU64::new(0);
+static UNSENT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static UNSENT_UP_US: AtomicU64 = AtomicU64::new(0);
+static UNSENT_PREP_US: AtomicU64 = AtomicU64::new(0);
+
+static RELAY_FB_CALLS: AtomicU64 = AtomicU64::new(0);
+static RELAY_FB_NS: AtomicU64 = AtomicU64::new(0);
+
+static UNMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_QUEUE_NS: AtomicU64 = AtomicU64::new(0);
+static UNMAP_SCANNED: AtomicU64 = AtomicU64::new(0);
+static UNMAP_MATCHED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_relay_fallback(ns: u64) {
+    RELAY_FB_CALLS.fetch_add(1, Ordering::Relaxed);
+    RELAY_FB_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_unmap(total_ns: u64, queue_ns: u64, scanned: u64, matched: u64) {
+    UNMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    UNMAP_TOTAL_NS.fetch_add(total_ns, Ordering::Relaxed);
+    UNMAP_QUEUE_NS.fetch_add(queue_ns, Ordering::Relaxed);
+    UNMAP_SCANNED.fetch_add(scanned, Ordering::Relaxed);
+    UNMAP_MATCHED.fetch_add(matched, Ordering::Relaxed);
+}
+
+/// Splits each positive GRAPHICS unsent stretch into upstream (`T0 -> T1`) vs
+/// prepare (`T1 -> T3`/`T2`).
+pub(crate) fn note_unsent_gap(unsent_ticks: u64, hz: u64, t1_qpc: u64, t2_qpc: u64, t3_qpc: u64) {
+    if hz == 0 || unsent_ticks == 0 {
+        return;
+    }
+    let unsent_us = ((unsent_ticks as u128 * 1_000_000) / hz as u128) as u64;
+    UNSENT_COUNT.fetch_add(1, Ordering::Relaxed);
+    UNSENT_US.fetch_add(unsent_us, Ordering::Relaxed);
+    UNSENT_MAX_US.fetch_max(unsent_us, Ordering::Relaxed);
+
+    let qhz = qpc_hz();
+    let end_qpc = if t3_qpc >= t1_qpc && t3_qpc != 0 { t3_qpc } else { t2_qpc };
+    let prep_us = if qhz > 0 && t1_qpc != 0 && end_qpc > t1_qpc {
+        (((end_qpc - t1_qpc) as u128 * 1_000_000) / qhz as u128) as u64
+    } else {
+        0
+    }
+    .min(unsent_us);
+    UNSENT_PREP_US.fetch_add(prep_us, Ordering::Relaxed);
+    UNSENT_UP_US.fetch_add(unsent_us.saturating_sub(prep_us), Ordering::Relaxed);
+}
+
+pub(crate) fn report_v14(frames: f64) {
+    let uc = UNSENT_COUNT.swap(0, Ordering::Relaxed);
+    let uus = UNSENT_US.swap(0, Ordering::Relaxed);
+    let umax = UNSENT_MAX_US.swap(0, Ordering::Relaxed);
+    let uup = UNSENT_UP_US.swap(0, Ordering::Relaxed);
+    let uprep = UNSENT_PREP_US.swap(0, Ordering::Relaxed);
+
+    let fb_c = RELAY_FB_CALLS.swap(0, Ordering::Relaxed);
+    let fb_ns = RELAY_FB_NS.swap(0, Ordering::Relaxed);
+
+    let um_c = UNMAP_CALLS.swap(0, Ordering::Relaxed);
+    let um_tot = UNMAP_TOTAL_NS.swap(0, Ordering::Relaxed);
+    let um_q = UNMAP_QUEUE_NS.swap(0, Ordering::Relaxed);
+    let um_scan = UNMAP_SCANNED.swap(0, Ordering::Relaxed);
+    let um_match = UNMAP_MATCHED.swap(0, Ordering::Relaxed);
+
+    if uc == 0 && fb_c == 0 && um_c == 0 {
+        return;
+    }
+    tracing::info!(
+        "v14 causal (LARP_CARD_TIMES), per frame over {frames:.0} frames: \
+         unsent {:.2}/f ({:.2} ms, max {:.2} ms; up {:.2} ms, prep {:.2} ms) | \
+         relay_fb {} ({:.3} ms/f) | \
+         unmap {:.1}/f (tot {:.3} ms, q {:.3} ms, scan {:.1}/call, match {})",
+        uc as f64 / frames,
+        uus as f64 / 1000.0 / frames,
+        umax as f64 / 1000.0,
+        uup as f64 / 1000.0 / frames,
+        uprep as f64 / 1000.0 / frames,
+        fb_c,
+        fb_ns as f64 / 1e6 / frames,
+        um_c as f64 / frames,
+        um_tot as f64 / 1e6 / frames,
+        um_q as f64 / 1e6 / frames,
+        if um_c > 0 { um_scan as f64 / um_c as f64 } else { 0.0 },
+        um_match,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

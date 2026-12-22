@@ -2636,6 +2636,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     if len == 0 {
         return 0;
     }
+    let t_total = crate::cardzones::times().then(std::time::Instant::now);
     add(why, 1);
     let end = start.saturating_add(len);
     // The staged views' entries of every view written of the range end,
@@ -2661,11 +2662,17 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 unbind.push((handle, hosted));
             }
         }
+        let mut scanned = 0u64;
+        let mut matched = 0u64;
+        let mut q_ns = 0u64;
         with_queue(|q| {
+            let t_q = t_total.map(|_| std::time::Instant::now());
+            scanned = q.uploads.len() as u64;
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+                matched += 1;
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
@@ -2678,7 +2685,13 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
+            if let Some(tq) = t_q {
+                q_ns = tq.elapsed().as_nanos() as u64;
+            }
         });
+        if let Some(tt) = t_total {
+            crate::hitch::note_unmap(tt.elapsed().as_nanos() as u64, q_ns, scanned, matched);
+        }
         gone.len() as u64
     })
 }

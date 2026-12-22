@@ -4111,6 +4111,8 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// Bounded per-CB action/PSO/barrier attribution (`M6_CB_ATTR=1`, empty when off).
+    cb_attr: Mutex<crate::cbattr::ListAttr>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -8850,6 +8852,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                cb_attr: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 card_budget_primed: std::sync::atomic::AtomicBool::new(false),
@@ -12951,6 +12954,9 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                if queue == crate::queues::GRAPHICS {
+                    crate::cbattr::on_submit_graphics(runs);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -13702,6 +13708,9 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if crate::cbattr::enabled() {
+            self.cb_attr.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -14345,6 +14354,35 @@ impl HostList {
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+    }
+
+    pub(crate) fn note_cb_bind(&self, p: &crate::pipeline::host::HostPipeline, pso_raw: usize, tier1: bool) {
+        if crate::cbattr::enabled() {
+            let tag = crate::cbattr::pipeline_tag(p);
+            self.cb_attr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(pso_raw, tier1, tag, &p.name);
+        }
+    }
+
+    pub(crate) fn note_cb_action(&self, kind: crate::cbattr::Action) {
+        if crate::cbattr::enabled() {
+            self.cb_attr.lock().unwrap_or_else(|e| e.into_inner()).action(kind);
+        }
+    }
+
+    pub(crate) fn note_cb_barrier(&self, kind: crate::cbattr::BarrierKind, count: u32) {
+        if crate::cbattr::enabled() && count > 0 {
+            self.cb_attr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .barrier(kind, count);
+        }
+    }
+
+    pub(crate) fn snapshot_cb_attr(&self) -> crate::cbattr::ListAttr {
+        self.cb_attr.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -21315,6 +21353,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
+            cb_attr: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             card_budget_primed: std::sync::atomic::AtomicBool::new(false),

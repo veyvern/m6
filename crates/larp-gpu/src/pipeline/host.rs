@@ -978,6 +978,7 @@ impl HostPipeline {
                     },
                 )
                 .ok()?;
+                crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
                 super::tier1::record_created(tidx);
                 tracing::info!(shader = stages[0].0.hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
                 let ud = &bound[0].translated().host.user_data;
@@ -1120,6 +1121,7 @@ impl HostPipeline {
                     },
                 )
                 .ok()?;
+                crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
                 super::tier1::record_created(tidx);
                 tracing::info!(shader = stages[stage_idx].0.hash, stage = stage_idx, cbvs = ?cbvs, "tier1 mode-b: mesh PSO created");
                 let ud = &bound[stage_idx].translated().host.user_data;
@@ -1319,6 +1321,7 @@ impl HostPipeline {
                 },
             )
             .ok()?;
+            crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
             super::tier1::record_created(tidx);
             tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
             let ud = &bound[1].translated().host.user_data;

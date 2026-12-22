@@ -1329,6 +1329,7 @@ pub(crate) fn wait_buffers(
         return;
     }
     list.noted_barrier();
+    list.note_cb_barrier(crate::cbattr::BarrierKind::OursWait, buffers.len() as u32);
     #[cfg(feature = "diagnostics")]
     {
         list.note_op(|| format!("wait (ours, {}): {} buffer barriers", wait.name(), buffers.len()));
@@ -1439,6 +1440,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
+            list.note_cb_barrier(crate::cbattr::BarrierKind::TitleGlobal, read.kept.len() as u32);
+            list.note_cb_barrier(crate::cbattr::BarrierKind::TitleTex, read.textures.len() as u32);
+            list.note_cb_barrier(crate::cbattr::BarrierKind::WidenedIndirect, read.widened);
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if list.compute {
@@ -1488,6 +1492,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
+    list.note_cb_barrier(crate::cbattr::BarrierKind::SyncWait, 1);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     let global = if list.compute { sanitize_compute_global(&FULL) } else { FULL };

@@ -3649,6 +3649,7 @@ impl State {
             list.keep(active_pso);
             list.keep(active_root);
         }
+        list.note_cb_bind(p, active_pso.as_raw() as usize, active_t1.is_some());
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
         let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
@@ -4631,6 +4632,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        list.note_cb_action(crate::cbattr::Action::Dispatch);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -5444,6 +5446,7 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    list.note_cb_action(crate::cbattr::Action::DispatchMesh);
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7118,6 +7121,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.note_cb_action(crate::cbattr::Action::Draw);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7418,6 +7422,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.note_cb_action(crate::cbattr::Action::DrawIndexed);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7659,6 +7664,12 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        list.note_cb_action(match kind {
+            DRAW => crate::cbattr::Action::IndirectDraw,
+            INDEXED => crate::cbattr::Action::IndirectIndexed,
+            MESH => crate::cbattr::Action::IndirectMesh,
+            _ => crate::cbattr::Action::IndirectDispatch,
+        });
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

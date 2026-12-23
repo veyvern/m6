@@ -153,11 +153,27 @@ impl Staging {
                 .arenas
                 .iter()
                 .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
-                return Err(want(false));
-            };
-            self.arenas[i].as_mut().unwrap().used = 0;
-            self.current = Some(i);
+            if let Some(i) = free {
+                self.arenas[i].as_mut().unwrap().used = 0;
+                self.current = Some(i);
+            } else {
+                // Recycle the tightest unused tail of a busy arena (LarpCity 5256100).
+                // Never rewinds `used`; preserves `waiting`, `sent_in`, and `pin()`.
+                let tail = self
+                    .arenas
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| {
+                        let rem = ARENA.checked_sub(a.as_ref()?.used)?;
+                        (rem >= piece).then_some((rem, i))
+                    })
+                    .min_by_key(|&(rem, _)| rem)
+                    .map(|(_, i)| i);
+                let Some(i) = tail else {
+                    return Err(want(false));
+                };
+                self.current = Some(i);
+            }
         }
         Ok(self.cut_current(piece))
     }

@@ -19,11 +19,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+const BLOCKINFO_BLOCK: u64 = 0;
 const MODULE_BLOCK: u64 = 8;
 const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
 
 #[derive(Clone, Debug)]
@@ -194,25 +196,92 @@ impl BitWriter {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AbbrevOp {
+    Lit(u64),
+    Fixed(u32),
+    Vbr(u32),
+    Array,
+    Char6,
+    Blob,
+}
+
+fn decode_char6(c: u64) -> u64 {
+    match c {
+        0..=25 => b'a' as u64 + c,
+        26..=51 => b'A' as u64 + (c - 26),
+        52..=61 => b'0' as u64 + (c - 52),
+        62 => b'.' as u64,
+        63 => b'_' as u64,
+        _ => b'?' as u64,
+    }
+}
+
+/// Decodes LLVM 3.7 bitcode including `BLOCKINFO`, `DEFINE_ABBREV`, and
+/// abbreviated records (`FIXED`, `VBR`, `ARRAY`, `CHAR6`, `BLOB`), expanding
+/// every record into unabbreviated `Item::Rec` so `encode_bitcode` can emit
+/// clean, validator-accepted bitcode with `abbrev_len = 2`.
 fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
     let mut r = BitReader::new(bc)?;
-    let mut stack = vec![2u32];
+    struct Frame {
+        bid: Option<u64>,
+        abbrev_len: u32,
+        abbrevs: Vec<Vec<AbbrevOp>>,
+    }
+    let mut stack = vec![Frame { bid: None, abbrev_len: 2, abbrevs: Vec::new() }];
+    let mut blockinfo = HashMap::<u64, Vec<Vec<AbbrevOp>>>::new();
+    let mut bi_cur_bid: Option<u64> = None;
     let mut items = Vec::with_capacity(bc.len() / 6);
+
     while r.bit_pos < r.bit_end && !stack.is_empty() {
-        let ab = r.read(*stack.last()?)?;
+        let ab_len = stack.last()?.abbrev_len;
+        let cur_bid = stack.last()?.bid;
+        let ab = r.read(ab_len)?;
         match ab {
             0 => {
                 r.align32();
-                stack.pop();
-                items.push(Item::End);
+                let popped = stack.pop()?;
+                if popped.bid != Some(BLOCKINFO_BLOCK) {
+                    items.push(Item::End);
+                }
             }
             1 => {
                 let bid = r.vbr(8)?;
                 let nab = r.vbr(4)? as u32;
                 r.align32();
                 let _blen = r.read(32)?;
-                stack.push(nab);
-                items.push(Item::Enter { bid, abbrev: nab });
+                let inherited = blockinfo.get(&bid).cloned().unwrap_or_default();
+                stack.push(Frame { bid: Some(bid), abbrev_len: nab, abbrevs: inherited });
+                if bid == BLOCKINFO_BLOCK {
+                    bi_cur_bid = None;
+                } else {
+                    items.push(Item::Enter { bid, abbrev: 2 });
+                }
+            }
+            2 => {
+                let nops = r.vbr(5)? as usize;
+                let mut def = Vec::with_capacity(nops);
+                for _ in 0..nops {
+                    if r.read(1)? != 0 {
+                        def.push(AbbrevOp::Lit(r.vbr(8)?));
+                    } else {
+                        match r.read(3)? {
+                            1 => def.push(AbbrevOp::Fixed(r.vbr(5)? as u32)),
+                            2 => def.push(AbbrevOp::Vbr(r.vbr(5)? as u32)),
+                            3 => def.push(AbbrevOp::Array),
+                            4 => def.push(AbbrevOp::Char6),
+                            5 => def.push(AbbrevOp::Blob),
+                            _ => return None,
+                        }
+                    }
+                }
+                if cur_bid == Some(BLOCKINFO_BLOCK) {
+                    if let Some(target_bid) = bi_cur_bid {
+                        blockinfo.entry(target_bid).or_default().push(def);
+                    }
+                } else {
+                    stack.last_mut()?.abbrevs.push(def);
+                }
             }
             3 => {
                 let code = r.vbr(6)?;
@@ -221,9 +290,64 @@ fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
                 for _ in 0..nops {
                     ops.push(r.vbr(6)?);
                 }
-                items.push(Item::Rec { code, ops });
+                if cur_bid == Some(BLOCKINFO_BLOCK) {
+                    if code == 1 {
+                        bi_cur_bid = ops.first().copied();
+                    }
+                } else {
+                    items.push(Item::Rec { code, ops });
+                }
             }
-            _ => return None,
+            id => {
+                let idx = (id as usize).checked_sub(4)?;
+                let def = stack.last()?.abbrevs.get(idx)?.clone();
+                let mut vals = Vec::<u64>::with_capacity(def.len());
+                let mut i = 0usize;
+                while i < def.len() {
+                    match def[i] {
+                        AbbrevOp::Lit(v) => vals.push(v),
+                        AbbrevOp::Fixed(w) => vals.push(r.read(w)?),
+                        AbbrevOp::Vbr(w) => vals.push(r.vbr(w)?),
+                        AbbrevOp::Char6 => vals.push(decode_char6(r.read(6)?)),
+                        AbbrevOp::Array => {
+                            let elem = *def.get(i + 1)?;
+                            let alen = r.vbr(6)? as usize;
+                            vals.reserve(alen);
+                            for _ in 0..alen {
+                                match elem {
+                                    AbbrevOp::Fixed(w) => vals.push(r.read(w)?),
+                                    AbbrevOp::Vbr(w) => vals.push(r.vbr(w)?),
+                                    AbbrevOp::Char6 => vals.push(decode_char6(r.read(6)?)),
+                                    _ => return None,
+                                }
+                            }
+                            i += 1;
+                        }
+                        AbbrevOp::Blob => {
+                            let blen = r.vbr(6)? as usize;
+                            r.align32();
+                            vals.reserve(blen);
+                            for _ in 0..blen {
+                                vals.push(r.read(8)?);
+                            }
+                            r.align32();
+                        }
+                    }
+                    i += 1;
+                }
+                if vals.is_empty() {
+                    return None;
+                }
+                let code = vals[0];
+                let ops = vals[1..].to_vec();
+                if cur_bid == Some(BLOCKINFO_BLOCK) {
+                    if code == 1 {
+                        bi_cur_bid = ops.first().copied();
+                    }
+                } else {
+                    items.push(Item::Rec { code, ops });
+                }
+            }
         }
     }
     Some(items)
@@ -474,7 +598,7 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
                             names.insert(ops[0] as usize, ops[1..].iter().map(|&c| c as u8 as char).collect());
                         }
                     }
-                    CONSTANTS_BLOCK => {
+                    CONSTANTS_BLOCK if !in_block.contains(&FUNCTION_BLOCK) => {
                         if *code == 1 {
                             cur_const_ty = *ops.first().ok_or("const ty")?;
                         } else {
@@ -539,68 +663,100 @@ pub(crate) fn specialize_mode_b_auto(container: &[u8]) -> Result<(Vec<u8>, Rewri
     let mut ssa = HashMap::<usize, S>::new();
     let mut use_cnt = HashMap::<usize, usize>::new();
     let mut vid = old_base;
+    let mut nested_bid: Option<u64> = None;
+    let mut fn_const_ty = 0u64;
     for it in &items[fn_start + 1..fn_end] {
-        let Item::Rec { code, ops } = it else { continue };
-        let produces = match *code {
-            1 | 10 | 11 | 44 => false,
-            34 => {
-                let fvid = vid.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
-                if fvid >= n_globals && fvid < n_globals + n_funcs { !func_is_void[fvid - n_globals] } else { true }
+        match it {
+            Item::Enter { bid, .. } => {
+                nested_bid = Some(*bid);
+                continue;
             }
-            _ => true,
-        };
-        let cur = vid;
-        if produces {
-            vid += 1;
-        }
-        let mut note = |rel: u64| {
-            if let Some(u) = cur.checked_sub(rel as usize) {
-                *use_cnt.entry(u).or_default() += 1;
+            Item::End => {
+                nested_bid = None;
+                continue;
             }
-        };
-        match *code {
-            2 | 28 => {
-                note(ops[0]);
-                note(ops[1]);
-            }
-            3 | 20 | 26 => note(ops[0]),
-            29 => {
-                note(ops[0]);
-                note(ops[1]);
-                note(ops[2]);
-            }
-            34 => {
-                for &o in &ops[4..] {
-                    note(o);
+            Item::Rec { code, ops } => {
+                if nested_bid == Some(CONSTANTS_BLOCK) {
+                    if *code == 1 {
+                        fn_const_ty = *ops.first().ok_or("fn const ty")?;
+                    } else {
+                        let is_int = types.get(fn_const_ty as usize).is_some_and(|(tc, _)| *tc == 7);
+                        if *code == 2 && is_int {
+                            const_i32.insert(vid, 0);
+                        } else if *code == 4 && is_int && !ops.is_empty() {
+                            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+                        } else if *code == 7 {
+                            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+                        }
+                        vid += 1;
+                    }
+                    continue;
                 }
-            }
-            _ => {}
-        }
-        if !produces {
-            continue;
-        }
-        let node = match *code {
-            34 => {
-                let fvid = cur.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
-                let mut args = Vec::with_capacity(ops.len().saturating_sub(4));
-                for &rel in &ops[4..] {
-                    args.push(cur.checked_sub(rel as usize).ok_or("ca")?);
+                if nested_bid.is_some() {
+                    continue;
                 }
-                S::Call { fvid, args }
+                let produces = match *code {
+                    1 | 10 | 11 | 44 => false,
+                    34 => {
+                        let fvid = vid.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
+                        if fvid >= n_globals && fvid < n_globals + n_funcs { !func_is_void[fvid - n_globals] } else { true }
+                    }
+                    _ => true,
+                };
+                let cur = vid;
+                if produces {
+                    vid += 1;
+                }
+                let mut note = |rel: u64| {
+                    if let Some(u) = cur.checked_sub(rel as usize) {
+                        *use_cnt.entry(u).or_default() += 1;
+                    }
+                };
+                match *code {
+                    2 | 28 => {
+                        note(ops[0]);
+                        note(ops[1]);
+                    }
+                    3 | 20 | 26 => note(ops[0]),
+                    29 => {
+                        note(ops[0]);
+                        note(ops[1]);
+                        note(ops[2]);
+                    }
+                    34 => {
+                        for &o in &ops[4..] {
+                            note(o);
+                        }
+                    }
+                    _ => {}
+                }
+                if !produces {
+                    continue;
+                }
+                let node = match *code {
+                    34 => {
+                        let fvid = cur.checked_sub(*ops.get(3).ok_or("c3")? as usize).ok_or("cf")?;
+                        let mut args = Vec::with_capacity(ops.len().saturating_sub(4));
+                        for &rel in &ops[4..] {
+                            args.push(cur.checked_sub(rel as usize).ok_or("ca")?);
+                        }
+                        S::Call { fvid, args }
+                    }
+                    2 => S::Bin {
+                        op: ops[2],
+                        a: cur.checked_sub(ops[0] as usize).ok_or("ba")?,
+                        b: cur.checked_sub(ops[1] as usize).ok_or("bb")?,
+                    },
+                    26 => S::Extract { agg: cur.checked_sub(ops[0] as usize).ok_or("ea")?, idx: ops[1] },
+                    29 => S::Select {
+                        t: cur.checked_sub(ops[0] as usize).ok_or("st")?,
+                        f: cur.checked_sub(ops[1] as usize).ok_or("sf")?,
+                    },
+                    _ => S::Other,
+                };
+                ssa.insert(cur, node);
             }
-            2 => S::Bin {
-                op: ops[2],
-                a: cur.checked_sub(ops[0] as usize).ok_or("ba")?,
-                b: cur.checked_sub(ops[1] as usize).ok_or("bb")?,
-            },
-            26 => S::Extract { agg: cur.checked_sub(ops[0] as usize).ok_or("ea")?, idx: ops[1] },
-            29 => S::Select {
-                t: cur.checked_sub(ops[0] as usize).ok_or("st")?,
-                f: cur.checked_sub(ops[1] as usize).ok_or("sf")?,
-            },
-            _ => S::Other,
-        };
-        ssa.insert(cur, node);
+        }
     }
 
     let (mut raw_b0, mut b0_h) = (None, None);
@@ -854,7 +1010,7 @@ pub(crate) fn specialize_mode_b(
                 let ended = in_block.pop().ok_or("block stack underflow")?;
                 if ended == TYPE_BLOCK {
                     type_block_end_idx = Some(idx);
-                } else if ended == CONSTANTS_BLOCK {
+                } else if ended == CONSTANTS_BLOCK && !in_block.contains(&FUNCTION_BLOCK) {
                     const_block_end_idx = Some(idx);
                 } else if ended == FUNCTION_BLOCK
                     && let Some(start) = fn_enter_idx.take()
@@ -912,7 +1068,7 @@ pub(crate) fn specialize_mode_b(
                             names.insert(vid, s);
                         }
                     }
-                    CONSTANTS_BLOCK => {
+                    CONSTANTS_BLOCK if !in_block.contains(&FUNCTION_BLOCK) => {
                         if *code == 1 {
                             cur_const_ty = *ops.first().ok_or("const set_type empty")?;
                         } else {
@@ -930,21 +1086,30 @@ pub(crate) fn specialize_mode_b(
     let ud_arr_tid = ud_array_ty_id.ok_or("no UserData struct")?;
     let ud_struct_tid = ud_struct_ty_id.ok_or("no UserData struct tid")?;
     let ud_arr_item_idx = type_item_idx[ud_arr_tid];
-    let old_ud_dwords = match &items[ud_arr_item_idx] {
-        Item::Rec { code: 11, ops } => *ops.first().ok_or("ud array empty")? as u32,
+    let (ud_arr_count, ud_arr_elem_ty) = match &items[ud_arr_item_idx] {
+        Item::Rec { code: 11, ops } if ops.len() >= 2 => (ops[0] as u32, ops[1]),
         _ => return Err("ud field not array"),
     };
+    let ud_is_vec4 = ud_arr_elem_ty != i32_ty
+        && types
+            .get(ud_arr_elem_ty as usize)
+            .is_some_and(|(tc, tops)| *tc == 12 && tops.len() >= 2 && tops[0] == 4 && tops[1] == i32_ty);
+    if ud_arr_elem_ty != i32_ty && !ud_is_vec4 {
+        return Err("ud array elem not i32 or <4 x i32>");
+    }
+    let old_ud_dwords = if ud_is_vec4 { ud_arr_count * 4 } else { ud_arr_count };
     if !old_ud_dwords.is_multiple_of(4) {
         return Err("ud_dwords not multiple of 4");
     }
     let new_ud_dwords = old_ud_dwords + 4;
+    let new_arr_count = if ud_is_vec4 { ud_arr_count + 1 } else { new_ud_dwords };
     let new_row = old_ud_dwords / 4;
     let old_ud_bytes = old_ud_dwords * 4;
     let new_ud_bytes = new_ud_dwords * 4;
 
-    // Guard: if another constant, global, or non-UserData type shares `[old_ud_dwords x i32]`,
-    // mutating `ud_arr_tid` in-place would corrupt its type. Reuse an existing
-    // `[new_ud_dwords x i32]` defined before `UserData` if present, else skip safely.
+    // Guard: if another constant, global, or non-UserData type shares the UserData array type,
+    // mutating `ud_arr_tid` in-place would corrupt its type. Reuse an existing extended array
+    // type defined before `UserData` if present, else skip safely.
     let ud_arr_shared = consts.iter().any(|(ty, _, _)| *ty == ud_arr_tid as u64)
         || global_ty_ids.contains(&(ud_arr_tid as u64))
         || types.iter().enumerate().any(|(tid, (code, ops))| {
@@ -961,7 +1126,7 @@ pub(crate) fn specialize_mode_b(
         });
     let reuse_new_arr_tid = if ud_arr_shared {
         let found = types[..ud_struct_tid].iter().position(|(code, ops)| {
-            *code == 11 && ops.len() == 2 && ops[0] == u64::from(new_ud_dwords) && ops[1] == i32_ty
+            *code == 11 && ops.len() == 2 && ops[0] == u64::from(new_arr_count) && ops[1] == ud_arr_elem_ty
         });
         if found.is_none() {
             return Err("shared UserData array type");
@@ -1046,34 +1211,82 @@ pub(crate) fn specialize_mode_b(
         val_id: Option<usize>, // Some(old_vid) if this record produces a value
     }
     let mut fn_recs = Vec::<FnRec>::new();
+    let mut fn_local_const_recs = Vec::<(u64, Vec<u64>)>::new();
+    let mut fn_local_consts_meta = Vec::<(u64, u64, Vec<u64>)>::new();
+    let mut fn_local_const_count = 0usize;
+    let mut fn_md_attach_recs = Vec::<(u64, Vec<u64>)>::new();
     let mut vid = old_base;
+    let mut nested_bid: Option<u64> = None;
+    let mut fn_const_ty = 0u64;
 
     for it in &items[fn_start + 1..fn_end] {
-        let Item::Rec { code, ops } = it else {
-            return Err("non-rec inside FUNCTION_BLOCK");
-        };
-        let produces = match *code {
-            1 | 10 | 11 | 44 => false, // DECLAREBLOCKS, RET, BR, STORE
-            34 => {
-                // CALL: ops = [paramattr, cc, fn_ty, rel_fn, rel_args...]
-                let fvid = vid.checked_sub(*ops.get(3).ok_or("call ops<4")? as usize).ok_or("call rel_fn underflow")?;
-                if fvid >= n_globals && fvid < n_globals + n_funcs {
-                    !func_is_void[fvid - n_globals]
-                } else {
-                    true
+        match it {
+            Item::Enter { bid, .. } => {
+                if nested_bid.is_some() {
+                    return Err("doubly nested block inside FUNCTION_BLOCK");
+                }
+                if *bid != CONSTANTS_BLOCK && *bid != METADATA_ATTACHMENT_BLOCK {
+                    return Err("unsupported nested block inside FUNCTION_BLOCK");
+                }
+                if *bid == CONSTANTS_BLOCK && fn_recs.len() > 1 {
+                    return Err("late CONSTANTS_BLOCK inside FUNCTION_BLOCK");
+                }
+                nested_bid = Some(*bid);
+            }
+            Item::End => {
+                if nested_bid.take().is_none() {
+                    return Err("unexpected End inside FUNCTION_BLOCK");
                 }
             }
-            _ => true,
-        };
-        let val_id = if produces {
-            let v = vid;
-            vid += 1;
-            Some(v)
-        } else {
-            None
-        };
-        fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id });
+            Item::Rec { code, ops } => {
+                if nested_bid == Some(CONSTANTS_BLOCK) {
+                    fn_local_const_recs.push((*code, ops.clone()));
+                    if *code == 1 {
+                        fn_const_ty = *ops.first().ok_or("fn const ty")?;
+                    } else {
+                        fn_local_consts_meta.push((fn_const_ty, *code, ops.clone()));
+                        let is_int = types.get(fn_const_ty as usize).is_some_and(|(tc, _)| *tc == 7);
+                        if *code == 2 && is_int {
+                            const_i32.insert(vid, 0);
+                        } else if *code == 4 && is_int && !ops.is_empty() {
+                            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+                        } else if *code == 7 {
+                            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+                        }
+                        vid += 1;
+                        fn_local_const_count += 1;
+                    }
+                    continue;
+                }
+                if nested_bid == Some(METADATA_ATTACHMENT_BLOCK) {
+                    fn_md_attach_recs.push((*code, ops.clone()));
+                    continue;
+                }
+                let produces = match *code {
+                    1 | 10 | 11 | 44 => false, // DECLAREBLOCKS, RET, BR, STORE
+                    34 => {
+                        // CALL: ops = [paramattr, cc, fn_ty, rel_fn, rel_args...]
+                        let fvid = vid.checked_sub(*ops.get(3).ok_or("call ops<4")? as usize).ok_or("call rel_fn underflow")?;
+                        if fvid >= n_globals && fvid < n_globals + n_funcs {
+                            !func_is_void[fvid - n_globals]
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                };
+                let val_id = if produces {
+                    let v = vid;
+                    vid += 1;
+                    Some(v)
+                } else {
+                    None
+                };
+                fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id });
+            }
+        }
     }
+    let old_fn_inst_base = old_base + fn_local_const_count;
 
     // Build quick SSA map over decoded function records.
     #[derive(Clone, Debug)]
@@ -1313,7 +1526,7 @@ pub(crate) fn specialize_mode_b(
     for (ri, r) in fn_recs.iter().enumerate() {
         let cur_v = r.val_id.unwrap_or_else(|| {
             // Void instruction uses the next value ID as its relative base.
-            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_fn_inst_base, |p| p + 1)
         });
         let check = |used: usize, other: &mut HashSet<usize>| {
             if candidate_loads.contains(&used) && !r.val_id.is_some_and(|v| replace_ext.contains_key(&v)) {
@@ -1744,7 +1957,7 @@ pub(crate) fn specialize_mode_b(
         let mut load_exts = HashMap::<usize, Vec<(usize, u32)>>::new();
         for (ri, r) in fn_recs.iter().enumerate() {
             let cur_v = r.val_id.unwrap_or_else(|| {
-                fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+                fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_fn_inst_base, |p| p + 1)
             });
             if r.code == 26
                 && let Some(ev) = r.val_id
@@ -1941,7 +2154,7 @@ pub(crate) fn specialize_mode_b(
             let mut fuse_exts = HashMap::<usize, Vec<usize>>::new();
             for (ri, r) in fn_recs.iter().enumerate() {
                 let cur_v = r.val_id.unwrap_or_else(|| {
-                    fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+                    fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_fn_inst_base, |p| p + 1)
                 });
                 if r.code == 26
                     && let Some(ev) = r.val_id
@@ -2033,7 +2246,7 @@ pub(crate) fn specialize_mode_b(
                     38 | 44 | 46 => false, // ATOMICRMW, STORE, CMPXCHG
                     34 => {
                         let cur_v = r.val_id.unwrap_or_else(|| {
-                            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_base, |p| p + 1)
+                            fn_recs[..ri].iter().rev().find_map(|p| p.val_id).map_or(old_fn_inst_base, |p| p + 1)
                         });
                         let Some(fvid) = r.ops.get(3).and_then(|&rel| cur_v.checked_sub(rel as usize)) else {
                             return false;
@@ -2135,7 +2348,7 @@ pub(crate) fn specialize_mode_b(
             ops[1] = new_tid as u64;
         }
     } else if let Item::Rec { ops, .. } = &mut items[ud_arr_item_idx] {
-        ops[0] = u64::from(new_ud_dwords);
+        ops[0] = u64::from(new_arr_count);
     }
     let mut added_types = Vec::<Item>::new();
     let mut cbv_ptr_tids = Vec::<u64>::with_capacity(cbv_plans.len());
@@ -2165,24 +2378,47 @@ pub(crate) fn specialize_mode_b(
 
     // 4. Append constants to CONSTANTS_BLOCK: `new_ud_bytes`, `new_row`, updated
     // `ResourceProperties{13, new_ud_bytes}` for `b0`, plus optional Tier-1 Root CBV constants.
-    let c_op59 = const_i32
-        .iter()
-        .find_map(|(&v, &val)| {
-            (val == 59
-                && v >= n_globals + n_funcs
-                && consts.get(v - (n_globals + n_funcs)).is_some_and(|(ty, _, _)| *ty == i32_ty))
-            .then_some(v)
-        })
-        .ok_or("no c_op59")?;
-    let b0_props_ci = b0_props_v.checked_sub(n_globals + n_funcs).ok_or("b0_props not const")?;
-    let (props_ty, _, props_ops) = consts.get(b0_props_ci).ok_or("b0_props oob")?;
+    let get_const_meta = |v: usize| -> Option<&(u64, u64, Vec<u64>)> {
+        let ci = v.checked_sub(n_globals + n_funcs)?;
+        if ci < consts.len() {
+            consts.get(ci)
+        } else {
+            fn_local_consts_meta.get(ci - consts.len())
+        }
+    };
+    let mut added_consts = Vec::<Item>::new();
+    let mut next_const_vid = old_base;
+    let c_op59 = match const_i32.iter().find_map(|(&v, &val)| {
+        (val == 59
+            && v >= n_globals + n_funcs
+            && v < old_base
+            && consts.get(v - (n_globals + n_funcs)).is_some_and(|(ty, _, _)| *ty == i32_ty))
+        .then_some(v)
+    }) {
+        Some(v) => v,
+        None => {
+            let v = next_const_vid;
+            next_const_vid += 1;
+            added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
+            added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(59)] });
+            v
+        }
+    };
+    let (props_ty, _, props_ops) = get_const_meta(b0_props_v).ok_or("b0_props oob")?;
     if props_ops.len() != 2 {
         return Err("b0_props not 2-field agg");
     }
-    let c_props_kind = props_ops[0];
     let props_ty = *props_ty;
-    let mut added_consts = Vec::<Item>::new();
-    let mut next_const_vid = old_base;
+    let c_props_kind = if (props_ops[0] as usize) < old_base {
+        props_ops[0]
+    } else {
+        let (kty, kcode, kops) = get_const_meta(props_ops[0] as usize).ok_or("props_kind oob")?;
+        let v = next_const_vid;
+        next_const_vid += 1;
+        added_consts.push(Item::Rec { code: 1, ops: vec![*kty] });
+        added_consts.push(Item::Rec { code: *kcode, ops: kops.clone() });
+        v as u64
+    };
     let c_new_ud_bytes = next_const_vid;
     next_const_vid += 1;
     let c_new_row = next_const_vid;
@@ -2216,10 +2452,29 @@ pub(crate) fn specialize_mode_b(
     let mut cbv_consts_list = Vec::<CbvOneConsts>::with_capacity(cbv_plans.len());
     if !cbv_plans.is_empty() {
         let rb_vid = raw_b0_resbind_vid.ok_or("no rb_vid")?;
-        let (rb_ty, _, rb_ops) = consts.get(rb_vid - (n_globals + n_funcs)).ok_or("rb oob")?;
+        let (rb_ty, _, rb_ops) = get_const_meta(rb_vid).ok_or("rb oob")?;
         let rb_ty = *rb_ty;
-        let c_class2 = rb_ops[3];
-        let c_i1_false = raw_b0_i1_false.ok_or("no i1_false")?;
+        let c_class2 = if (rb_ops[3] as usize) < old_base {
+            rb_ops[3]
+        } else {
+            let (cty, ccode, cops) = get_const_meta(rb_ops[3] as usize).ok_or("class2 oob")?;
+            let v = next_const_vid;
+            next_const_vid += 1;
+            added_consts.push(Item::Rec { code: 1, ops: vec![*cty] });
+            added_consts.push(Item::Rec { code: *ccode, ops: cops.clone() });
+            v as u64
+        };
+        let raw_i1_false = raw_b0_i1_false.ok_or("no i1_false")?;
+        let c_i1_false = if raw_i1_false < old_base {
+            raw_i1_false
+        } else {
+            let (fty, fcode, fops) = get_const_meta(raw_i1_false).ok_or("i1_false oob")?;
+            let v = next_const_vid;
+            next_const_vid += 1;
+            added_consts.push(Item::Rec { code: 1, ops: vec![*fty] });
+            added_consts.push(Item::Rec { code: *fcode, ops: fops.clone() });
+            v
+        };
 
         added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
         let mut push_i32 = |val: i64| -> usize {
@@ -2420,11 +2675,14 @@ pub(crate) fn specialize_mode_b(
         }
     }
     // Pass 1: compute old_vid -> new_vid map.
-    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_base + fn_recs.len() + 128);
+    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_fn_inst_base + fn_recs.len() + 128);
     for v in 0..old_base {
         old_to_new.insert(v, v);
     }
-    let mut new_vid = old_base + const_delta;
+    for v in old_base..old_fn_inst_base {
+        old_to_new.insert(v, v + const_delta);
+    }
+    let mut new_vid = old_fn_inst_base + const_delta;
     let mut t1_row_vid = 0usize;
     let mut t1_w_vids = [0usize; 4];
     let mut cbv_shift_vids = [0usize; MAX_CBV_PROMOS];
@@ -2509,9 +2767,10 @@ pub(crate) fn specialize_mode_b(
     }
 
     // Pass 2: emit rewritten FUNCTION_BLOCK records with updated relative value IDs.
-    let mut new_fn_items = Vec::<Item>::with_capacity(fn_recs.len() + 32);
-    let mut cur_old_v = old_base;
-    let mut cur_new_v = old_base + const_delta;
+    let mut new_fn_items = Vec::<Item>::with_capacity(fn_recs.len() + fn_local_const_recs.len() + fn_md_attach_recs.len() + 40);
+    let mut cur_old_v = old_fn_inst_base;
+    let mut cur_new_v = old_fn_inst_base + const_delta;
+    let mut old_inst_to_new = Vec::<Option<usize>>::with_capacity(fn_recs.len());
     let emit_cbv_row = |ci: usize,
                         row: u32,
                         plan: &CbvPlan,
@@ -2582,6 +2841,9 @@ pub(crate) fn specialize_mode_b(
         if let Some(ov) = r.val_id
             && delete_vids.contains(&ov)
         {
+            if r.code != 1 {
+                old_inst_to_new.push(None);
+            }
             continue;
         }
         let remap = |rel: u64| -> Option<u64> {
@@ -2663,6 +2925,25 @@ pub(crate) fn specialize_mode_b(
             }
             _ => return Err("unknown fn opcode"),
         }
+        if r.code == 1 {
+            new_fn_items.push(Item::Rec { code: r.code, ops });
+            if !fn_local_const_recs.is_empty() {
+                new_fn_items.push(Item::Enter { bid: CONSTANTS_BLOCK, abbrev: 2 });
+                for (ccode, cops) in &fn_local_const_recs {
+                    let mut remapped = cops.clone();
+                    if *ccode == 7 {
+                        for o in &mut remapped {
+                            *o = *old_to_new.get(&(*o as usize)).ok_or("remap fn local agg const")? as u64;
+                        }
+                    }
+                    new_fn_items.push(Item::Rec { code: *ccode, ops: remapped });
+                }
+                new_fn_items.push(Item::End);
+            }
+            continue;
+        }
+        let fn_header_len = 1 + if fn_local_const_recs.is_empty() { 0 } else { fn_local_const_recs.len() + 2 };
+        old_inst_to_new.push(Some(new_fn_items.len() - fn_header_len));
         new_fn_items.push(Item::Rec { code: r.code, ops });
         if r.val_id.is_some() {
             cur_new_v += 1;
@@ -2745,6 +3026,22 @@ pub(crate) fn specialize_mode_b(
                 }
             }
         }
+    }
+
+    if !fn_md_attach_recs.is_empty() {
+        new_fn_items.push(Item::Enter { bid: METADATA_ATTACHMENT_BLOCK, abbrev: 2 });
+        for (mcode, mops) in &fn_md_attach_recs {
+            if *mcode == 11 && !mops.is_empty() {
+                if let Some(Some(new_idx)) = old_inst_to_new.get(mops[0] as usize).copied() {
+                    let mut rops = mops.clone();
+                    rops[0] = new_idx as u64;
+                    new_fn_items.push(Item::Rec { code: *mcode, ops: rops });
+                }
+            } else {
+                new_fn_items.push(Item::Rec { code: *mcode, ops: mops.clone() });
+            }
+        }
+        new_fn_items.push(Item::End);
     }
 
     // Splice edits into `items` in descending index order so indices stay valid:
@@ -2889,7 +3186,7 @@ pub(crate) fn relocate_mesh_vertex_exports(
                             names.insert(vid, s);
                         }
                     }
-                    CONSTANTS_BLOCK => {
+                    CONSTANTS_BLOCK if !in_block.contains(&FUNCTION_BLOCK) => {
                         if *code == 1 {
                             cur_const_ty = *ops.first().ok_or("const set_type empty")?;
                         } else {
@@ -3915,5 +4212,46 @@ mod tests {
                 "6b57e37f must not be relocated"
             );
         }
+    }
+
+    #[test]
+    fn mode_b_auto_validates_installed_dxc_replacements() {
+        let rep_dir = std::path::Path::new(
+            r"<M6_TEST_SHADER_REPLACE>",
+        );
+        if !rep_dir.exists() {
+            return;
+        }
+        let targets = [
+            "34fb51b8a0312e82.compute.dxil",
+            "2dc364df5d3278b8.compute.dxil",
+            "2561af9577c47289.compute.dxil",
+            "6318f669e4f17d65.pixel.dxil",
+            "64ea0f3428db6a24.pixel.dxil",
+            "6539386abadf88c7.pixel.dxil",
+            "43e24028d4a1faef.pixel.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
+            "d9fcb8a4425fc59b.pixel.dxil",
+        ];
+        let mut ok = 0usize;
+        for name in targets {
+            let p = rep_dir.join(name);
+            if !p.exists() {
+                continue;
+            }
+            let orig = std::fs::read(&p).unwrap();
+            match specialize_mode_b_auto(&orig) {
+                Ok((mut rewritten, rep)) => {
+                    validate_dxil_in_place(&mut rewritten)
+                        .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+                    eprintln!("DXC-REPL {name}: OK {:?}", rep);
+                    ok += 1;
+                }
+                Err(reason) => {
+                    eprintln!("DXC-REPL {name}: skipped ({reason})");
+                }
+            }
+        }
+        assert!(ok >= 6, "expected >= 6 installed DXC replacements to specialize & validate, got {ok}");
     }
 }

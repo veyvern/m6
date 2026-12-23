@@ -3762,32 +3762,37 @@ impl State {
                 }
             }
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
+                let base_len = dwords as usize;
+                let total_len = base_len + if tier1_words.is_some() { 4 } else { 0 };
+                let mut stack_buf = [0u32; 64];
+                let mut heap_buf = Vec::new();
+                let values: &mut [u32] = if total_len <= stack_buf.len() {
+                    &mut stack_buf[..total_len]
+                } else {
+                    heap_buf = std::mem::take(&mut self.scratch.values);
+                    heap_buf.clear();
+                    heap_buf.resize(total_len, 0);
+                    &mut heap_buf[..total_len]
+                };
                 for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                    let idx = u.index as usize;
+                    values[idx] = match u.root {
+                        RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
+                            let roots = if compute { &self.compute } else { &self.graphics };
+                            view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                                self.memo.find(a, 1, Asker::ViewBias)
+                            })
+                        }
+                        RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
+                        RootType::Table => match made.iter().find(|m| m.0 == u.slot) {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        },
+                        _ => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
                 if let Some((w, cbv_binds)) = tier1_words {
-                    values.extend_from_slice(&w);
+                    values[base_len..base_len + 4].copy_from_slice(&w);
                     for cbv_bind in cbv_binds.into_iter().flatten() {
                         let (cbv_param, cbv_va) = cbv_bind;
                         // SAFETY: open list with Tier-1 root signature; `cbv_va` is 256-byte aligned
@@ -3796,103 +3801,88 @@ impl State {
                     }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
+                unsafe { self.sent.constants(list, compute, param, values) };
+                if !heap_buf.is_empty() {
+                    self.scratch.values = heap_buf;
+                }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    if srv && slot == larp_shader::emit::SLOT_MEMORY {
-                        // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
-                        }
-                        continue;
-                    }
-                    if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
-                        // Ours: the host top level of the structure view the shader's
-                        // query traces (`crate::rt`).
-                        let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
-                        let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
-                        };
-                        // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
-                        arrays[k as usize] = Some(array);
-                        // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_TABLES {
-                        // Ours: the stage's table lists, a one-view table of
-                        // the scratch chunk that holds them.
-                        if let Some(handle) = list_view {
-                            // SAFETY: an open list; the slot is in the bound
-                            // view heap and the list holds the chunk.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
-                        }
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
-                        }
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_SHIFTS {
-                        // Ours, not the title's: the bytes each raw buffer
-                        // view of the bound view heap begins before the
-                        // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
-                        }
-                        continue;
-                    }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
-                        }
-                        continue;
+            // Pre-classified root CBVs (no special slots).
+            for &(slot, param) in &stage.root_cbvs {
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    continue;
+                };
+                // A constant buffer view inside a block the list handed
+                // out: the block's bytes (on 256 bytes of it only).
+                let block = self
+                    .upload_view(list, address)
+                    .map(|(_, _, gpu, _)| gpu)
+                    .filter(|gpu| gpu % 256 == 0);
+                let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    continue;
+                };
+                // SAFETY: an open list; the address is in live memory.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+            }
+            // Pre-classified special root SRVs (direct Option checks, zero per-draw branch cascade).
+            if let Some(param) = stage.slot_memory_param
+                && let Some(m) = &memory
+            {
+                // SAFETY: an open list; the directory lives as long as the process and the list holds it.
+                unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
+            }
+            if !stage.rtas_srvs.is_empty() {
+                for &(slot, param) in &stage.rtas_srvs {
+                    let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
+                    let title = plan.structure_user[k as usize]
+                        .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                    let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                        return false;
                     };
-                    if srv {
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::clear();
-                        // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
-                        continue;
-                    }
-                    // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    arrays[k as usize] = Some(array);
+                    // SAFETY: an open list; the structure lives while the list holds it.
+                    unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                 }
+            }
+            if let Some(param) = stage.slot_tables_param
+                && let Some(handle) = list_view
+            {
+                // SAFETY: an open list; the slot is in the bound view heap and the list holds the chunk.
+                unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+            }
+            if let Some(param) = stage.slot_strides_param {
+                match self.heap_buffers(list) {
+                    // SAFETY: an open list; the table lives as long as the heap the list holds.
+                    Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                    None => once!("view heap: a shader picks buffers from one that is not set"),
+                }
+            }
+            if let Some(param) = stage.slot_shifts_param {
+                match self.view_shifts(list) {
+                    // SAFETY: an open list; the list holds the table.
+                    Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                    None => once!("view heap: a shader reads buffers through one that is not set"),
+                }
+            }
+            for &(slot, param, biased) in &stage.title_root_srvs {
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        return false;
+                    }
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::clear();
+                let gpu = self.root_srv(list, address, size, biased);
+                if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                    return false;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -5728,7 +5718,7 @@ impl State {
                 let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, &mut built);
                 self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
                 stood?;
             }
@@ -6030,16 +6020,12 @@ impl State {
         heap: &crate::descriptor::Heap,
         heap_key: usize,
         staged_here: bool,
-        (table, first, described): (u64, u32, Described),
+        (table, first, described, writes): (u64, u32, Described, u64),
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
-        let writes = match described {
-            Described::Persistent(i) => tablefill::writes(i),
-            _ => 0,
-        };
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()

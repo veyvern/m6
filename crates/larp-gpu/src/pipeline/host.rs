@@ -417,6 +417,13 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    /// Pre-classified `root_srvs` (Sprint 23A: removes 6-branch special-slot cascade per draw).
+    pub(crate) slot_memory_param: Option<u32>,
+    pub(crate) slot_tables_param: Option<u32>,
+    pub(crate) slot_strides_param: Option<u32>,
+    pub(crate) slot_shifts_param: Option<u32>,
+    pub(crate) rtas_srvs: Vec<(u8, u32)>,
+    pub(crate) title_root_srvs: Vec<(u8, u32, bool)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -750,6 +757,12 @@ impl HostPipeline {
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
+                slot_memory_param: None,
+                slot_tables_param: None,
+                slot_strides_param: None,
+                slot_shifts_param: None,
+                rtas_srvs: Vec::new(),
+                title_root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -855,6 +868,21 @@ impl HostPipeline {
                         },
                         ShaderVisibility: visibility,
                     });
+                }
+            }
+            for &(slot, param) in &stage.root_srvs {
+                if slot == larp_shader::emit::SLOT_MEMORY {
+                    stage.slot_memory_param = Some(param);
+                } else if larp_shader::emit::sites::is_rtas_slot(slot) {
+                    stage.rtas_srvs.push((slot, param));
+                } else if slot == larp_shader::emit::SLOT_TABLES {
+                    stage.slot_tables_param = Some(param);
+                } else if slot == larp_shader::emit::SLOT_STRIDES {
+                    stage.slot_strides_param = Some(param);
+                } else if slot == larp_shader::emit::SLOT_SHIFTS {
+                    stage.slot_shifts_param = Some(param);
+                } else {
+                    stage.title_root_srvs.push((slot, param, stage.plan.biased(slot)));
                 }
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));

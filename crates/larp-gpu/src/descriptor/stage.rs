@@ -797,6 +797,8 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// Cached `super::host::is_texture_view(&view)` computed once at creation.
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1301,6 +1303,14 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => &live_ref(*k).view,
             Shows::Framed(f) => &live_ref(*f).view,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(_) => false,
         }
     }
 
@@ -1823,6 +1833,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
@@ -1832,6 +1843,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         met: AtomicBool::new(false),
         resolved,
         texture,
+        is_texture,
         used: AtomicU64::new(0),
     }))
 }
@@ -2622,6 +2634,7 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
     }

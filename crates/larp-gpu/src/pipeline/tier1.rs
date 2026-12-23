@@ -462,6 +462,38 @@ pub(crate) fn cached_create_pso(
     Ok(pso)
 }
 
+static FWD_FINAL_OWN: AtomicU64 = AtomicU64::new(0);
+static FB_DIRTY_CBV: AtomicU64 = AtomicU64::new(0);
+static FB_GUARD: AtomicU64 = AtomicU64::new(0);
+static FB_OOB: AtomicU64 = AtomicU64::new(0);
+static FB_CBV_UNRES: AtomicU64 = AtomicU64::new(0);
+static FB_NO_SLOT: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub(crate) fn record_fwd_final_own() {
+    FWD_FINAL_OWN.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn record_fb_dirty_cbv() {
+    FB_DIRTY_CBV.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn record_fb_guard() {
+    FB_GUARD.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn record_fb_oob() {
+    FB_OOB.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn record_fb_cbv_unres() {
+    FB_CBV_UNRES.fetch_add(1, Relaxed);
+}
+#[inline(always)]
+pub(crate) fn record_fb_no_slot() {
+    FB_NO_SLOT.fetch_add(1, Relaxed);
+}
+
 #[inline(always)]
 pub(crate) fn record_used(target_idx: usize) {
     USED[target_idx].fetch_add(1, Relaxed);
@@ -489,6 +521,12 @@ pub(crate) fn report(frames: f64) {
         total_fb += fb;
         active.push((&hash[..8], u, fb));
     }
+    let fwd_own = FWD_FINAL_OWN.swap(0, Relaxed);
+    let fb_dirty_cbv = FB_DIRTY_CBV.swap(0, Relaxed);
+    let fb_guard = FB_GUARD.swap(0, Relaxed);
+    let fb_oob = FB_OOB.swap(0, Relaxed);
+    let fb_cbv = FB_CBV_UNRES.swap(0, Relaxed);
+    let fb_noslot = FB_NO_SLOT.swap(0, Relaxed);
     if !active.is_empty() {
         active.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         let top: Vec<String> = active
@@ -504,13 +542,19 @@ pub(crate) fn report(frames: f64) {
             .map(|(h, u, fb)| format!("{h}({u}/{fb})"))
             .collect();
         tracing::info!(
-            "tier1 mode-b active (LARP_CARD_TIMES, psos={}, hit={}, miss={}, shaders={}, used={}, fb={}): {}{}",
+            "tier1 mode-b active (LARP_CARD_TIMES, psos={}, hit={}, miss={}, shaders={}, used={}, fb={}, fwd_own={}, why=[dirty_cbv={},guard={},oob={},cbv={},noslot={}]): {}{}",
             MADE_PSOS.load(Relaxed),
             CACHE_HITS.load(Relaxed),
             CACHE_MISSES.load(Relaxed),
             active.len(),
             total_used,
             total_fb,
+            fwd_own,
+            fb_dirty_cbv,
+            fb_guard,
+            fb_oob,
+            fb_cbv,
+            fb_noslot,
             top.join("; "),
             if fb_top.is_empty() { String::new() } else { format!(" | top_fb: {}", fb_top.join("; ")) },
         );

@@ -5746,7 +5746,7 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             viewed.clear();
-            if !built.bytes.is_empty() {
+            if !built.bytes.is_empty() && (table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0)) {
                 let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
                 for &k in &built.bytes {
                     let in_slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -5760,65 +5760,6 @@ impl State {
                 }
             }
             let clean = twins.is_empty() && viewed.is_empty() && reach as usize <= len;
-            if clean && let Some(t1) = tier1_req {
-                if t1.user_table_slot == Some(slot) {
-                    let e = t1.entries;
-                    let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
-                        built.words.get(entry).is_some_and(|&w| {
-                            let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
-                            shift <= max_bias
-                        })
-                    });
-                    if guards_ok
-                        && let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
-                            built.words.get(e[0]),
-                            built.words.get(e[1]),
-                            built.words.get(e[2]),
-                            built.words.get(e[3]),
-                        )
-                    {
-                        t1_forwarded = Some([w0, w1, w2, w3]);
-                    }
-                }
-                for (ci, &(_, entry, span_bytes, cbv_param)) in t1.cbvs.iter().enumerate() {
-                    if ci < 2 && t1.cbv_table_slots[ci] == Some(slot) {
-                        let exact_bytes = span_bytes.saturating_sub(240);
-                        let resolved = (|| {
-                            let &w = built.words.get(entry)?;
-                            if (w as i32) < 0 {
-                                let (va, heap_len) = crate::heapfeed::card_gpu_va_len()?;
-                                let bias = u64::from(w.wrapping_shl(4));
-                                let addr = va.checked_add(bias)?;
-                                let aligned_bias = bias & !0xFF;
-                                let aligned_addr = addr & !0xFF;
-                                let row_shift = ((addr & 0xFF) >> 4) as u32;
-                                if aligned_bias.checked_add(u64::from(span_bytes))? > heap_len {
-                                    return None;
-                                }
-                                Some((cbv_param, aligned_addr, row_shift))
-                            } else {
-                                let &(_, va, room) = built.cbv_vas.iter().find(|&&(s, _, _)| usize::from(s) == entry)?;
-                                if va == 0 || !va.is_multiple_of(256) || room < exact_bytes {
-                                    return None;
-                                }
-                                Some((cbv_param, va, 0))
-                            }
-                        })();
-                        if resolved.is_some() {
-                            t1_cbv_binds[ci] = resolved;
-                        } else {
-                            once!(
-                                cbv_ud = t1.cbvs[ci].0,
-                                entry,
-                                word = format_args!("{:#x}", built.words.get(entry).copied().unwrap_or(0)),
-                                span_bytes,
-                                cbv_vas = built.cbv_vas.len(),
-                                "tier1 mode-b cbv: fallback (slot not in heapfeed or Constants::At)"
-                            );
-                        }
-                    }
-                }
-            }
             if clean {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5865,6 +5806,86 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
+            // Sprint 22B (Astra v22.0 Rank 1): forward Tier-1 descriptor words from the exact
+            // finalized table the GPU receives (`Source::Table` or `Source::Own` when `cbvs` is empty).
+            if let Some(t1) = tier1_req
+                && let Some(placed) = starts.last()
+            {
+                if t1.user_table_slot == Some(slot) {
+                    if clean || t1.cbvs.is_empty() {
+                        let final_words: &[u32] = match placed.source {
+                            Source::Table(at) => &self.built_ref(compute, at).words,
+                            Source::Own(start) => &words[start..start + placed.len],
+                        };
+                        let e = t1.entries;
+                        let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
+                            final_words.get(entry).is_some_and(|&w| {
+                                let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
+                                shift <= max_bias
+                            })
+                        });
+                        if !guards_ok {
+                            crate::pipeline::tier1::record_fb_guard();
+                        } else if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
+                            final_words.get(e[0]),
+                            final_words.get(e[1]),
+                            final_words.get(e[2]),
+                            final_words.get(e[3]),
+                        ) {
+                            if !clean {
+                                crate::pipeline::tier1::record_fwd_final_own();
+                            }
+                            t1_forwarded = Some([w0, w1, w2, w3]);
+                        } else {
+                            crate::pipeline::tier1::record_fb_oob();
+                        }
+                    } else {
+                        crate::pipeline::tier1::record_fb_dirty_cbv();
+                    }
+                }
+                if clean {
+                    let built = self.built_ref(compute, at);
+                    for (ci, &(_, entry, span_bytes, cbv_param)) in t1.cbvs.iter().enumerate() {
+                        if ci < 2 && t1.cbv_table_slots[ci] == Some(slot) {
+                            let exact_bytes = span_bytes.saturating_sub(240);
+                            let resolved = (|| {
+                                let &w = built.words.get(entry)?;
+                                if (w as i32) < 0 {
+                                    let (va, heap_len) = crate::heapfeed::card_gpu_va_len()?;
+                                    let bias = u64::from(w.wrapping_shl(4));
+                                    let addr = va.checked_add(bias)?;
+                                    let aligned_bias = bias & !0xFF;
+                                    let aligned_addr = addr & !0xFF;
+                                    let row_shift = ((addr & 0xFF) >> 4) as u32;
+                                    if aligned_bias.checked_add(u64::from(span_bytes))? > heap_len {
+                                        return None;
+                                    }
+                                    Some((cbv_param, aligned_addr, row_shift))
+                                } else {
+                                    let &(_, va, room) = built.cbv_vas.iter().find(|&&(s, _, _)| usize::from(s) == entry)?;
+                                    if va == 0 || !va.is_multiple_of(256) || room < exact_bytes {
+                                        return None;
+                                    }
+                                    Some((cbv_param, va, 0))
+                                }
+                            })();
+                            if resolved.is_some() {
+                                t1_cbv_binds[ci] = resolved;
+                            } else {
+                                crate::pipeline::tier1::record_fb_cbv_unres();
+                                once!(
+                                    cbv_ud = t1.cbvs[ci].0,
+                                    entry,
+                                    word = format_args!("{:#x}", built.words.get(entry).copied().unwrap_or(0)),
+                                    span_bytes,
+                                    cbv_vas = built.cbv_vas.len(),
+                                    "tier1 mode-b cbv: fallback (slot not in heapfeed or Constants::At)"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
             #[cfg(feature = "diagnostics")]
@@ -5884,20 +5905,25 @@ impl State {
                 }
             }
         }
-        if let Some(t1) = tier1_req
-            && let Some([w0, w1, w2, w3]) = t1_forwarded
-            && (0..t1.cbvs.len()).all(|ci| ci < 2 && t1_cbv_binds[ci].is_some())
-        {
-            let lane3 = match t1.cbvs.len() {
-                0 => w3,
-                1 => t1_cbv_binds[0].unwrap().2,
-                _ => (t1_cbv_binds[0].unwrap().2 & 0xF) | ((t1_cbv_binds[1].unwrap().2 & 0xF) << 4),
-            };
-            let args = [
-                t1_cbv_binds[0].map(|(p, a, _)| (p, a)),
-                t1_cbv_binds[1].map(|(p, a, _)| (p, a)),
-            ];
-            *tier1_words = Some(([w0, w1, w2, lane3], args));
+        if let Some(t1) = tier1_req {
+            if let Some([w0, w1, w2, w3]) = t1_forwarded
+                && (0..t1.cbvs.len()).all(|ci| ci < 2 && t1_cbv_binds[ci].is_some())
+            {
+                let lane3 = match t1.cbvs.len() {
+                    0 => w3,
+                    1 => t1_cbv_binds[0].unwrap().2,
+                    _ => (t1_cbv_binds[0].unwrap().2 & 0xF) | ((t1_cbv_binds[1].unwrap().2 & 0xF) << 4),
+                };
+                let args = [
+                    t1_cbv_binds[0].map(|(p, a, _)| (p, a)),
+                    t1_cbv_binds[1].map(|(p, a, _)| (p, a)),
+                ];
+                *tier1_words = Some(([w0, w1, w2, lane3], args));
+            } else if t1_forwarded.is_none()
+                && !starts.iter().any(|p| t1.user_table_slot == Some(p.slot))
+            {
+                crate::pipeline::tier1::record_fb_no_slot();
+            }
         }
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
@@ -6723,7 +6749,7 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())

@@ -368,7 +368,8 @@ pub(crate) fn note_unsent_gap(unsent_ticks: u64, hz: u64, t1_qpc: u64, t2_qpc: u
     UNSENT_MAX_US.fetch_max(unsent_us, Ordering::Relaxed);
 
     let qhz = qpc_hz();
-    let end_qpc = if t3_qpc >= t1_qpc && t3_qpc != 0 { t3_qpc } else { t2_qpc };
+    // Unsent GPU gap ends at T2 (pre-ECL); T3 includes ExecuteCommandLists after the gap.
+    let end_qpc = if t2_qpc >= t1_qpc && t2_qpc != 0 { t2_qpc } else { t3_qpc };
     let prep_us = if qhz > 0 && t1_qpc != 0 && end_qpc > t1_qpc {
         (((end_qpc - t1_qpc) as u128 * 1_000_000) / qhz as u128) as u64
     } else {

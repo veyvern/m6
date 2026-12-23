@@ -522,6 +522,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per-list cache of host indirect command signatures (`(kind, stride)` ->
+    /// `ID3D12CommandSignature`) so `execute_indirect` borrows by reference
+    /// without per-draw TLS borrows or cross-core COM `AddRef`/`Release`.
+    signatures: Vec<((u32, u32), ID3D12CommandSignature)>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2932,6 +2936,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            signatures: _,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -7888,8 +7893,8 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+        let Some(signature_idx) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| self.signature_idx(kind, stride))
             .flatten()
         else {
             why("no host signature");
@@ -7910,8 +7915,8 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+            .and_then(|b| self.signature_idx(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig)));
+        let (owned_bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -7929,14 +7934,14 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let (owned_bounded, at) = if parts.is_some() {
+                let Some((buf, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                (Some(buf), at)
             } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                (None, offset)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -7944,8 +7949,9 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
+                let bounded_ref = owned_bounded.as_ref().unwrap_or(&args.buffer);
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -7956,8 +7962,9 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (owned_bounded, at)
         };
+        let bounded: &ID3D12Resource = owned_bounded.as_ref().unwrap_or(&args.buffer);
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED, false),
             MESH => self.prepare_with(list, p, false, true),
@@ -7998,19 +8005,21 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            if let Some(((param, dword), part_sig_idx)) = parts {
+                let signature = &self.signatures[part_sig_idx].1;
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                self.sent.forget(true, param);
             } else {
+                let signature = &self.signatures[signature_idx].1;
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -8035,6 +8044,18 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Returns the index into `self.signatures` for `(kind, stride)`,
+    /// populating from the shared [`host_signature_made`] cache on first use.
+    fn signature_idx(&mut self, kind: u32, stride: u32) -> Option<usize> {
+        if let Some(i) = self.signatures.iter().position(|(k, _)| *k == (kind, stride)) {
+            return Some(i);
+        }
+        let signature = host_signature_made(kind, stride)?;
+        let i = self.signatures.len();
+        self.signatures.push(((kind, stride), signature));
+        Some(i)
     }
 }
 
@@ -8124,26 +8145,9 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
-/// The host command signature for one argument of `kind` with records
-/// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
-    // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
-    thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
-    }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
-}
-
-/// [`host_signature`], from the signatures every thread shares.
+/// Shared cache of host command signatures for one argument of `kind` with
+/// records `stride` bytes apart (no root arguments, so no root signature),
+/// made once.
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());

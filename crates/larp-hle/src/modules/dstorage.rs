@@ -1327,7 +1327,26 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// Minimum output buffer size for whole-buffer `libdeflate` fast path.
+/// Smaller streams stay on `zlib-rs` to avoid any fast-path overhead.
+const LIBDEFLATE_MIN_OUT: usize = 4096;
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if out.len() >= LIBDEFLATE_MIN_OUT && !source.is_empty() {
+        thread_local! {
+            static DECOMP: std::cell::RefCell<libdeflater::Decompressor> =
+                std::cell::RefCell::new(libdeflater::Decompressor::new());
+        }
+        if let Ok(written) = DECOMP.with_borrow_mut(|d| d.zlib_decompress(source, out)) {
+            return Ok(written);
+        }
+        // Fall back to `zlib-rs` on any error or non-standard stream (e.g. trailing bytes)
+        // so edge-case behavior and HRESULTs remain identical.
+    }
+    inflate_into_zlib_rs(source, out)
+}
+
+fn inflate_into_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2201,5 +2220,53 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn inflate_libdeflate_matches_zlib_rs_differentially() {
+        let mut comp = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        for &sz in &[0usize, 1, 17, 4095, 4096, 16384, 65536, 262144] {
+            let mut plain = vec![0u8; sz];
+            let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (sz as u64);
+            for (i, b) in plain.iter_mut().enumerate() {
+                if i % 64 < 40 {
+                    *b = (i % 7) as u8;
+                } else {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *b = x as u8;
+                }
+            }
+            let bound = comp.zlib_compress_bound(sz);
+            let mut zbuf = vec![0u8; bound];
+            let zlen = comp.zlib_compress(&plain, &mut zbuf).unwrap();
+            let zslice = &zbuf[..zlen];
+
+            // Exact-size output
+            let mut out_a = vec![0xAAu8; sz];
+            let mut out_b = vec![0xAAu8; sz];
+            assert_eq!(inflate_into(zslice, &mut out_a), Ok(sz));
+            assert_eq!(inflate_into_zlib_rs(zslice, &mut out_b), Ok(sz));
+            assert_eq!(out_a, plain);
+            assert_eq!(out_a, out_b);
+
+            // Oversized output (stream ends short of out)
+            let mut big_a = vec![0x55u8; sz + 128];
+            let mut big_b = vec![0x55u8; sz + 128];
+            assert_eq!(inflate_into(zslice, &mut big_a), Ok(sz));
+            assert_eq!(inflate_into_zlib_rs(zslice, &mut big_b), Ok(sz));
+            assert_eq!(&big_a[..sz], &big_b[..sz]);
+
+            // Truncated stream must fail identically
+            if zlen > 2 {
+                let mut t_a = vec![0u8; sz + 16];
+                let mut t_b = vec![0u8; sz + 16];
+                assert_eq!(
+                    inflate_into(&zslice[..zlen - 2], &mut t_a),
+                    inflate_into_zlib_rs(&zslice[..zlen - 2], &mut t_b)
+                );
+            }
+        }
     }
 }

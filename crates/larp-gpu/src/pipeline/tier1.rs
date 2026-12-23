@@ -135,7 +135,7 @@ pub(crate) const TARGET_HASHES: [&str; 100] = [
 const NUM_TARGETS: usize = TARGET_HASHES.len();
 
 /// Hard cap on unique Tier-1 PSO creations per run.
-pub(crate) const MAX_TIER1_PSOS: u64 = 128;
+pub(crate) const MAX_TIER1_PSOS: u64 = 192;
 
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -437,15 +437,23 @@ pub(crate) fn report(frames: f64) {
             .take(10)
             .map(|(h, u, fb)| format!("{h}({u}/{fb})"))
             .collect();
+        let mut fbs: Vec<(&str, u64, u64)> = active.iter().copied().filter(|&(_, _, fb)| fb > 0).collect();
+        fbs.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        let fb_top: Vec<String> = fbs
+            .iter()
+            .take(5)
+            .map(|(h, u, fb)| format!("{h}({u}/{fb})"))
+            .collect();
         tracing::info!(
-            "tier1 mode-b active (LARP_CARD_TIMES, psos={}, hit={}, miss={}, shaders={}, used={}, fb={}): {}",
+            "tier1 mode-b active (LARP_CARD_TIMES, psos={}, hit={}, miss={}, shaders={}, used={}, fb={}): {}{}",
             MADE_PSOS.load(Relaxed),
             CACHE_HITS.load(Relaxed),
             CACHE_MISSES.load(Relaxed),
             active.len(),
             total_used,
             total_fb,
-            top.join("; ")
+            top.join("; "),
+            if fb_top.is_empty() { String::new() } else { format!(" | top_fb: {}", fb_top.join("; ")) },
         );
     }
 }

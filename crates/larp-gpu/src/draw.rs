@@ -4704,12 +4704,7 @@ impl State {
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
         let t_ref = profile_phases.then(std::time::Instant::now);
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
-            }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+        list.refresh_heap_spans(&spans, frame);
         if let Some(t0) = t_ref {
             HEAP_PHASE_STATS[0].fetch_add(1, Ordering::Relaxed);
             HEAP_PHASE_STATS[1].fetch_add(watch_scan_ns, Ordering::Relaxed);

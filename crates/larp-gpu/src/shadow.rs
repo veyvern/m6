@@ -2073,6 +2073,16 @@ impl Shadow {
         self.owned
     }
 
+    /// The buffer object this copy belongs to, if any.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    /// Clamps a requested byte length at `address` to this copy's remaining span.
+    pub(crate) fn clamped_len(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the

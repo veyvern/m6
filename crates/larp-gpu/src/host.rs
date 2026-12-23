@@ -9245,7 +9245,13 @@ impl Host {
     }
 
     fn begin_async_copy_encode(&self, number: u64) -> PendingCopy {
-        self.finish_pending_early(false);
+        // Reap any already-completed early tickets non-blocking first; only drain
+        // down to at most 1 pending early ticket so detachment and `texture_send`
+        // can overlap its worker encoding + COPY publication.
+        self.try_finish_ready_early();
+        if EARLY_PENDING_COUNT.load(Ordering::Acquire) >= 2 {
+            self.finish_oldest_early(false);
+        }
         early_let_go();
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -9262,6 +9268,46 @@ impl Host {
             None
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        self.try_finish_ready_early();
+        if EARLY_PENDING_COUNT.load(Ordering::Acquire) == 1 {
+            if pieces.is_empty() && total < ASYNC_COPY_ENCODE_MIN {
+                // Keep the 1 pending early ticket overlapping `texture_send`;
+                // `finish_async_copy_encode` drains it before inline COPY or signal.
+                return PendingCopy::Inline { pieces, up, heap, owned };
+            }
+            if pieces.is_empty() && total >= ASYNC_COPY_ENCODE_MIN {
+                let first = EARLY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).front();
+                let (_, batch_bytes, _) = early_batch_meta(&up, &heap);
+                let can_overlap = first.is_some_and(|first| {
+                    available_physical_ram().is_some_and(|a| a >= EARLY_DEPTH2_MIN_RAM)
+                        && (first.copies as usize).saturating_add(total) <= EARLY_ASYNC_MAX_COPIES
+                        && first.bytes.checked_add(batch_bytes).is_some_and(|b| b <= EARLY_DEPTH2_MAX_BYTES)
+                });
+                if can_overlap && let Some(small) = self.copy_list_existing() {
+                    if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
+                        let job = CopyEncodeJob {
+                            kind: EncodeKind::Submission { number },
+                            pieces,
+                            up,
+                            heap,
+                            small,
+                            list7,
+                            publish_queue: None,
+                        };
+                        if copy_encoder().tx.send(job).is_ok() {
+                            return PendingCopy::Async { owned };
+                        }
+                        fail(format_args!("larp-copy-encode worker exited unexpectedly"));
+                    }
+                    // SAFETY: open copy list owned exclusively here.
+                    let _ = unsafe { small.1.Close() };
+                    keep_copy(number, small);
+                }
+            }
+            // Pieces (sparse/tile waits) or depth-2 guard fallback: drain before
+            // touching `copy_queue` or opening a fresh list.
+            self.finish_pending_early(false);
+        }
         if total >= ASYNC_COPY_ENCODE_MIN
             && let Some(small) = self.copy_list()
         {
@@ -9301,6 +9347,8 @@ impl Host {
         match pending {
             PendingCopy::Async { owned } => {
                 crate::submitzones::to(crate::submitzones::Place::CopySendRefs);
+                self.try_finish_ready_early();
+                self.finish_pending_early(false);
                 if EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
                     fail(format_args!("early copy FIFO not empty at finish_async_copy_encode"));
                 }
@@ -9346,6 +9394,8 @@ impl Host {
                 }
             }
             PendingCopy::Inline { pieces, up, heap, owned } => {
+                self.try_finish_ready_early();
+                self.finish_pending_early(false);
                 let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
                 if total > 0 {
                     if !pieces.is_empty() {
@@ -15235,6 +15285,61 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Batched refresh of the heap pass's published shadow spans under a single
+    /// `deferred` lock acquisition, preserving exact `Shadow::refresh`,
+    /// `HostList::hold_copy`, `HostList::note_open_use`, and `HostList::defer_refresh`
+    /// semantics.
+    pub(crate) fn refresh_heap_spans(
+        &self,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+        frame: u64,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        {
+            for (shadow, from, to) in spans {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                shadow.refresh(self, *from, to - from, Ask::sized(crate::askwhy::Who::HeapViews, to - from));
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut deferred = self.deferred();
+            for (shadow, from, to) in spans {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                let asked = to - from;
+                if shadow.only_held() {
+                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+                    if lately.load(Ordering::Relaxed) != copy {
+                        deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
+                        lately.store(copy, Ordering::Relaxed);
+                    }
+                    if let Some(object) = shadow.uploaded_object()
+                        && object.lock_open()
+                        && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+                    {
+                        deferred.open_uses.push(object.clone());
+                    }
+                } else {
+                    let len = shadow.clamped_len(*from, asked);
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, *from as usize, len as usize);
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Refresh(
+                            shadow.clone(),
+                            *from as usize,
+                            len as usize,
+                            Ask::sized(crate::askwhy::Who::HeapViews, asked),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.

@@ -1070,7 +1070,13 @@ impl HostPipeline {
                 if !super::tier1::enabled() || quad || stages.is_empty() || stages.len() > 2 {
                     return None;
                 }
-                let relocated_ms = super::tier1::relocated_mesh_dxil(&stages[0].0.hash, dxil(0));
+                let relocated_ms = super::tier1::relocated_mesh_dxil(&stages[0].0.hash, dxil(0))
+                    .or_else(|| {
+                        let ms_ud = &bound[0].translated().host.user_data;
+                        (!ms_ud.iter().any(|u| u.index == 0))
+                            .then(|| super::tier1::nv_dyn_b0_dxil(&stages[0].0.hash, dxil(0)))
+                            .flatten()
+                    });
                 let mut chosen = None;
                 let candidates: [(usize, D3D12_SHADER_VISIBILITY); 2] = [
                     (1, D3D12_SHADER_VISIBILITY_PIXEL),

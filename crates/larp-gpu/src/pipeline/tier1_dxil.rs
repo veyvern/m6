@@ -3884,6 +3884,446 @@ pub(crate) fn relocate_mesh_vertex_exports(
     ))
 }
 
+/// Rewrites immediate `cbufferLoadLegacy.i32(59, %b0_h, row)` (`row >= 2`) into
+/// dynamic `row + cbufferLoadLegacy.i32(59, %b0_h, 0).x` so NVIDIA's shader
+/// compiler cannot fold immediate root-constant rows into stale reads (P0
+/// foliage workaround, zero extra root DWORDs; caller proves `UserData[0] == 0`).
+pub(crate) fn apply_nv_dynamic_b0_rows(container: &[u8]) -> Result<(Vec<u8>, usize), &'static str> {
+    let (parts, dxil_hdr, bc) = extract_dxil_bitcode(container).ok_or("not DXBC/DXIL")?;
+    let mut items = decode_bitcode(&bc).ok_or("bitcode decode failed")?;
+
+    let mut in_block = Vec::<u64>::new();
+    let mut types = Vec::<(u64, Vec<u64>)>::new();
+    let mut i32_ty_id: Option<u64> = None;
+    let mut void_ty_id: Option<u64> = None;
+    let mut n_globals = 0usize;
+    let mut func_ty_ids = Vec::<u64>::new();
+    let mut names = HashMap::<usize, String>::new();
+    let mut consts = Vec::<(u64, u64, Vec<u64>)>::new();
+    let mut cur_const_ty = 0u64;
+    let mut const_block_end_idx = None;
+    let mut fn_block_range = None;
+    let mut fn_enter_idx = None;
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            Item::Enter { bid, .. } => {
+                in_block.push(*bid);
+                if *bid == FUNCTION_BLOCK {
+                    fn_enter_idx = Some(idx);
+                }
+            }
+            Item::End => {
+                let ended = in_block.pop().ok_or("block stack underflow")?;
+                if ended == CONSTANTS_BLOCK && !in_block.contains(&FUNCTION_BLOCK) {
+                    const_block_end_idx = Some(idx);
+                } else if ended == FUNCTION_BLOCK
+                    && let Some(start) = fn_enter_idx.take()
+                {
+                    fn_block_range = Some((start, idx));
+                }
+            }
+            Item::Rec { code, ops } => {
+                let b = *in_block.last().ok_or("rec outside block")?;
+                match b {
+                    MODULE_BLOCK => {
+                        if *code == 7 {
+                            n_globals += 1;
+                        } else if *code == 8 {
+                            func_ty_ids.push(*ops.first().ok_or("func rec empty")?);
+                        }
+                    }
+                    TYPE_BLOCK => {
+                        if *code != 1 && *code != 19 {
+                            let tid = types.len() as u64;
+                            if *code == 2 {
+                                void_ty_id = Some(tid);
+                            } else if *code == 7 && ops.first() == Some(&32) {
+                                i32_ty_id = Some(tid);
+                            }
+                            types.push((*code, ops.clone()));
+                        }
+                    }
+                    VALUE_SYMTAB_BLOCK => {
+                        if *code == 1 && !ops.is_empty() {
+                            names.insert(ops[0] as usize, ops[1..].iter().map(|&c| c as u8 as char).collect());
+                        }
+                    }
+                    CONSTANTS_BLOCK if !in_block.contains(&FUNCTION_BLOCK) => {
+                        if *code == 1 {
+                            cur_const_ty = *ops.first().ok_or("const ty")?;
+                        } else {
+                            consts.push((cur_const_ty, *code, ops.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let i32_ty = i32_ty_id.ok_or("no i32 type")?;
+    let void_ty = void_ty_id.ok_or("no void type")?;
+    let n_funcs = func_ty_ids.len();
+    let old_base = n_globals + n_funcs + consts.len();
+    let mut const_i32 = HashMap::<usize, u32>::new();
+    let mut const_agg = HashMap::<usize, Vec<usize>>::new();
+    for (ci, (ty, code, ops)) in consts.iter().enumerate() {
+        let vid = n_globals + n_funcs + ci;
+        let is_int = types.get(*ty as usize).is_some_and(|(tc, _)| *tc == 7);
+        if *code == 2 && is_int {
+            const_i32.insert(vid, 0);
+        } else if *code == 4 && is_int && !ops.is_empty() {
+            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+        } else if *code == 7 {
+            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+        }
+    }
+
+    let func_is_void: Vec<bool> = func_ty_ids
+        .iter()
+        .map(|&ftid| {
+            let Some((tc, tops)) = types.get(ftid as usize) else { return false };
+            let ret_ty = match *tc {
+                21 => tops.get(1).copied(),
+                8 => tops
+                    .first()
+                    .and_then(|&inner| types.get(inner as usize))
+                    .and_then(|(c, o)| (*c == 21).then(|| o.get(1).copied()).flatten()),
+                _ => None,
+            };
+            ret_ty == Some(void_ty)
+        })
+        .collect();
+
+    let (mut f_cbuf, mut f_bind, mut f_annot) = (None, None, None);
+    for (&vid, name) in &names {
+        if vid >= n_globals && vid < n_globals + n_funcs {
+            match name.as_str() {
+                "dx.op.cbufferLoadLegacy.i32" => f_cbuf = Some(vid),
+                "dx.op.createHandleFromBinding" => f_bind = Some(vid),
+                "dx.op.annotateHandle" => f_annot = Some(vid),
+                _ => {}
+            }
+        }
+    }
+    let (f_cbuf, f_bind, f_annot) = (f_cbuf.ok_or("no f_cbuf")?, f_bind.ok_or("no f_bind")?, f_annot.ok_or("no f_annot")?);
+    let (fn_start, fn_end) = fn_block_range.ok_or("no FUNCTION_BLOCK")?;
+
+    #[derive(Clone)]
+    struct FnRec {
+        code: u64,
+        ops: Vec<u64>,
+        val_id: Option<usize>,
+        old_base_here: usize,
+    }
+    let mut fn_recs = Vec::<FnRec>::new();
+    let mut fn_local_const_recs = Vec::<(u64, Vec<u64>)>::new();
+    let mut fn_local_const_count = 0usize;
+    let mut fn_md_attach_recs = Vec::<(u64, Vec<u64>)>::new();
+    let mut vid = old_base;
+    let mut nested_bid: Option<u64> = None;
+    let mut fn_const_ty = 0u64;
+
+    for it in &items[fn_start + 1..fn_end] {
+        match it {
+            Item::Enter { bid, .. } => {
+                if nested_bid.is_some() || (*bid != CONSTANTS_BLOCK && *bid != METADATA_ATTACHMENT_BLOCK) {
+                    return Err("unsupported nested block in nv_dyn_b0");
+                }
+                nested_bid = Some(*bid);
+            }
+            Item::End => {
+                nested_bid = None;
+            }
+            Item::Rec { code, ops } => {
+                if nested_bid == Some(CONSTANTS_BLOCK) {
+                    fn_local_const_recs.push((*code, ops.clone()));
+                    if *code == 1 {
+                        fn_const_ty = *ops.first().ok_or("fn const ty")?;
+                    } else {
+                        let is_int = types.get(fn_const_ty as usize).is_some_and(|(tc, _)| *tc == 7);
+                        if *code == 2 && is_int {
+                            const_i32.insert(vid, 0);
+                        } else if *code == 4 && is_int && !ops.is_empty() {
+                            const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+                        } else if *code == 7 {
+                            const_agg.insert(vid, ops.iter().map(|&o| o as usize).collect());
+                        }
+                        vid += 1;
+                        fn_local_const_count += 1;
+                    }
+                    continue;
+                }
+                if nested_bid == Some(METADATA_ATTACHMENT_BLOCK) {
+                    fn_md_attach_recs.push((*code, ops.clone()));
+                    continue;
+                }
+                let produces = match *code {
+                    1 | 10 | 11 | 44 => false,
+                    34 => {
+                        let fvid = vid.checked_sub(*ops.get(3).ok_or("call ops<4")? as usize).ok_or("call fvid")?;
+                        if fvid >= n_globals && fvid < n_globals + n_funcs { !func_is_void[fvid - n_globals] } else { true }
+                    }
+                    _ => true,
+                };
+                let old_base_here = vid;
+                let val_id = if produces {
+                    let v = vid;
+                    vid += 1;
+                    Some(v)
+                } else {
+                    None
+                };
+                fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id, old_base_here });
+            }
+        }
+    }
+    let old_fn_inst_base = old_base + fn_local_const_count;
+
+    // Locate raw_b0 -> b0_h and target `cbufferLoadLegacy.i32(59, %b0_h, row >= 2)` calls.
+    let mut raw_b0 = None;
+    let mut b0_h = None;
+    let mut b0_h_ri = None;
+    let mut f_cbuf_ty = None;
+    let mut target_calls = HashMap::<usize, usize>::new(); // ri -> old row_vid
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if r.code != 34 || r.ops.len() < 7 {
+            continue;
+        }
+        let Some(v) = r.val_id else { continue };
+        let fvid = r.old_base_here.checked_sub(r.ops[3] as usize).ok_or("fvid")?;
+        if fvid == f_bind && raw_b0.is_none() {
+            let rb_v = r.old_base_here.checked_sub(r.ops[5] as usize).ok_or("rb")?;
+            if let Some(f) = const_agg.get(&rb_v)
+                && f.len() == 4
+                && const_i32.get(&f[0]) == Some(&0)
+                && const_i32.get(&f[2]) == Some(&0)
+                && const_i32.get(&f[3]) == Some(&2)
+            {
+                raw_b0 = Some(v);
+            }
+        } else if fvid == f_annot && b0_h.is_none() && let Some(rb) = raw_b0 {
+            let h_arg = r.old_base_here.checked_sub(r.ops[5] as usize).ok_or("harg")?;
+            if h_arg == rb {
+                b0_h = Some(v);
+                b0_h_ri = Some(ri);
+            }
+        } else if fvid == f_cbuf && let Some(bh) = b0_h {
+            let h_arg = r.old_base_here.checked_sub(r.ops[5] as usize).ok_or("cbh")?;
+            let row_arg = r.old_base_here.checked_sub(r.ops[6] as usize).ok_or("cbrow")?;
+            if h_arg == bh
+                && let Some(&row_val) = const_i32.get(&row_arg)
+                && row_val >= 2
+            {
+                f_cbuf_ty = Some(r.ops[2]);
+                target_calls.insert(ri, row_arg);
+            }
+        }
+    }
+    let b0_h = b0_h.ok_or("no b0_h")?;
+    let b0_h_ri = b0_h_ri.ok_or("no b0_h_ri")?;
+    let f_cbuf_ty = f_cbuf_ty.ok_or("no immediate b0 row>=2 load")?;
+    if target_calls.is_empty() {
+        return Err("no immediate b0 row>=2 load");
+    }
+
+    // Append `i32 59` and `i32 0` to module CONSTANTS_BLOCK.
+    let mut added_consts = Vec::<Item>::new();
+    let mut next_const_vid = old_base;
+    added_consts.push(Item::Rec { code: 1, ops: vec![i32_ty] });
+    let c_op59 = next_const_vid;
+    next_const_vid += 1;
+    added_consts.push(Item::Rec { code: 4, ops: vec![svbr_encode(59)] });
+    let c_zero_row = next_const_vid;
+    next_const_vid += 1;
+    added_consts.push(Item::Rec { code: 2, ops: vec![] }); // CST_CODE_NULL = i32 0
+    let const_delta = next_const_vid - old_base;
+
+    // Pass 1: assign new value IDs.
+    let mut old_to_new = HashMap::<usize, usize>::with_capacity(old_fn_inst_base + fn_recs.len() + 32);
+    for v in 0..old_base {
+        old_to_new.insert(v, v);
+    }
+    for v in old_base..old_fn_inst_base {
+        old_to_new.insert(v, v + const_delta);
+    }
+    let mut new_vid = old_fn_inst_base + const_delta;
+    let mut zrow_vid = 0usize;
+    let mut zero_vid = 0usize;
+    let mut dyn_row_vids = HashMap::<usize, usize>::with_capacity(target_calls.len());
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if target_calls.contains_key(&ri) {
+            dyn_row_vids.insert(ri, new_vid);
+            new_vid += 1; // `add i32 %row_const, %zero`
+        }
+        if let Some(ov) = r.val_id {
+            old_to_new.insert(ov, new_vid);
+            new_vid += 1;
+        }
+        if ri == b0_h_ri {
+            zrow_vid = new_vid;
+            new_vid += 1;
+            zero_vid = new_vid;
+            new_vid += 1;
+        }
+    }
+
+    // Pass 2: emit remapped FUNCTION_BLOCK records.
+    let mut new_fn_items = Vec::<Item>::with_capacity(fn_recs.len() + fn_local_const_recs.len() + fn_md_attach_recs.len() + 16);
+    let mut cur_new_v = old_fn_inst_base + const_delta;
+    let mut old_inst_to_new = Vec::<Option<usize>>::with_capacity(fn_recs.len());
+    let fn_header_len = 1 + if fn_local_const_recs.is_empty() { 0 } else { fn_local_const_recs.len() + 2 };
+
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if let Some(&old_row_v) = target_calls.get(&ri) {
+            let mapped_row = *old_to_new.get(&old_row_v).ok_or("remap dyn row")?;
+            let add_v = cur_new_v;
+            debug_assert_eq!(add_v, dyn_row_vids[&ri]);
+            new_fn_items.push(Item::Rec {
+                code: 2, // BINOP Add = 0
+                ops: vec![(add_v - mapped_row) as u64, (add_v - zero_vid) as u64, 0],
+            });
+            cur_new_v += 1;
+        }
+        let ob = r.old_base_here;
+        let remap = |rel: u64| -> Option<(u64, bool)> {
+            let srel = (rel as u32) as i32 as i64;
+            let orig = usize::try_from(ob as i64 - srel).ok()?;
+            let mapped = *old_to_new.get(&orig)?;
+            let new_srel = cur_new_v as i64 - mapped as i64;
+            Some((((new_srel as i32) as u32) as u64, srel <= 0))
+        };
+        let remap_val = |rel: u64| -> Option<u64> { remap(rel).map(|(v, _)| v) };
+        let remap_pair = |ops: &mut [u64], idx: usize| -> Option<usize> {
+            let (v, is_fwd) = remap(*ops.get(idx)?)?;
+            ops[idx] = v;
+            Some(idx + if is_fwd { 2 } else { 1 })
+        };
+        let mut ops = r.ops.clone();
+        match r.code {
+            1 => {
+                new_fn_items.push(Item::Rec { code: 1, ops });
+                if !fn_local_const_recs.is_empty() {
+                    new_fn_items.push(Item::Enter { bid: CONSTANTS_BLOCK, abbrev: 2 });
+                    for (ccode, cops) in &fn_local_const_recs {
+                        let mut remapped = cops.clone();
+                        if *ccode == 7 {
+                            for o in &mut remapped {
+                                *o = *old_to_new.get(&(*o as usize)).ok_or("remap local agg")? as u64;
+                            }
+                        }
+                        new_fn_items.push(Item::Rec { code: *ccode, ops: remapped });
+                    }
+                    new_fn_items.push(Item::End);
+                }
+                continue;
+            }
+            10 => {}
+            11 => {
+                if ops.len() == 3 {
+                    ops[2] = remap_val(ops[2]).ok_or("remap br")?;
+                }
+            }
+            2 | 28 => {
+                let next = remap_pair(&mut ops, 0).ok_or("remap bin0")?;
+                ops[next] = remap_val(ops[next]).ok_or("remap bin1")?;
+            }
+            3 | 20 | 26 => {
+                let _ = remap_pair(&mut ops, 0).ok_or("remap unary")?;
+            }
+            29 => {
+                let i1 = remap_pair(&mut ops, 0).ok_or("remap sel0")?;
+                ops[i1] = remap_val(ops[i1]).ok_or("remap sel1")?;
+                let _ = remap_pair(&mut ops, i1 + 1).ok_or("remap sel2")?;
+            }
+            34 => {
+                ops[3] = remap_val(ops[3]).ok_or("remap call fn")?;
+                for o in &mut ops[4..] {
+                    *o = remap_val(*o).ok_or("remap call arg")?;
+                }
+                if let Some(&drv) = dyn_row_vids.get(&ri) {
+                    ops[6] = cur_new_v.checked_sub(drv).ok_or("remap dyn row rel")? as u64;
+                }
+            }
+            16 => {
+                for pair in ops[1..].chunks_exact_mut(2) {
+                    let orig = (ob as i64 - svbr_decode(pair[0])) as usize;
+                    let mapped = *old_to_new.get(&orig).ok_or("remap phi")?;
+                    pair[0] = svbr_encode(cur_new_v as i64 - mapped as i64);
+                }
+            }
+            43 => {
+                let mut i = remap_pair(&mut ops, 2).ok_or("remap gep ptr")?;
+                while i < ops.len() {
+                    i = remap_pair(&mut ops, i).ok_or("remap gep idx")?;
+                }
+            }
+            44 | 38 => {
+                let i1 = remap_pair(&mut ops, 0).ok_or("remap st0")?;
+                ops[i1] = remap_val(ops[i1]).ok_or("remap st1")?;
+            }
+            46 => {
+                let i1 = remap_pair(&mut ops, 0).ok_or("remap cmpx0")?;
+                ops[i1] = remap_val(ops[i1]).ok_or("remap cmpx1")?;
+                ops[i1 + 1] = remap_val(ops[i1 + 1]).ok_or("remap cmpx2")?;
+            }
+            _ => return Err("unknown fn opcode in nv_dyn_b0"),
+        }
+        old_inst_to_new.push(Some(new_fn_items.len() - fn_header_len));
+        new_fn_items.push(Item::Rec { code: r.code, ops });
+        if r.val_id.is_some() {
+            cur_new_v += 1;
+        }
+        if ri == b0_h_ri {
+            let new_b0_h = *old_to_new.get(&b0_h).ok_or("no new b0_h")?;
+            debug_assert_eq!(cur_new_v, zrow_vid);
+            new_fn_items.push(Item::Rec {
+                code: 34,
+                ops: vec![
+                    0,
+                    1 << 15,
+                    f_cbuf_ty,
+                    (cur_new_v - f_cbuf) as u64,
+                    (cur_new_v - c_op59) as u64,
+                    (cur_new_v - new_b0_h) as u64,
+                    (cur_new_v - c_zero_row) as u64,
+                ],
+            });
+            cur_new_v += 1;
+            debug_assert_eq!(cur_new_v, zero_vid);
+            new_fn_items.push(Item::Rec {
+                code: 26,
+                ops: vec![(cur_new_v - zrow_vid) as u64, 0],
+            });
+            cur_new_v += 1;
+        }
+    }
+    if !fn_md_attach_recs.is_empty() {
+        new_fn_items.push(Item::Enter { bid: METADATA_ATTACHMENT_BLOCK, abbrev: 2 });
+        for (mcode, mops) in &fn_md_attach_recs {
+            if *mcode == 11 && !mops.is_empty() {
+                if let Some(Some(new_idx)) = old_inst_to_new.get(mops[0] as usize).copied() {
+                    let mut rops = mops.clone();
+                    rops[0] = new_idx as u64;
+                    new_fn_items.push(Item::Rec { code: *mcode, ops: rops });
+                }
+            } else {
+                new_fn_items.push(Item::Rec { code: *mcode, ops: mops.clone() });
+            }
+        }
+        new_fn_items.push(Item::End);
+    }
+
+    let cb_end = const_block_end_idx.ok_or("no cb_end")?;
+    assert!(cb_end < fn_start);
+    items.splice((fn_start + 1)..fn_end, new_fn_items);
+    items.splice(cb_end..cb_end, added_consts);
+    let new_bc = encode_bitcode(&items);
+    let out = rebuild_dxbc(parts, dxil_hdr, new_bc, &[]);
+    Ok((out, target_calls.len()))
+}
+
 // ---------------------------------------------------------------------------
 // Isolated dxil.dll validator (checks both GetStatus HRESULT and status code).
 
@@ -4253,5 +4693,46 @@ mod tests {
             }
         }
         assert!(ok >= 6, "expected >= 6 installed DXC replacements to specialize & validate, got {ok}");
+    }
+
+    #[test]
+    fn nv_dynamic_b0_rows_validates_all_seven_foliage_dxils() {
+        let rep_dir = std::path::Path::new(
+            r"<M6_TEST_SHADER_REPLACE>",
+        );
+        if !rep_dir.exists() {
+            return;
+        }
+        let meshes = [
+            "adc5c689b0552cc2.mesh.dxil",
+            "89a622617919c92a.mesh.dxil",
+            "a6a6702e5c2a8ba9.mesh.dxil",
+        ];
+        for name in meshes {
+            let orig = std::fs::read(rep_dir.join(name)).unwrap();
+            let (mut rewritten, dyn_rows) = apply_nv_dynamic_b0_rows(&orig)
+                .unwrap_or_else(|e| panic!("{name}: apply_nv_dynamic_b0_rows failed: {e}"));
+            assert_eq!(dyn_rows, 2, "{name}: expected 2 b0 rows (row 2 & row 3)");
+            validate_dxil_in_place(&mut rewritten)
+                .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+            eprintln!("NV-DYN-B0 MS {name}: OK dyn_rows={dyn_rows}");
+        }
+        let pixels = [
+            "64ea0f3428db6a24.pixel.dxil",
+            "6539386abadf88c7.pixel.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
+            "43e24028d4a1faef.pixel.dxil",
+        ];
+        for name in pixels {
+            let orig = std::fs::read(rep_dir.join(name)).unwrap();
+            let (mode_b, _) = specialize_mode_b_auto(&orig)
+                .unwrap_or_else(|e| panic!("{name}: Mode-B failed: {e}"));
+            let (mut rewritten, dyn_rows) = apply_nv_dynamic_b0_rows(&mode_b)
+                .unwrap_or_else(|e| panic!("{name}: apply_nv_dynamic_b0_rows on Mode-B failed: {e}"));
+            assert_eq!(dyn_rows, 3, "{name}: expected 3 b0 rows (rows 2, 3, and Mode-B row 4)");
+            validate_dxil_in_place(&mut rewritten)
+                .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+            eprintln!("NV-DYN-B0 PS(Mode-B) {name}: OK dyn_rows={dyn_rows}");
+        }
     }
 }

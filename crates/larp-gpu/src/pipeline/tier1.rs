@@ -238,7 +238,14 @@ pub(crate) fn specialized_dxil(
     }
     let hash = TARGET_HASHES[target_idx];
     let built = match super::tier1_dxil::specialize_mode_b_auto(baseline_dxil) {
-        Ok((mut dxil, rep)) => match super::tier1_dxil::validate_dxil_in_place(&mut dxil) {
+        Ok((mut dxil, rep)) => {
+            if NV_DYN_B0_HASHES.contains(&hash)
+                && let Ok((dyn_dxil, dyn_rows)) = super::tier1_dxil::apply_nv_dynamic_b0_rows(&dxil)
+            {
+                tracing::info!(shader = hash, dyn_rows, "tier1 nv-dyn-b0: applied dynamic b0 row indexing on Mode-B shader");
+                dxil = dyn_dxil;
+            }
+            match super::tier1_dxil::validate_dxil_in_place(&mut dxil) {
             Ok(()) => {
                 tracing::info!(
                     shader = hash,
@@ -271,9 +278,61 @@ pub(crate) fn specialized_dxil(
                 tracing::warn!(shader = hash, error = %e, "tier1 mode-b: dxil.dll validation failed, keeping Tier-0");
                 None
             }
-        },
+            }
+        }
         Err(e) => {
             tracing::debug!(shader = hash, reason = e, "tier1 mode-b: rewrite skipped, keeping Tier-0");
+            None
+        }
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
+    built
+}
+
+/// Foliage DXC replacement shaders exposed to NVIDIA's immediate-row root-constant
+/// bug (Astra v21.0 P0). All 7 use 16-DWORD `UserData` with `UserData[0] == 0`.
+const NV_DYN_B0_HASHES: [&str; 7] = [
+    "adc5c689b0552cc2",
+    "89a622617919c92a",
+    "a6a6702e5c2a8ba9",
+    "64ea0f3428db6a24",
+    "6539386abadf88c7",
+    "43fc2af1f70920f1",
+    "43e24028d4a1faef",
+];
+
+/// Rewrites and `dxil.dll`-validates a standalone foliage mesh shader with
+/// dynamic `b0` row indexing (`row + b0[0].x`), returning `None` if not in
+/// `NV_DYN_B0_HASHES` or if validation fails. Caller must prove `UserData[0] == 0`.
+pub(crate) fn nv_dyn_b0_dxil(hash: &str, baseline_dxil: &[u8]) -> Option<Arc<Vec<u8>>> {
+    if !enabled() || !NV_DYN_B0_HASHES.contains(&hash) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<([u8; 32], &'static str), Option<Arc<Vec<u8>>>>>> =
+        OnceLock::new();
+    let static_hash = *NV_DYN_B0_HASHES.iter().find(|&&h| h == hash)?;
+    let key = (*blake3::hash(baseline_dxil).as_bytes(), static_hash);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let built = match super::tier1_dxil::apply_nv_dynamic_b0_rows(baseline_dxil) {
+        Ok((mut dxil, dyn_rows)) => match super::tier1_dxil::validate_dxil_in_place(&mut dxil) {
+            Ok(()) => {
+                tracing::info!(
+                    shader = static_hash,
+                    dyn_rows,
+                    "tier1 nv-dyn-b0: dynamic b0 row indexing applied and dxil.dll-validated"
+                );
+                Some(Arc::new(dxil))
+            }
+            Err(e) => {
+                tracing::warn!(shader = static_hash, error = %e, "tier1 nv-dyn-b0: dxil.dll validation failed, keeping Tier-0");
+                None
+            }
+        },
+        Err(reason) => {
+            tracing::debug!(shader = static_hash, reason, "tier1 nv-dyn-b0: skipped, keeping Tier-0");
             None
         }
     };

@@ -1727,8 +1727,13 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `M6_CARD_TIMES=1`-gated `heap_buffers()` phase breakdown:
-/// `[0]=passes, [1]=watch_scan_ns, [2]=slot_loop_ns, [3]=refresh_ns, [4]=watches_sum, [5]=changes_sum`.
-static HEAP_PHASE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `[0]=passes, [1]=watch_scan_ns, [2]=slot_loop_ns, [3]=refresh_ns, [4]=watches_sum, [5]=changes_sum, [6]=slots_sum, [7]=self_suppressed`.
+static HEAP_PHASE_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[inline(always)]
+pub(crate) fn record_heap_self_suppressed() {
+    HEAP_PHASE_STATS[7].fetch_add(1, Ordering::Relaxed);
+}
 
 pub(crate) fn report_heap_buffers_phases(frames: f64) {
     if !crate::cardzones::times() || frames <= 0.0 {
@@ -1740,14 +1745,18 @@ pub(crate) fn report_heap_buffers_phases(frames: f64) {
     let ref_ns = HEAP_PHASE_STATS[3].swap(0, Ordering::Relaxed);
     let watches = HEAP_PHASE_STATS[4].swap(0, Ordering::Relaxed);
     let changes = HEAP_PHASE_STATS[5].swap(0, Ordering::Relaxed);
+    let slots = HEAP_PHASE_STATS[6].swap(0, Ordering::Relaxed);
+    let suppressed = HEAP_PHASE_STATS[7].swap(0, Ordering::Relaxed);
     if passes > 0 {
         tracing::info!(
-            "heap_buffers phases (LARP_CARD_TIMES): passes={:.2}/f, watch_scan={:.3} ms/f (avg_watches={:.0}, avg_changes={:.1}), slot_loop={:.3} ms/f, refresh={:.3} ms/f",
+            "heap_buffers phases (LARP_CARD_TIMES): passes={:.2}/f, watch_scan={:.3} ms/f (avg_watches={:.0}, avg_changes={:.1}), slot_loop={:.3} ms/f (avg_slots={:.0}, self_suppressed={:.0}/f), refresh={:.3} ms/f",
             passes as f64 / frames,
             scan_ns as f64 / 1e6 / frames,
             watches as f64 / passes as f64,
             changes as f64 / passes as f64,
             loop_ns as f64 / 1e6 / frames,
+            slots as f64 / passes as f64,
+            suppressed as f64 / frames,
             ref_ns as f64 / 1e6 / frames,
         );
     }
@@ -2008,18 +2017,156 @@ impl<T> Picks<T> {
         self.slots.insert(slot, picked);
     }
 
-    /// Updates `slot` to `now`, skipping all index/span mutations when nothing
-    /// changed.
+    /// Updates `slot` to `now` differentially: skips unchanged fields (`entry`,
+    /// `watch`, `copy`/span endpoints) instead of unconditionally removing and
+    /// re-inserting all four indexes.
     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
-        match (self.slots.get(&slot), now.as_ref()) {
-            (None, None) => return,
-            (Some(was), Some(next)) if was.same(next) => return,
-            _ => {}
+        let Some(next) = now else {
+            if self.slots.contains_key(&slot) {
+                self.take(slot);
+            }
+            return;
+        };
+        let Some(was) = self.slots.get_mut(&slot) else {
+            self.put(slot, next);
+            return;
+        };
+        if was.same(&next) {
+            return;
         }
-        self.take(slot);
-        if let Some(now) = now {
-            self.put(slot, now);
+        if was.entry != next.entry {
+            if let Some(old_e) = was.entry {
+                self.by_entry.remove(&(old_e, slot));
+            }
+            if let Some(new_e) = next.entry {
+                self.by_entry.insert((new_e, slot));
+            }
         }
+        if was.watch != next.watch {
+            if let Some(at) = self.by_watch.get_mut(&was.watch) {
+                at.remove(&slot);
+                if at.is_empty() {
+                    self.by_watch.remove(&was.watch);
+                }
+            }
+            self.by_watch.entry(next.watch).or_default().insert(slot);
+        }
+        let copy_same = match (&was.copy, &next.copy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+            _ => false,
+        };
+        if !copy_same {
+            match (&was.copy, &next.copy) {
+                (Some((a_sh, a_from, a_to)), Some((b_sh, b_from, b_to)))
+                    if std::sync::Arc::ptr_eq(a_sh, b_sh) =>
+                {
+                    let key = std::sync::Arc::as_ptr(a_sh) as usize;
+                    if let Some(span) = self.spans.get_mut(&key) {
+                        if a_from != b_from {
+                            let mut removed = false;
+                            if let Some(n) = span.from.get_mut(a_from) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    span.from.remove(a_from);
+                                    removed = true;
+                                }
+                            }
+                            *span.from.entry(*b_from).or_default() += 1;
+                            if *b_from < span.min_from {
+                                span.min_from = *b_from;
+                                self.published = None;
+                            } else if removed && *a_from == span.min_from {
+                                span.min_from = *span.from.keys().next().unwrap();
+                                self.published = None;
+                            }
+                        }
+                        if a_to != b_to {
+                            let mut removed = false;
+                            if let Some(n) = span.to.get_mut(a_to) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    span.to.remove(a_to);
+                                    removed = true;
+                                }
+                            }
+                            *span.to.entry(*b_to).or_default() += 1;
+                            if *b_to > span.max_to {
+                                span.max_to = *b_to;
+                                self.published = None;
+                            } else if removed && *a_to == span.max_to {
+                                span.max_to = *span.to.keys().next_back().unwrap();
+                                self.published = None;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((shadow, from, to)) = &was.copy {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if let Some(span) = self.spans.get_mut(&key) {
+                            let mut from_removed = false;
+                            if let Some(n) = span.from.get_mut(from) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    span.from.remove(from);
+                                    from_removed = true;
+                                }
+                            }
+                            let mut to_removed = false;
+                            if let Some(n) = span.to.get_mut(to) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    span.to.remove(to);
+                                    to_removed = true;
+                                }
+                            }
+                            if span.from.is_empty() {
+                                self.spans.remove(&key);
+                                self.published = None;
+                            } else {
+                                if from_removed && *from == span.min_from {
+                                    span.min_from = *span.from.keys().next().unwrap();
+                                    self.published = None;
+                                }
+                                if to_removed && *to == span.max_to {
+                                    span.max_to = *span.to.keys().next_back().unwrap();
+                                    self.published = None;
+                                }
+                            }
+                            self.views -= 1;
+                        }
+                    }
+                    if let Some((shadow, from, to)) = &next.copy {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if let Some(span) = self.spans.get_mut(&key) {
+                            *span.from.entry(*from).or_default() += 1;
+                            *span.to.entry(*to).or_default() += 1;
+                            if *from < span.min_from {
+                                span.min_from = *from;
+                                self.published = None;
+                            }
+                            if *to > span.max_to {
+                                span.max_to = *to;
+                                self.published = None;
+                            }
+                        } else {
+                            let mut from_map = std::collections::BTreeMap::new();
+                            from_map.insert(*from, 1);
+                            let mut to_map = std::collections::BTreeMap::new();
+                            to_map.insert(*to, 1);
+                            self.spans.insert(
+                                key,
+                                Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+                            );
+                            self.published = None;
+                        }
+                        self.views += 1;
+                    }
+                }
+            }
+        }
+        *was = next;
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -2097,6 +2244,59 @@ mod joined_in_place_tests {
         let ranges = Vec::new();
         let joined = joined(ranges);
         assert!(joined.is_empty());
+    }
+
+    #[test]
+    fn picks_differential_update_matches_take_put() {
+        use super::{Picked, Picks};
+        use std::sync::Arc;
+        let shadows: Vec<Arc<u32>> = (0..6).map(Arc::new).collect();
+        let mut fast: Picks<u32> = Picks::default();
+        let mut ref_p: Picks<u32> = Picks::default();
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for step in 0..500u32 {
+            let slot = (next_u64() % 32) as u32;
+            let picked = if next_u64() % 6 == 0 {
+                None
+            } else {
+                let copy = if next_u64() % 4 == 0 {
+                    None
+                } else {
+                    let s = shadows[(next_u64() as usize) % shadows.len()].clone();
+                    let a = (next_u64() % 20) * 64;
+                    let b = a + ((next_u64() % 8) + 1) * 64;
+                    Some((s, a, b))
+                };
+                let ws = (next_u64() % 16) * 128;
+                let we = ws + ((next_u64() % 4) + 1) * 128;
+                let entry = (next_u64() % 3 != 0).then(|| (next_u64() % 10) as u32);
+                Some(Picked { copy, watch: (ws, we), entry })
+            };
+            let picked_ref = picked.as_ref().map(|p| Picked {
+                copy: p.copy.as_ref().map(|(s, a, b)| (s.clone(), *a, *b)),
+                watch: p.watch,
+                entry: p.entry,
+            });
+            fast.update(slot, picked);
+            ref_p.take(slot);
+            if let Some(pr) = picked_ref {
+                ref_p.put(slot, pr);
+            }
+            assert_eq!(fast.views, ref_p.views, "views mismatch at step {step}");
+            assert_eq!(fast.by_entry, ref_p.by_entry, "by_entry mismatch at step {step}");
+            assert_eq!(fast.by_watch, ref_p.by_watch, "by_watch mismatch at step {step}");
+            let mut s1: Vec<(u32, u64, u64)> = fast.published_spans().iter().map(|(s, a, b)| (**s, *a, *b)).collect();
+            let mut s2: Vec<(u32, u64, u64)> = ref_p.published_spans().iter().map(|(s, a, b)| (**s, *a, *b)).collect();
+            s1.sort_unstable();
+            s2.sort_unstable();
+            assert_eq!(s1, s2, "spans mismatch at step {step}");
+        }
     }
 }
 
@@ -4318,7 +4518,7 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let view = handle.and_then(|handle| host.mirror_heap_pass(index, handle));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4421,6 +4621,7 @@ impl State {
             HEAP_PHASE_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             HEAP_PHASE_STATS[4].fetch_add(watches_count, Ordering::Relaxed);
             HEAP_PHASE_STATS[5].fetch_add(changes_count, Ordering::Relaxed);
+            HEAP_PHASE_STATS[6].fetch_add(slots.len() as u64, Ordering::Relaxed);
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);

@@ -281,6 +281,69 @@ pub(crate) fn specialized_dxil(
     built
 }
 
+/// Verified mesh shaders eligible for Sprint 20B vertex-export relocation
+/// (`Cache: SELECTIVE`, zero root-signature or output-signature changes).
+const MESH_RELOC_HASHES: [&str; 7] = [
+    "674e860f9713b8ce",
+    "dbbc6ccc56963935",
+    "18bbb989c875c8fb",
+    "29f7805ffefc2e63",
+    "b7a81f5b96f4ca93",
+    "da22b2adfd4f76d3",
+    "fd08d25a8c755b78",
+];
+
+pub(crate) fn mesh_reloc_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_MESH_RELOC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        !off
+    })
+}
+
+/// Rewrites and `dxil.dll`-validates a verified mesh shader with vertex-export
+/// relocation once per `(hash, blake3)`. Returns `None` if disabled, not in
+/// `MESH_RELOC_HASHES`, or if any safety proof or validator check fails.
+pub(crate) fn relocated_mesh_dxil(hash: &str, baseline_dxil: &[u8]) -> Option<Arc<Vec<u8>>> {
+    if !mesh_reloc_enabled() || !MESH_RELOC_HASHES.contains(&hash) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<([u8; 32], &'static str), Option<Arc<Vec<u8>>>>>> =
+        OnceLock::new();
+    let static_hash = *MESH_RELOC_HASHES.iter().find(|&&h| h == hash)?;
+    let key = (*blake3::hash(baseline_dxil).as_bytes(), static_hash);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let built = match super::tier1_dxil::relocate_mesh_vertex_exports(baseline_dxil) {
+        Ok((mut dxil, rep)) => match super::tier1_dxil::validate_dxil_in_place(&mut dxil) {
+            Ok(()) => {
+                tracing::info!(
+                    shader = static_hash,
+                    relocated_insts = rep.relocated_insts,
+                    relocated_stores = rep.relocated_stores,
+                    deleted_phis = rep.deleted_phis,
+                    "tier1 mesh-reloc: relocated vertex exports and dxil.dll-validated"
+                );
+                Some(Arc::new(dxil))
+            }
+            Err(e) => {
+                tracing::warn!(shader = static_hash, error = %e, "tier1 mesh-reloc: dxil.dll validation failed, keeping Tier-0");
+                None
+            }
+        },
+        Err(reason) => {
+            tracing::debug!(shader = static_hash, reason, "tier1 mesh-reloc: skipped, keeping Tier-0");
+            None
+        }
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
+    built
+}
+
 fn cache_dir() -> Option<PathBuf> {
     let dir = super::blobs::dir()?.join("m6-tier1-v7");
     let _ = std::fs::create_dir_all(&dir);

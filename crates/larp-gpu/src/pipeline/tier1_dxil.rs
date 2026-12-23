@@ -2800,6 +2800,793 @@ pub(crate) fn specialize_mode_b(
     ))
 }
 
+/// Summary of a Mesh Vertex-Export Relocation rewrite (`Cache: SELECTIVE`,
+/// zero root-signature or output-signature changes).
+#[derive(Debug, Clone)]
+pub(crate) struct MeshRelocReport {
+    pub(crate) relocated_insts: usize,
+    pub(crate) relocated_stores: usize,
+    pub(crate) deleted_phis: usize,
+}
+
+/// Relocates a mesh shader's tail `storeVertexOutput` block (`BB_svo`) back
+/// into the vertex-active producer block (`BB_vert_end`), eliminating export-only
+/// PHIs kept live across intervening primitive emission (`emitIndices`).
+///
+/// Proves bit-exact equivalence before rewriting:
+/// 1. `SetMeshOutputCounts` strictly dominates `BB_vert_end`.
+/// 2. The bad-counts predicate in `BB_guard` is statically `false` (both vertex
+///    and primitive counts are `(x & 127) + 1` or `Ubfe(7, _, _) + 1` in `[1, 128]`).
+/// 3. `BB_svo` executes iff `%vert_active == true` (exact same SSA predicate as
+///    the branch into `BB_vert_start`), contains only pure bit/f16 conversions and
+///    `storeVertexOutput`, and defines no value used outside `BB_svo`.
+/// 4. `BB_merge` has exactly two predecessors (`BB_skip` with no side effects and
+///    `BB_vert_end`), and every path from `BB_vert_start` reaches `BB_vert_end`.
+/// 5. Every operand of `BB_svo` (after substituting `BB_merge` PHIs with their
+///    `BB_vert_end` incoming values) dominates `BB_vert_end`.
+pub(crate) fn relocate_mesh_vertex_exports(
+    container: &[u8],
+) -> Result<(Vec<u8>, MeshRelocReport), &'static str> {
+    let (parts, dxil_hdr, bc) = extract_dxil_bitcode(container).ok_or("not a DXBC/DXIL container")?;
+    let mut items = decode_bitcode(&bc).ok_or("bitcode decode failed")?;
+
+    let mut in_block = Vec::<u64>::new();
+    let mut types = Vec::<(u64, Vec<u64>)>::new();
+    let mut i1_ty_id: Option<u64> = None;
+    let mut i32_ty_id: Option<u64> = None;
+    let mut void_ty_id: Option<u64> = None;
+    let mut n_globals = 0usize;
+    let mut func_ty_ids = Vec::<u64>::new();
+    let mut names = HashMap::<usize, String>::new();
+    let mut consts = Vec::<(u64, u64, Vec<u64>)>::new();
+    let mut cur_const_ty = 0u64;
+    let mut fn_block_range = None;
+    let mut fn_enter_idx = None;
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            Item::Enter { bid, .. } => {
+                in_block.push(*bid);
+                if *bid == FUNCTION_BLOCK {
+                    fn_enter_idx = Some(idx);
+                }
+            }
+            Item::End => {
+                let ended = in_block.pop().ok_or("block stack underflow")?;
+                if ended == FUNCTION_BLOCK
+                    && let Some(start) = fn_enter_idx.take()
+                {
+                    fn_block_range = Some((start, idx));
+                }
+            }
+            Item::Rec { code, ops } => {
+                let b = *in_block.last().ok_or("rec outside block")?;
+                match b {
+                    MODULE_BLOCK => {
+                        if *code == 7 {
+                            n_globals += 1;
+                        } else if *code == 8 {
+                            func_ty_ids.push(*ops.first().ok_or("func rec empty")?);
+                        }
+                    }
+                    TYPE_BLOCK => {
+                        if *code != 1 && *code != 19 {
+                            let tid = types.len() as u64;
+                            if *code == 2 {
+                                void_ty_id = Some(tid);
+                            } else if *code == 7 && ops.first() == Some(&1) {
+                                i1_ty_id = Some(tid);
+                            } else if *code == 7 && ops.first() == Some(&32) {
+                                i32_ty_id = Some(tid);
+                            }
+                            types.push((*code, ops.clone()));
+                        }
+                    }
+                    VALUE_SYMTAB_BLOCK => {
+                        if *code == 1 && !ops.is_empty() {
+                            let vid = ops[0] as usize;
+                            let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                            names.insert(vid, s);
+                        }
+                    }
+                    CONSTANTS_BLOCK => {
+                        if *code == 1 {
+                            cur_const_ty = *ops.first().ok_or("const set_type empty")?;
+                        } else {
+                            consts.push((cur_const_ty, *code, ops.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let void_ty = void_ty_id.ok_or("no void type")?;
+    let i32_ty = i32_ty_id.ok_or("no i32 type")?;
+    let i1_ty = i1_ty_id.ok_or("no i1 type")?;
+    let n_funcs = func_ty_ids.len();
+    let n_consts = consts.len();
+    let old_base = n_globals + n_funcs + n_consts;
+
+    let mut func_is_void = Vec::<bool>::with_capacity(n_funcs);
+    for &ftid in &func_ty_ids {
+        let (tc, tops) = types.get(ftid as usize).ok_or("bad func ty")?;
+        let ret_ty = match *tc {
+            21 => tops.get(1).copied(),
+            15 => {
+                let inner = *tops.first().ok_or("bad ptr ty")? as usize;
+                types.get(inner).and_then(|(c, o)| (*c == 21).then(|| o.get(1).copied()).flatten())
+            }
+            _ => None,
+        };
+        func_is_void.push(ret_ty == Some(void_ty));
+    }
+
+    let mut const_i32 = HashMap::<usize, u32>::new();
+    let mut const_i1 = HashMap::<usize, bool>::new();
+    for (ci, (ty, code, ops)) in consts.iter().enumerate() {
+        let vid = n_globals + n_funcs + ci;
+        if *ty == i32_ty {
+            if *code == 2 {
+                const_i32.insert(vid, 0);
+            } else if *code == 4 && !ops.is_empty() {
+                const_i32.insert(vid, svbr_decode(ops[0]) as u32);
+            }
+        } else if *ty == i1_ty {
+            if *code == 2 {
+                const_i1.insert(vid, false);
+            } else if *code == 4 && !ops.is_empty() {
+                const_i1.insert(vid, svbr_decode(ops[0]) != 0);
+            }
+        }
+    }
+
+    // Identify relevant DXIL intrinsics by function value ID.
+    let mut svo_fids = HashSet::<usize>::new();
+    let mut smc_fids = HashSet::<usize>::new();
+    let mut f16_fids = HashSet::<usize>::new();
+    let mut tert_i32_fids = HashSet::<usize>::new();
+    let mut wave_first_fids = HashSet::<usize>::new();
+    for (&vid, name) in &names {
+        if vid < n_globals || vid >= n_globals + n_funcs {
+            continue;
+        }
+        if name.starts_with("dx.op.storeVertexOutput.") {
+            svo_fids.insert(vid);
+        } else if name == "dx.op.setMeshOutputCounts" {
+            smc_fids.insert(vid);
+        } else if name == "dx.op.legacyF16ToF32" {
+            f16_fids.insert(vid);
+        } else if name == "dx.op.tertiary.i32" {
+            tert_i32_fids.insert(vid);
+        } else if name == "dx.op.waveReadLaneFirst.i32" {
+            wave_first_fids.insert(vid);
+        }
+    }
+    if svo_fids.is_empty() {
+        return Err("no storeVertexOutput intrinsic");
+    }
+
+    let (fn_start, fn_end) = fn_block_range.ok_or("no FUNCTION_BLOCK")?;
+    #[derive(Clone)]
+    struct FnRec {
+        code: u64,
+        ops: Vec<u64>,
+        val_id: Option<usize>,
+        old_base_here: usize,
+        bb: usize,
+    }
+    let mut fn_recs = Vec::<FnRec>::with_capacity(fn_end - fn_start);
+    let mut vid = old_base;
+    let mut num_bbs = 0usize;
+    let mut cur_bb = 0usize;
+    let mut bb_starts = Vec::<usize>::new();
+    let mut bb_ends = Vec::<usize>::new();
+
+    for it in &items[fn_start + 1..fn_end] {
+        let Item::Rec { code, ops } = it else {
+            return Err("non-rec inside FUNCTION_BLOCK");
+        };
+        if *code == 1 {
+            num_bbs = *ops.first().ok_or("DECLAREBLOCKS empty")? as usize;
+            fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id: None, old_base_here: vid, bb: usize::MAX });
+            bb_starts.push(fn_recs.len());
+            continue;
+        }
+        let produces = match *code {
+            10 | 11 | 44 => false,
+            34 => {
+                let fvid = vid.checked_sub(*ops.get(3).ok_or("call ops<4")? as usize).ok_or("call fvid")?;
+                if fvid >= n_globals && fvid < n_globals + n_funcs {
+                    !func_is_void[fvid - n_globals]
+                } else {
+                    true
+                }
+            }
+            // Reject unsupported terminators (e.g. SWITCH=12, UNREACHABLE=15)
+            12 | 15 => return Err("unsupported terminator in mesh function"),
+            _ => true,
+        };
+        let old_base_here = vid;
+        let val_id = if produces {
+            let v = vid;
+            vid += 1;
+            Some(v)
+        } else {
+            None
+        };
+        let rec_idx = fn_recs.len();
+        fn_recs.push(FnRec { code: *code, ops: ops.clone(), val_id, old_base_here, bb: cur_bb });
+        if *code == 10 || *code == 11 {
+            bb_ends.push(rec_idx + 1);
+            cur_bb += 1;
+            if cur_bb < num_bbs {
+                bb_starts.push(rec_idx + 1);
+            }
+        }
+    }
+    if cur_bb != num_bbs || bb_starts.len() != num_bbs || bb_ends.len() != num_bbs {
+        return Err("BB count mismatch");
+    }
+
+    // Build CFG successors / predecessors and value -> (rec_idx, bb).
+    let mut succs = vec![Vec::<usize>::new(); num_bbs];
+    let mut preds = vec![Vec::<usize>::new(); num_bbs];
+    for b in 0..num_bbs {
+        let term = &fn_recs[bb_ends[b] - 1];
+        if term.code == 11 {
+            if term.ops.len() == 1 {
+                let t = term.ops[0] as usize;
+                if t >= num_bbs { return Err("br target oob"); }
+                succs[b].push(t);
+                preds[t].push(b);
+            } else if term.ops.len() == 3 {
+                let t = term.ops[0] as usize;
+                let f = term.ops[1] as usize;
+                if t >= num_bbs || f >= num_bbs { return Err("cond br target oob"); }
+                succs[b].push(t);
+                preds[t].push(b);
+                if f != t {
+                    succs[b].push(f);
+                    preds[f].push(b);
+                }
+            } else {
+                return Err("bad br ops");
+            }
+        }
+    }
+
+    // Exact bitset dominators over `num_bbs` (mesh shaders have <= 256 BBs).
+    let words_per_bb = num_bbs.div_ceil(64);
+    let mut dom = vec![vec![u64::MAX; words_per_bb]; num_bbs];
+    dom[0].fill(0);
+    dom[0][0] = 1;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..num_bbs {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut next = vec![u64::MAX; words_per_bb];
+            for &p in &preds[b] {
+                for w in 0..words_per_bb {
+                    next[w] &= dom[p][w];
+                }
+            }
+            next[b / 64] |= 1u64 << (b % 64);
+            if next != dom[b] {
+                dom[b] = next;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |a: usize, b: usize| -> bool { (dom[b][a / 64] & (1u64 << (a % 64))) != 0 };
+
+    let mut vid_to_rec = HashMap::<usize, usize>::with_capacity(fn_recs.len());
+    let mut smc_bbs = Vec::<usize>::new();
+    let mut svo_bbs = HashSet::<usize>::new();
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if let Some(v) = r.val_id {
+            vid_to_rec.insert(v, ri);
+        }
+        if r.code == 34 && r.ops.len() >= 4 {
+            let fvid = r.old_base_here.checked_sub(r.ops[3] as usize).ok_or("call fvid2")?;
+            if svo_fids.contains(&fvid) {
+                svo_bbs.insert(r.bb);
+            } else if smc_fids.contains(&fvid) {
+                smc_bbs.push(r.bb);
+            }
+        }
+    }
+    if svo_bbs.len() != 1 {
+        return Err("storeVertexOutput not in a single BB");
+    }
+    let svo_bb = *svo_bbs.iter().next().unwrap();
+    if preds[svo_bb].len() != 1 {
+        return Err("svo_bb does not have unique predecessor");
+    }
+    let guard_bb = preds[svo_bb][0];
+
+    // Check svo_bb terminator is unconditional `br label %latch_bb` and body is pure + storeVertexOutput.
+    let svo_term = &fn_recs[bb_ends[svo_bb] - 1];
+    if svo_term.code != 11 || svo_term.ops.len() != 1 {
+        return Err("svo_bb terminator not unconditional br");
+    }
+    let latch_bb = svo_term.ops[0] as usize;
+    let mut svo_vids = HashSet::<usize>::new();
+    let mut relocated_stores = 0usize;
+    for ri in bb_starts[svo_bb]..(bb_ends[svo_bb] - 1) {
+        let r = &fn_recs[ri];
+        if let Some(v) = r.val_id {
+            svo_vids.insert(v);
+        }
+        match r.code {
+            2 => {
+                // Allow pure integer bit/arith ops only (Add=0, Sub=1, Shl=7, LShr=8, AShr=9, And=10, Or=11, Xor=12).
+                let op = *r.ops.get(2).ok_or("svo bin op")?;
+                if !matches!(op, 0 | 1 | 7 | 8 | 9 | 10 | 11 | 12) {
+                    return Err("disallowed binop in svo_bb");
+                }
+            }
+            3 | 26 | 29 => {} // CAST, EXTRACTVAL, SELECT
+            34 => {
+                let fvid = r.old_base_here.checked_sub(*r.ops.get(3).ok_or("svo call")? as usize).ok_or("svo call fvid")?;
+                if svo_fids.contains(&fvid) {
+                    relocated_stores += 1;
+                } else if !f16_fids.contains(&fvid) {
+                    return Err("disallowed call in svo_bb");
+                }
+            }
+            _ => return Err("disallowed opcode in svo_bb"),
+        }
+    }
+    if relocated_stores == 0 {
+        return Err("zero storeVertexOutput in svo_bb");
+    }
+
+    // Check guard_bb terminator: `br i1 %guard_cond, label %latch_bb, label %svo_bb`.
+    let guard_term = &fn_recs[bb_ends[guard_bb] - 1];
+    if guard_term.code != 11 || guard_term.ops.len() != 3 {
+        return Err("guard_bb terminator not cond br");
+    }
+    let (g_true, g_false, g_cond_rel) = (guard_term.ops[0] as usize, guard_term.ops[1] as usize, guard_term.ops[2] as usize);
+    if g_true != latch_bb || g_false != svo_bb {
+        return Err("guard_bb does not branch (latch, svo)");
+    }
+    let guard_cond_vid = guard_term.old_base_here.checked_sub(g_cond_rel).ok_or("guard cond vid")?;
+    let gc_rec = &fn_recs[*vid_to_rec.get(&guard_cond_vid).ok_or("guard cond not inst")?];
+    // Expect `%guard_cond = select i1 %vert_active, i1 %bad_counts, i1 true`.
+    if gc_rec.code != 29 || gc_rec.ops.len() < 3 {
+        return Err("guard cond not select");
+    }
+    let bad_counts_vid = gc_rec.old_base_here.checked_sub(gc_rec.ops[0] as usize).ok_or("bad_counts vid")?;
+    let sel_false_vid = gc_rec.old_base_here.checked_sub(gc_rec.ops[1] as usize).ok_or("sel_false vid")?;
+    let vert_active_vid = gc_rec.old_base_here.checked_sub(gc_rec.ops[2] as usize).ok_or("vert_active vid")?;
+    if const_i1.get(&sel_false_vid) != Some(&true) {
+        return Err("guard select false arm not true");
+    }
+
+    // Mechanically prove `%bad_counts` is always `false`.
+    let is_in_1_to_128 = |v: usize| -> bool {
+        let Some(&ri) = vid_to_rec.get(&v) else { return false };
+        let r = &fn_recs[ri];
+        if r.code != 2 || r.ops.get(2) != Some(&0) {
+            return false; // must be Add
+        }
+        let Some(a) = r.old_base_here.checked_sub(r.ops[0] as usize) else { return false };
+        let Some(b) = r.old_base_here.checked_sub(r.ops[1] as usize) else { return false };
+        let x = if const_i32.get(&b) == Some(&1) {
+            a
+        } else if const_i32.get(&a) == Some(&1) {
+            b
+        } else {
+            return false;
+        };
+        let Some(&xri) = vid_to_rec.get(&x) else { return false };
+        let xr = &fn_recs[xri];
+        if xr.code == 2 && xr.ops.get(2) == Some(&10) {
+            // And with 127
+            let xa = xr.old_base_here.checked_sub(xr.ops[0] as usize);
+            let xb = xr.old_base_here.checked_sub(xr.ops[1] as usize);
+            return xa.and_then(|k| const_i32.get(&k)) == Some(&127)
+                || xb.and_then(|k| const_i32.get(&k)) == Some(&127);
+        }
+        if xr.code == 34 && xr.ops.len() >= 7 {
+            // dx.op.tertiary.i32(52 /* Ubfe */, width=7, offset, val)
+            let fvid = xr.old_base_here.checked_sub(xr.ops[3] as usize);
+            let op_vid = xr.old_base_here.checked_sub(xr.ops[4] as usize);
+            let w_vid = xr.old_base_here.checked_sub(xr.ops[5] as usize);
+            return fvid.is_some_and(|f| tert_i32_fids.contains(&f))
+                && op_vid.and_then(|k| const_i32.get(&k)) == Some(&52)
+                && w_vid.and_then(|k| const_i32.get(&k)) == Some(&7);
+        }
+        false
+    };
+    let check_impossible_bad_or = |root_v: usize| -> bool {
+        let mut stack = vec![root_v];
+        let mut steps = 0usize;
+        while let Some(v) = stack.pop() {
+            steps += 1;
+            if steps > 32 {
+                return false;
+            }
+            let Some(&ri) = vid_to_rec.get(&v) else { return false };
+            let r = &fn_recs[ri];
+            if r.code == 2 && r.ops.get(2) == Some(&11) {
+                // Or i1
+                let Some(a) = r.old_base_here.checked_sub(r.ops[0] as usize) else { return false };
+                let Some(b) = r.old_base_here.checked_sub(r.ops[1] as usize) else { return false };
+                stack.push(a);
+                stack.push(b);
+            } else if r.code == 28 && r.ops.len() >= 3 {
+                let Some(a) = r.old_base_here.checked_sub(r.ops[0] as usize) else { return false };
+                let Some(b) = r.old_base_here.checked_sub(r.ops[1] as usize) else { return false };
+                let pred = r.ops[2];
+                let ok = match pred {
+                    32 => {
+                        // ICMP_EQ(cnt, 0)
+                        (const_i32.get(&b) == Some(&0) && is_in_1_to_128(a))
+                            || (const_i32.get(&a) == Some(&0) && is_in_1_to_128(b))
+                    }
+                    36 => const_i32.get(&a) == Some(&128) && is_in_1_to_128(b), // ICMP_ULT(128, cnt)
+                    34 => const_i32.get(&b) == Some(&128) && is_in_1_to_128(a), // ICMP_UGT(cnt, 128)
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    };
+    let bad_counts_is_false = (|| -> bool {
+        // %bad_counts = icmp eq i32 %w1, 1
+        let Some(&ri) = vid_to_rec.get(&bad_counts_vid) else { return false };
+        let r = &fn_recs[ri];
+        if r.code != 28 || r.ops.get(2) != Some(&32) { return false; }
+        let Some(a) = r.old_base_here.checked_sub(r.ops[0] as usize) else { return false };
+        let Some(b) = r.old_base_here.checked_sub(r.ops[1] as usize) else { return false };
+        let w1 = if const_i32.get(&b) == Some(&1) { a } else if const_i32.get(&a) == Some(&1) { b } else { return false };
+        // %w1 = and i32 1, %w0
+        let Some(&ri1) = vid_to_rec.get(&w1) else { return false };
+        let r1 = &fn_recs[ri1];
+        if r1.code != 2 || r1.ops.get(2) != Some(&10) { return false; }
+        let Some(a1) = r1.old_base_here.checked_sub(r1.ops[0] as usize) else { return false };
+        let Some(b1) = r1.old_base_here.checked_sub(r1.ops[1] as usize) else { return false };
+        let w0 = if const_i32.get(&a1) == Some(&1) { b1 } else if const_i32.get(&b1) == Some(&1) { a1 } else { return false };
+        // %w0 = call waveReadLaneFirst.i32(118, %sel)
+        let Some(&ri0) = vid_to_rec.get(&w0) else { return false };
+        let r0 = &fn_recs[ri0];
+        if r0.code != 34 || r0.ops.len() < 6 { return false; }
+        let Some(f0) = r0.old_base_here.checked_sub(r0.ops[3] as usize) else { return false };
+        if !wave_first_fids.contains(&f0) { return false; }
+        let Some(sel_v) = r0.old_base_here.checked_sub(r0.ops[5] as usize) else { return false };
+        // %sel = select i1 %or_bad, i32 1, i32 0
+        let Some(&ris) = vid_to_rec.get(&sel_v) else { return false };
+        let rs = &fn_recs[ris];
+        if rs.code != 29 || rs.ops.len() < 3 { return false; }
+        let Some(st) = rs.old_base_here.checked_sub(rs.ops[0] as usize) else { return false };
+        let Some(sf) = rs.old_base_here.checked_sub(rs.ops[1] as usize) else { return false };
+        let Some(sc) = rs.old_base_here.checked_sub(rs.ops[2] as usize) else { return false };
+        if const_i32.get(&st) != Some(&1) || const_i32.get(&sf) != Some(&0) { return false; }
+        check_impossible_bad_or(sc)
+    })();
+    if !bad_counts_is_false {
+        return Err("could not prove bad_counts == false");
+    }
+
+    // Find the unique `br i1 %vert_active, label %vert_start_bb, label %skip_bb`.
+    let mut active_br = None;
+    for b in 0..num_bbs {
+        let term = &fn_recs[bb_ends[b] - 1];
+        if term.code == 11 && term.ops.len() == 3 {
+            let cond = term.old_base_here.checked_sub(term.ops[2] as usize).ok_or("br cond")?;
+            if cond == vert_active_vid {
+                if active_br.is_some() {
+                    return Err("multiple branches on vert_active");
+                }
+                active_br = Some((b, term.ops[0] as usize, term.ops[1] as usize));
+            }
+        }
+    }
+    let (hdr_bb, vert_start_bb, skip_bb) = active_br.ok_or("no branch on vert_active")?;
+    // skip_bb must be a pure jump to merge_bb.
+    if bb_ends[skip_bb] - bb_starts[skip_bb] != 1 {
+        return Err("skip_bb not empty");
+    }
+    let skip_term = &fn_recs[bb_ends[skip_bb] - 1];
+    if skip_term.code != 11 || skip_term.ops.len() != 1 {
+        return Err("skip_bb terminator not uncond br");
+    }
+    let merge_bb = skip_term.ops[0] as usize;
+    if preds[merge_bb].len() != 2 || !preds[merge_bb].contains(&skip_bb) {
+        return Err("merge_bb preds != {skip_bb, vert_end_bb}");
+    }
+    let vert_end_bb = if preds[merge_bb][0] == skip_bb { preds[merge_bb][1] } else { preds[merge_bb][0] };
+    let ve_term = &fn_recs[bb_ends[vert_end_bb] - 1];
+    if ve_term.code != 11 || ve_term.ops.len() != 1 || ve_term.ops[0] as usize != merge_bb {
+        return Err("vert_end_bb does not unconditionally jump to merge_bb");
+    }
+    if !dominates(vert_start_bb, vert_end_bb) || !dominates(hdr_bb, guard_bb) {
+        return Err("dominance check failed for vert_end_bb / guard_bb");
+    }
+    if !smc_bbs.iter().any(|&b| dominates(b, vert_end_bb)) {
+        return Err("SetMeshOutputCounts does not dominate vert_end_bb");
+    }
+    // Verify every path from vert_start_bb reaches vert_end_bb (no early exit / bypass).
+    let mut visited = vec![false; num_bbs];
+    let mut stack = vec![vert_start_bb];
+    visited[vert_start_bb] = true;
+    while let Some(b) = stack.pop() {
+        if b == vert_end_bb {
+            continue;
+        }
+        if succs[b].is_empty() || b == merge_bb || b == guard_bb || b == latch_bb || b == svo_bb {
+            return Err("vert_start_bb can bypass vert_end_bb");
+        }
+        for &s in &succs[b] {
+            if !visited[s] {
+                visited[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    if !visited[vert_end_bb] {
+        return Err("vert_end_bb unreachable from vert_start_bb");
+    }
+
+    // Collect merge_bb PHIs: map phi_vid -> vert_end_bb incoming value ID.
+    let mut merge_phi_incoming = HashMap::<usize, usize>::new();
+    for ri in bb_starts[merge_bb]..bb_ends[merge_bb] {
+        let r = &fn_recs[ri];
+        if r.code != 16 {
+            continue;
+        }
+        let phi_v = r.val_id.ok_or("phi has no val_id")?;
+        let mut inc = None;
+        for pair in r.ops[1..].chunks_exact(2) {
+            let pbb = pair[1] as usize;
+            if pbb == vert_end_bb {
+                let v = (r.old_base_here as i64 - svbr_decode(pair[0])) as usize;
+                inc = Some(v);
+            }
+        }
+        merge_phi_incoming.insert(phi_v, inc.ok_or("merge phi missing vert_end_bb incoming")?);
+    }
+
+    // Scan all operand uses across the entire function to verify:
+    // (a) No value defined in svo_bb is used outside svo_bb.
+    // (b) Which merge_bb PHIs are used outside svo_bb.
+    // (c) Every operand of svo_bb (post PHI substitution) dominates vert_end_bb.
+    let mut merge_phi_used_outside = HashSet::<usize>::new();
+    let check_use = |u: usize, in_svo: bool, merge_phi_used_outside: &mut HashSet<usize>| -> Result<(), &'static str> {
+        if !in_svo {
+            if svo_vids.contains(&u) {
+                return Err("svo_bb value used outside svo_bb");
+            }
+            if merge_phi_incoming.contains_key(&u) {
+                merge_phi_used_outside.insert(u);
+            }
+        } else {
+            let resolved = merge_phi_incoming.get(&u).copied().unwrap_or(u);
+            if resolved >= old_base && !svo_vids.contains(&resolved) {
+                let def_ri = *vid_to_rec.get(&resolved).ok_or("svo operand def missing")?;
+                let def_bb = fn_recs[def_ri].bb;
+                if !dominates(def_bb, vert_end_bb) {
+                    return Err("svo operand does not dominate vert_end_bb");
+                }
+            }
+        }
+        Ok(())
+    };
+    for r in &fn_recs {
+        if r.code == 1 {
+            continue;
+        }
+        let in_svo = r.bb == svo_bb;
+        let ob = r.old_base_here;
+        match r.code {
+            10 => {}
+            11 => {
+                if r.ops.len() == 3 {
+                    let u = ob.checked_sub(r.ops[2] as usize).ok_or("use br")?;
+                    check_use(u, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            2 | 28 => {
+                check_use(ob.checked_sub(r.ops[0] as usize).ok_or("use bin0")?, in_svo, &mut merge_phi_used_outside)?;
+                check_use(ob.checked_sub(r.ops[1] as usize).ok_or("use bin1")?, in_svo, &mut merge_phi_used_outside)?;
+            }
+            3 | 20 | 26 => {
+                check_use(ob.checked_sub(r.ops[0] as usize).ok_or("use un0")?, in_svo, &mut merge_phi_used_outside)?;
+            }
+            29 => {
+                for k in 0..3 {
+                    check_use(ob.checked_sub(r.ops[k] as usize).ok_or("use sel")?, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            34 => {
+                check_use(ob.checked_sub(r.ops[3] as usize).ok_or("use call fn")?, in_svo, &mut merge_phi_used_outside)?;
+                for &o in &r.ops[4..] {
+                    check_use(ob.checked_sub(o as usize).ok_or("use call arg")?, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            16 => {
+                for pair in r.ops[1..].chunks_exact(2) {
+                    let u = (ob as i64 - svbr_decode(pair[0])) as usize;
+                    check_use(u, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            43 => {
+                for &o in &r.ops[2..] {
+                    check_use(ob.checked_sub(o as usize).ok_or("use gep")?, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            44 | 38 => {
+                check_use(ob.checked_sub(r.ops[0] as usize).ok_or("use st0")?, in_svo, &mut merge_phi_used_outside)?;
+                check_use(ob.checked_sub(r.ops[1] as usize).ok_or("use st1")?, in_svo, &mut merge_phi_used_outside)?;
+            }
+            46 => {
+                for k in 0..3 {
+                    check_use(ob.checked_sub(r.ops[k] as usize).ok_or("use cmpx")?, in_svo, &mut merge_phi_used_outside)?;
+                }
+            }
+            _ => return Err("unknown fn opcode during use scan"),
+        }
+    }
+
+    let delete_vids: HashSet<usize> = merge_phi_incoming
+        .keys()
+        .copied()
+        .filter(|v| !merge_phi_used_outside.contains(v))
+        .collect();
+    if delete_vids.is_empty() {
+        return Err("no export-only PHIs to eliminate");
+    }
+
+    // Build new ordered list of (orig_rec_idx, from_svo).
+    let mut ordered = Vec::<(usize, bool)>::with_capacity(fn_recs.len());
+    let vert_end_term_ri = bb_ends[vert_end_bb] - 1;
+    let svo_body_range = bb_starts[svo_bb]..(bb_ends[svo_bb] - 1);
+    let relocated_insts = svo_body_range.len();
+    for (ri, r) in fn_recs.iter().enumerate() {
+        if r.bb == svo_bb {
+            continue;
+        }
+        if let Some(v) = r.val_id
+            && delete_vids.contains(&v)
+        {
+            continue;
+        }
+        if ri == vert_end_term_ri {
+            for sri in svo_body_range.clone() {
+                ordered.push((sri, true));
+            }
+        }
+        ordered.push((ri, false));
+    }
+
+    // Pass 1: assign new value IDs.
+    let mut old_to_new = HashMap::<usize, usize>::with_capacity(vid);
+    for v in 0..old_base {
+        old_to_new.insert(v, v);
+    }
+    let mut new_v = old_base;
+    for &(ri, _) in &ordered {
+        if let Some(ov) = fn_recs[ri].val_id {
+            old_to_new.insert(ov, new_v);
+            new_v += 1;
+        }
+    }
+
+    let remap_bb = |b: u64| -> u64 {
+        let bu = b as usize;
+        if bu > svo_bb { (bu - 1) as u64 } else { b }
+    };
+
+    // Pass 2: emit remapped FUNCTION_BLOCK records.
+    let guard_term_ri = bb_ends[guard_bb] - 1;
+    let mut new_fn_items = Vec::<Item>::with_capacity(ordered.len());
+    let mut cur_new_v = old_base;
+    for &(ri, from_svo) in &ordered {
+        let r = &fn_recs[ri];
+        let ob = r.old_base_here;
+        let remap_val = |rel: u64| -> Option<u64> {
+            let mut orig = ob.checked_sub(rel as usize)?;
+            if from_svo
+                && let Some(&inc) = merge_phi_incoming.get(&orig)
+            {
+                orig = inc;
+            }
+            let mapped = *old_to_new.get(&orig)?;
+            cur_new_v.checked_sub(mapped).map(|d| d as u64)
+        };
+        let mut ops = r.ops.clone();
+        if ri == guard_term_ri {
+            // Replace `br i1 %guard_cond, label %latch_bb, label %svo_bb` with `br label %latch_bb`.
+            ops = vec![remap_bb(latch_bb as u64)];
+        } else {
+            match r.code {
+                1 => {
+                    ops[0] = (num_bbs - 1) as u64;
+                }
+                10 => {}
+                11 => {
+                    if ops.len() == 1 {
+                        ops[0] = remap_bb(ops[0]);
+                    } else {
+                        ops[0] = remap_bb(ops[0]);
+                        ops[1] = remap_bb(ops[1]);
+                        ops[2] = remap_val(ops[2]).ok_or("remap br cond")?;
+                    }
+                }
+                2 | 28 => {
+                    ops[0] = remap_val(ops[0]).ok_or("remap bin0")?;
+                    ops[1] = remap_val(ops[1]).ok_or("remap bin1")?;
+                }
+                3 | 20 | 26 => {
+                    ops[0] = remap_val(ops[0]).ok_or("remap unary")?;
+                }
+                29 => {
+                    ops[0] = remap_val(ops[0]).ok_or("remap sel0")?;
+                    ops[1] = remap_val(ops[1]).ok_or("remap sel1")?;
+                    ops[2] = remap_val(ops[2]).ok_or("remap sel2")?;
+                }
+                34 => {
+                    ops[3] = remap_val(ops[3]).ok_or("remap call fn")?;
+                    for o in &mut ops[4..] {
+                        *o = remap_val(*o).ok_or("remap call arg")?;
+                    }
+                }
+                16 => {
+                    for pair in ops[1..].chunks_exact_mut(2) {
+                        let orig = (ob as i64 - svbr_decode(pair[0])) as usize;
+                        let mapped = *old_to_new.get(&orig).ok_or("remap phi val")?;
+                        pair[0] = svbr_encode(cur_new_v as i64 - mapped as i64);
+                        pair[1] = remap_bb(pair[1]);
+                    }
+                }
+                43 => {
+                    ops[2] = remap_val(ops[2]).ok_or("remap gep ptr")?;
+                    for o in &mut ops[3..] {
+                        *o = remap_val(*o).ok_or("remap gep idx")?;
+                    }
+                }
+                44 | 38 => {
+                    ops[0] = remap_val(ops[0]).ok_or("remap st0")?;
+                    ops[1] = remap_val(ops[1]).ok_or("remap st1")?;
+                }
+                46 => {
+                    ops[0] = remap_val(ops[0]).ok_or("remap cmpx0")?;
+                    ops[1] = remap_val(ops[1]).ok_or("remap cmpx1")?;
+                    ops[2] = remap_val(ops[2]).ok_or("remap cmpx2")?;
+                }
+                _ => return Err("unknown fn opcode in pass 2"),
+            }
+        }
+        new_fn_items.push(Item::Rec { code: r.code, ops });
+        if r.val_id.is_some() {
+            cur_new_v += 1;
+        }
+    }
+
+    items.splice((fn_start + 1)..fn_end, new_fn_items);
+    let new_bc = encode_bitcode(&items);
+    let out = rebuild_dxbc(parts, dxil_hdr, new_bc, &[]);
+    Ok((
+        out,
+        MeshRelocReport {
+            relocated_insts,
+            relocated_stores,
+            deleted_phis: delete_vids.len(),
+        },
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Isolated dxil.dll validator (checks both GetStatus HRESULT and status code).
 
@@ -3079,6 +3866,54 @@ mod tests {
             validate_dxil_in_place(&mut rewritten)
                 .unwrap_or_else(|e| panic!("{pat}: dxil.dll validation failed: {e}"));
             eprintln!("{pat}: OK {:?}", rep);
+        }
+    }
+
+    #[test]
+    fn mesh_export_relocation_validates_all_seven_candidates() {
+        let dump_dir = std::path::Path::new(
+            r"<M6_TEST_MF_DUMP>",
+        );
+        if !dump_dir.exists() {
+            return;
+        }
+        let expected = [
+            ("674e860f", 53usize, 39usize),
+            ("dbbc6ccc", 53, 39),
+            ("18bbb989", 53, 38),
+            ("29f7805f", 47, 34),
+            ("b7a81f5b", 25, 22),
+            ("da22b2ad", 60, 53),
+            ("fd08d25a", 53, 38),
+        ];
+        for (pat, exp_stores, exp_phis) in expected {
+            let path = std::fs::read_dir(dump_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(pat)))
+                .unwrap_or_else(|| panic!("missing mf-dump dxil for {pat}"));
+            let orig = std::fs::read(&path).unwrap();
+            let (mut rewritten, rep) = relocate_mesh_vertex_exports(&orig)
+                .unwrap_or_else(|e| panic!("relocate_mesh_vertex_exports failed for {pat}: {e}"));
+            assert_eq!(rep.relocated_stores, exp_stores, "{pat}: store count mismatch");
+            assert_eq!(rep.deleted_phis, exp_phis, "{pat}: deleted PHI count mismatch");
+            validate_dxil_in_place(&mut rewritten)
+                .unwrap_or_else(|e| panic!("{pat}: dxil.dll validation failed: {e}"));
+            eprintln!("mesh-reloc {pat}: OK {:?}", rep);
+        }
+        // Negative check: 6b57e37f has extra consumer / different shape and must be skipped cleanly.
+        if let Some(p6b) = std::fs::read_dir(dump_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("6b57e37f")))
+        {
+            let orig = std::fs::read(&p6b).unwrap();
+            assert!(
+                relocate_mesh_vertex_exports(&orig).is_err(),
+                "6b57e37f must not be relocated"
+            );
         }
     }
 }

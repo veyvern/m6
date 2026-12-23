@@ -1062,6 +1062,7 @@ impl HostPipeline {
                 if !super::tier1::enabled() || quad || stages.is_empty() || stages.len() > 2 {
                     return None;
                 }
+                let relocated_ms = super::tier1::relocated_mesh_dxil(&stages[0].0.hash, dxil(0));
                 let mut chosen = None;
                 let candidates: [(usize, D3D12_SHADER_VISIBILITY); 2] = [
                     (1, D3D12_SHADER_VISIBILITY_PIXEL),
@@ -1081,7 +1082,46 @@ impl HostPipeline {
                     chosen = Some((sidx, ti, v, udp, sp));
                     break;
                 }
-                let (stage_idx, tidx, vis, ud_param, spec) = chosen?;
+                let Some((stage_idx, tidx, vis, ud_param, spec)) = chosen else {
+                    // Pure mesh vertex-export relocation (zero root-signature change).
+                    let rms = relocated_ms?;
+                    if !super::tier1::reserve_pso_slot() {
+                        return None;
+                    }
+                    let ms_code = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: rms.as_ptr().cast(),
+                        BytecodeLength: rms.len(),
+                    };
+                    let cache_dxils: Vec<&[u8]> = if stages.len() == 2 {
+                        vec![rms.as_slice(), dxil(1)]
+                    } else {
+                        vec![rms.as_slice()]
+                    };
+                    let t1_pso = super::tier1::cached_create_pso(
+                        "mesh",
+                        &root_blob,
+                        &cache_dxils,
+                        &state,
+                        |cached| {
+                            tier1_mesh_pipeline(&host.device, &root, ms_code, code(1), g, sample_mask, depth_bounds, cached)
+                        },
+                    )
+                    .ok()?;
+                    crate::host::name(&t1_pso, || format!("tier1-reloc {shaders:?}"));
+                    tracing::info!(shader = stages[0].0.hash, "tier1 mesh-reloc: standalone mesh PSO created");
+                    return Some(Arc::new(super::tier1::Tier1Variant {
+                        root: root.clone(),
+                        pso: t1_pso,
+                        stage_idx: usize::MAX,
+                        target_idx: 0,
+                        user_dword: 0,
+                        user_table_slot: None,
+                        entries: [0; 4],
+                        guards: Vec::new(),
+                        cbvs: Vec::new(),
+                        cbv_table_slots: [None; 2],
+                    }));
+                };
                 if !super::tier1::reserve_pso_slot() {
                     return None;
                 }
@@ -1103,9 +1143,22 @@ impl HostPipeline {
                     pShaderBytecode: spec.dxil.as_ptr().cast(),
                     BytecodeLength: spec.dxil.len(),
                 };
-                let (ms_code, ps_code) = if stage_idx == 1 { (code(0), t1_code) } else { (t1_code, code(1)) };
+                let ms_reloc_active = stage_idx == 1 && relocated_ms.is_some();
+                let (ms_code, ps_code) = if stage_idx == 1 {
+                    let mc = match &relocated_ms {
+                        Some(rms) => D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: rms.as_ptr().cast(),
+                            BytecodeLength: rms.len(),
+                        },
+                        None => code(0),
+                    };
+                    (mc, t1_code)
+                } else {
+                    (t1_code, code(1))
+                };
                 let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
-                    vec![dxil(0), &spec.dxil]
+                    let m_bytes = relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice);
+                    vec![m_bytes, &spec.dxil]
                 } else if stages.len() == 2 {
                     vec![&spec.dxil, dxil(1)]
                 } else {
@@ -1123,7 +1176,13 @@ impl HostPipeline {
                 .ok()?;
                 crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
                 super::tier1::record_created(tidx);
-                tracing::info!(shader = stages[stage_idx].0.hash, stage = stage_idx, cbvs = ?cbvs, "tier1 mode-b: mesh PSO created");
+                tracing::info!(
+                    shader = stages[stage_idx].0.hash,
+                    stage = stage_idx,
+                    ms_reloc = ms_reloc_active,
+                    cbvs = ?cbvs,
+                    "tier1 mode-b: mesh PSO created"
+                );
                 let ud = &bound[stage_idx].translated().host.user_data;
                 let user_table_slot = ud.iter().find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table).map(|u| u.slot);
                 let mut cbv_table_slots = [None; 2];

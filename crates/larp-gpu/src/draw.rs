@@ -1726,6 +1726,32 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `M6_CARD_TIMES=1`-gated `heap_buffers()` phase breakdown:
+/// `[0]=passes, [1]=watch_scan_ns, [2]=slot_loop_ns, [3]=refresh_ns, [4]=watches_sum, [5]=changes_sum`.
+static HEAP_PHASE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn report_heap_buffers_phases(frames: f64) {
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let passes = HEAP_PHASE_STATS[0].swap(0, Ordering::Relaxed);
+    let scan_ns = HEAP_PHASE_STATS[1].swap(0, Ordering::Relaxed);
+    let loop_ns = HEAP_PHASE_STATS[2].swap(0, Ordering::Relaxed);
+    let ref_ns = HEAP_PHASE_STATS[3].swap(0, Ordering::Relaxed);
+    let watches = HEAP_PHASE_STATS[4].swap(0, Ordering::Relaxed);
+    let changes = HEAP_PHASE_STATS[5].swap(0, Ordering::Relaxed);
+    if passes > 0 {
+        tracing::info!(
+            "heap_buffers phases (LARP_CARD_TIMES): passes={:.2}/f, watch_scan={:.3} ms/f (avg_watches={:.0}, avg_changes={:.1}), slot_loop={:.3} ms/f, refresh={:.3} ms/f",
+            passes as f64 / frames,
+            scan_ns as f64 / 1e6 / frames,
+            watches as f64 / passes as f64,
+            changes as f64 / passes as f64,
+            loop_ns as f64 / 1e6 / frames,
+            ref_ns as f64 / 1e6 / frames,
+        );
+    }
+}
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -4205,6 +4231,10 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let profile_phases = crate::cardzones::times();
+        let mut watch_scan_ns = 0u64;
+        let mut watches_count = 0u64;
+        let mut changes_count = 0u64;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4213,11 +4243,19 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
+                    let t_scan = profile_phases.then(std::time::Instant::now);
                     let changes = joined(changes);
+                    if profile_phases {
+                        watches_count = picks.by_watch.len() as u64;
+                        changes_count = changes.len() as u64;
+                    }
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
                             slots.extend(at.iter().copied());
                         }
+                    }
+                    if let Some(t0) = t_scan {
+                        watch_scan_ns = t0.elapsed().as_nanos() as u64;
                     }
                 }
                 why[0] = written as u64;
@@ -4271,6 +4309,7 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let t_loop = profile_phases.then(std::time::Instant::now);
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4355,6 +4394,7 @@ impl State {
             }
             picks.update(index, now);
         }
+        let slot_loop_ns = t_loop.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -4367,11 +4407,20 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        let t_ref = profile_phases.then(std::time::Instant::now);
         for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        if let Some(t0) = t_ref {
+            HEAP_PHASE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            HEAP_PHASE_STATS[1].fetch_add(watch_scan_ns, Ordering::Relaxed);
+            HEAP_PHASE_STATS[2].fetch_add(slot_loop_ns, Ordering::Relaxed);
+            HEAP_PHASE_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            HEAP_PHASE_STATS[4].fetch_add(watches_count, Ordering::Relaxed);
+            HEAP_PHASE_STATS[5].fetch_add(changes_count, Ordering::Relaxed);
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -5796,47 +5845,53 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
-            // Sprint 22B (Astra v22.0 Rank 1): forward Tier-1 descriptor words from the exact
-            // finalized table the GPU receives (`Source::Table` or `Source::Own` when `cbvs` is empty).
+            // Sprint 22B + 23B (Astra v22.0 Rank 1 + v23.0 Rank 2): forward Tier-1 descriptor
+            // words from the exact finalized table the GPU receives, and prove per-entry CBV
+            // cleanliness independently of unrelated twin/byte-view mutations in the same table.
             if let Some(t1) = tier1_req
                 && let Some(placed) = starts.last()
             {
+                let final_words: &[u32] = match placed.source {
+                    Source::Table(at) => &self.built_ref(compute, at).words,
+                    Source::Own(start) => &words[start..start + placed.len],
+                };
                 if t1.user_table_slot == Some(slot) {
-                    if clean || t1.cbvs.is_empty() {
-                        let final_words: &[u32] = match placed.source {
-                            Source::Table(at) => &self.built_ref(compute, at).words,
-                            Source::Own(start) => &words[start..start + placed.len],
-                        };
-                        let e = t1.entries;
-                        let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
-                            final_words.get(entry).is_some_and(|&w| {
-                                let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
-                                shift <= max_bias
-                            })
-                        });
-                        if !guards_ok {
-                            crate::pipeline::tier1::record_fb_guard();
-                        } else if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
-                            final_words.get(e[0]),
-                            final_words.get(e[1]),
-                            final_words.get(e[2]),
-                            final_words.get(e[3]),
-                        ) {
-                            if !clean {
-                                crate::pipeline::tier1::record_fwd_final_own();
-                            }
-                            t1_forwarded = Some([w0, w1, w2, w3]);
-                        } else {
-                            crate::pipeline::tier1::record_fb_oob();
+                    let e = t1.entries;
+                    let guards_ok = t1.guards.iter().all(|&(entry, max_bias)| {
+                        final_words.get(entry).is_some_and(|&w| {
+                            let shift = if (w as i32) < 0 { w.wrapping_shl(4) } else { 12 };
+                            shift <= max_bias
+                        })
+                    });
+                    if !guards_ok {
+                        crate::pipeline::tier1::record_fb_guard();
+                    } else if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
+                        final_words.get(e[0]),
+                        final_words.get(e[1]),
+                        final_words.get(e[2]),
+                        final_words.get(e[3]),
+                    ) {
+                        if !clean {
+                            crate::pipeline::tier1::record_fwd_final_own();
                         }
+                        t1_forwarded = Some([w0, w1, w2, w3]);
                     } else {
-                        crate::pipeline::tier1::record_fb_dirty_cbv();
+                        crate::pipeline::tier1::record_fb_oob();
                     }
                 }
-                if clean {
+                if !t1.cbvs.is_empty() {
                     let built = self.built_ref(compute, at);
                     for (ci, &(_, entry, span_bytes, cbv_param)) in t1.cbvs.iter().enumerate() {
                         if ci < 2 && t1.cbv_table_slots[ci] == Some(slot) {
+                            let entry_clean = clean
+                                || (entry < built.words.len()
+                                    && !twins.iter().any(|&(k, ..)| k as usize == entry)
+                                    && !viewed.iter().any(|&(k, _)| k as usize == entry)
+                                    && final_words.get(entry).copied() == built.words.get(entry).copied());
+                            if !entry_clean {
+                                crate::pipeline::tier1::record_fb_dirty_cbv();
+                                continue;
+                            }
                             let exact_bytes = span_bytes.saturating_sub(240);
                             let resolved = (|| {
                                 let &w = built.words.get(entry)?;

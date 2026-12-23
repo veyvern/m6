@@ -17036,6 +17036,7 @@ impl Meter {
             crate::cardzones::report();
             crate::submitzones::report(line_frames);
             crate::pipeline::tier1::report(line_frames);
+            crate::draw::report_heap_buffers_phases(line_frames);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

@@ -1798,6 +1798,110 @@ impl<T> Picked<T> {
     }
 }
 
+/// Compact reverse-index slot membership: stores 1–2 slots inline with zero
+/// heap allocation and spills to `BTreeSet<u32>` only for >= 3 slots.
+#[derive(Debug, PartialEq, Eq)]
+enum Members {
+    One(u32),
+    Two([u32; 2]),
+    Many(std::collections::BTreeSet<u32>),
+}
+
+impl Members {
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Members::One(a) => {
+                if *a == slot {
+                    return;
+                }
+                let (lo, hi) = if *a < slot { (*a, slot) } else { (slot, *a) };
+                *self = Members::Two([lo, hi]);
+            }
+            Members::Two([a, b]) => {
+                if *a == slot || *b == slot {
+                    return;
+                }
+                let mut set = std::collections::BTreeSet::new();
+                set.insert(*a);
+                set.insert(*b);
+                set.insert(slot);
+                *self = Members::Many(set);
+            }
+            Members::Many(set) => {
+                set.insert(slot);
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Members::One(a) => *a == slot,
+            Members::Two([a, b]) => {
+                if *a == slot {
+                    *self = Members::One(*b);
+                } else if *b == slot {
+                    *self = Members::One(*a);
+                }
+                false
+            }
+            Members::Many(set) => {
+                set.remove(&slot);
+                match set.len() {
+                    0 => true,
+                    1 => {
+                        let a = *set.iter().next().unwrap();
+                        *self = Members::One(a);
+                        false
+                    }
+                    2 => {
+                        let mut it = set.iter();
+                        let a = *it.next().unwrap();
+                        let b = *it.next().unwrap();
+                        *self = Members::Two([a, b]);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn extend_into(&self, out: &mut Vec<u32>) {
+        match self {
+            Members::One(a) => out.push(*a),
+            Members::Two([a, b]) => out.extend_from_slice(&[*a, *b]),
+            Members::Many(set) => out.extend(set.iter().copied()),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, slot: u32) -> bool {
+        match self {
+            Members::One(a) => *a == slot,
+            Members::Two([a, b]) => *a == slot || *b == slot,
+            Members::Many(set) => set.contains(&slot),
+        }
+    }
+}
+
+#[inline]
+fn members_insert<K: Eq + std::hash::Hash>(map: &mut crate::host::FastMap<K, Members>, key: K, slot: u32) {
+    if let Some(m) = map.get_mut(&key) {
+        m.insert(slot);
+    } else {
+        map.insert(key, Members::One(slot));
+    }
+}
+
+#[inline]
+fn members_remove<K: Eq + std::hash::Hash>(map: &mut crate::host::FastMap<K, Members>, key: &K, slot: u32) {
+    if let Some(m) = map.get_mut(key)
+        && m.remove(slot)
+    {
+        map.remove(key);
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1811,10 +1915,10 @@ struct Picks<T = crate::shadow::Shadow> {
     #[cfg(feature = "diagnostics")]
     cursor: u32,
     slots: crate::host::FastMap<u32, Picked<T>>,
-    /// (entry, slot) of the slots whose record names a table entry.
-    by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Slots whose record names each table entry (`entry -> Members`).
+    by_entry: crate::host::FastMap<u32, Members>,
+    /// The slots of each watched range (`watch -> Members`).
+    by_watch: crate::host::FastMap<(u64, u64), Members>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1937,7 +2041,7 @@ impl<T> Picks<T> {
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
-            self.by_entry.remove(&(entry, slot));
+            members_remove(&mut self.by_entry, &entry, slot);
         }
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -1974,18 +2078,13 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-            }
-        }
+        members_remove(&mut self.by_watch, &was.watch, slot);
         Some(was)
     }
 
     fn put(&mut self, slot: u32, picked: Picked<T>) {
         if let Some(entry) = picked.entry {
-            self.by_entry.insert((entry, slot));
+            members_insert(&mut self.by_entry, entry, slot);
         }
         if let Some((shadow, from, to)) = &picked.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -2013,7 +2112,7 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        members_insert(&mut self.by_watch, picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2036,20 +2135,15 @@ impl<T> Picks<T> {
         }
         if was.entry != next.entry {
             if let Some(old_e) = was.entry {
-                self.by_entry.remove(&(old_e, slot));
+                members_remove(&mut self.by_entry, &old_e, slot);
             }
             if let Some(new_e) = next.entry {
-                self.by_entry.insert((new_e, slot));
+                members_insert(&mut self.by_entry, new_e, slot);
             }
         }
         if was.watch != next.watch {
-            if let Some(at) = self.by_watch.get_mut(&was.watch) {
-                at.remove(&slot);
-                if at.is_empty() {
-                    self.by_watch.remove(&was.watch);
-                }
-            }
-            self.by_watch.entry(next.watch).or_default().insert(slot);
+            members_remove(&mut self.by_watch, &was.watch, slot);
+            members_insert(&mut self.by_watch, next.watch, slot);
         }
         let copy_same = match (&was.copy, &next.copy) {
             (None, None) => true,
@@ -4439,7 +4533,9 @@ impl State {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
                 for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                    if let Some(at) = picks.by_entry.get(&entry) {
+                        at.extend_into(&mut slots);
+                    }
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
@@ -4451,7 +4547,7 @@ impl State {
                     }
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                            at.extend_into(&mut slots);
                         }
                     }
                     if let Some(t0) = t_scan {
@@ -9261,8 +9357,8 @@ mod picks_tests {
         picks.update(3, Some(identical));
         assert!(Arc::ptr_eq(&snap, &picks.published_spans()));
         picks.update(3, Some(diff_entry));
-        assert!(!picks.by_entry.contains(&(7, 3)));
-        assert!(picks.by_entry.contains(&(8, 3)));
+        assert!(!picks.by_entry.get(&7).is_some_and(|m| m.contains(3)));
+        assert!(picks.by_entry.get(&8).is_some_and(|m| m.contains(3)));
         let snap = picks.published_spans();
         picks.update(3, Some(diff_range));
         assert!(!Arc::ptr_eq(&snap, &picks.published_spans()));

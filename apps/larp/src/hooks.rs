@@ -1300,22 +1300,31 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
+#[cfg(feature = "perf-instrumentation")]
 static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "tracy")]
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+#[cfg(feature = "perf-instrumentation")]
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let _phase = larp_hle::cardzones::lifecycle::phase(Some(id));
+    #[cfg(feature = "tracy")]
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+    #[cfg(feature = "tracy")]
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+    #[cfg(feature = "tracy")]
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let result = original(phase);
+    #[cfg(feature = "tracy")]
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -1324,8 +1333,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
+#[cfg(feature = "perf-instrumentation")]
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::lifecycle::start() && !larp_tracy::ON {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1334,6 +1344,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
         return;
     };
     PHASE_ID.store(phases.id, Ordering::Relaxed);
+    #[cfg(feature = "tracy")]
     let _ = PHASE_NAMES.set(
         (0..256u32)
             .map(|id| -> (&'static str, &'static str) {

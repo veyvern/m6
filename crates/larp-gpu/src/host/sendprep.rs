@@ -18,7 +18,10 @@ use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed},
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+#[cfg(feature = "perf-instrumentation")]
+use std::sync::Mutex;
+#[cfg(feature = "perf-instrumentation")]
 use std::time::Instant;
 
 use crate::object::This;
@@ -89,10 +92,12 @@ fn mode() -> u8 {
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "live" => LIVE,
+            #[cfg(feature = "perf-instrumentation")]
             "report" => REPORT,
             _ => OFF,
         };
         if m != OFF {
+            #[cfg(feature = "perf-instrumentation")]
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
                 mode = name(m),
@@ -132,14 +137,23 @@ fn parts() -> usize {
 }
 
 // The counters, since the start.
+#[cfg(feature = "perf-instrumentation")]
 const CALLS: usize = 0;
+#[cfg(feature = "perf-instrumentation")]
 const SMALL: usize = 1;
+#[cfg(feature = "perf-instrumentation")]
 const SPLIT: usize = 2;
+#[cfg(feature = "perf-instrumentation")]
 const GROUPS: usize = 3;
+#[cfg(feature = "perf-instrumentation")]
 const EARLY: usize = 4;
+#[cfg(feature = "perf-instrumentation")]
 const ADVANCE_US: usize = 5;
+#[cfg(feature = "perf-instrumentation")]
 const SUBMITS: usize = 6;
+#[cfg(feature = "perf-instrumentation")]
 const OUTSIDE_US: usize = 7;
+#[cfg(feature = "perf-instrumentation")]
 const PLAN_US: usize = 8;
 // Cut-offs: a boundary where a cut was due and could not be made, by the
 // first reason found (in this order).
@@ -150,17 +164,27 @@ const CUT_READ_REFRESH: usize = 12;
 const CUT_READ_FILL: usize = 13;
 const CUT_READ_HOST: usize = 14;
 const CUT_READ_COPY: usize = 15;
+#[cfg(feature = "perf-instrumentation")]
 const MISSED: usize = 16;
+#[cfg(feature = "perf-instrumentation")]
 const LATER_BLOCKED: usize = 17;
+#[cfg(feature = "perf-instrumentation")]
 const UNMATCHED: usize = 18;
+#[cfg(feature = "perf-instrumentation")]
 const ORDER_BAD: usize = 19;
+#[cfg(feature = "perf-instrumentation")]
 const DEP_UNSENT: usize = 20;
+#[cfg(feature = "perf-instrumentation")]
 const BUSY: usize = 21;
+#[cfg(feature = "perf-instrumentation")]
 const N: usize = 22;
 
+#[cfg(feature = "perf-instrumentation")]
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+#[cfg(feature = "perf-instrumentation")]
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "perf-instrumentation")]
 fn add(i: usize, n: u64) {
     TOTAL[i].fetch_add(n, Relaxed);
 }
@@ -330,6 +354,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 /// list its host lists' count.
 struct Plan {
     bounds: Vec<usize>,
+    #[cfg(feature = "perf-instrumentation")]
     hosts: Vec<usize>,
     summaries: Vec<Summary>,
 }
@@ -339,10 +364,17 @@ fn plan(lists: &[This]) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+        #[cfg(feature = "perf-instrumentation")]
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            bounds: vec![0, n],
+            #[cfg(feature = "perf-instrumentation")]
+            hosts: Vec::new(),
+            summaries: Vec::new(),
+        };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    #[cfg(feature = "perf-instrumentation")]
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
@@ -356,13 +388,19 @@ fn plan(lists: &[This]) -> Plan {
         summary
     }).collect();
     let bounds = cut_bounds(&sums, parts());
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        #[cfg(feature = "perf-instrumentation")]
+        hosts: counts,
+        summaries: sums,
+    }
 }
 
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < min_weight() {
+        #[cfg(feature = "perf-instrumentation")]
         add(SMALL, 1);
         return vec![0, n];
     }
@@ -390,8 +428,9 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
                     t += 1;
                 }
             }
-            Some(why) => {
-                add(why, 1);
+            Some(_why) => {
+                #[cfg(feature = "perf-instrumentation")]
+                add(_why, 1);
                 // Each look scans what follows: a few, then the rest goes
                 // as one group.
                 tries += 1;
@@ -401,6 +440,7 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
             }
         }
     }
+    #[cfg(feature = "perf-instrumentation")]
     add(MISSED, (targets.len() - t) as u64);
     bounds.push(n);
     bounds
@@ -408,19 +448,24 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
+    #[cfg(feature = "perf-instrumentation")]
     mode: u8,
     bounds: Vec<usize>,
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
+    #[cfg(feature = "perf-instrumentation")]
     run_ends: Vec<usize>,
     /// Live: the group being submitted.
     group: usize,
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
+    #[cfg(feature = "perf-instrumentation")]
     sends: Vec<Instant>,
     /// The submission under way: its start, and each run's preparation's end.
+    #[cfg(feature = "perf-instrumentation")]
     begun: Option<Instant>,
+    #[cfg(feature = "perf-instrumentation")]
     prepared: Vec<Instant>,
 }
 
@@ -444,9 +489,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     if m == OFF {
         return false;
     }
-    line_due();
-    add(CALLS, 1);
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        line_due();
+        add(CALLS, 1);
+    }
     if lists.len() < 2 {
+        #[cfg(feature = "perf-instrumentation")]
         add(SMALL, 1);
         return false;
     }
@@ -455,28 +504,35 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         // SAFETY: a plain query of the live host queue's fence.
         unsafe { host.fences[queue].GetCompletedValue() }
     }) {
+        #[cfg(feature = "perf-instrumentation")]
         add(BUSY, 1);
         return false;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let planning = Instant::now();
     // Bail before locking `host.submitted` or cloning line/summary buffers
     // when the call's total weight is below `min_weight()`.
     let pre_hosts: Vec<Vec<&super::HostList>> =
         lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     if quick_weight(&pre_hosts) < min_weight() {
-        add(SMALL, 1);
-        add(PLAN_US, planning.elapsed().as_micros() as u64);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            add(SMALL, 1);
+            add(PLAN_US, planning.elapsed().as_micros() as u64);
+        }
         return false;
     }
     drop(pre_hosts);
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan(lists);
+    #[cfg(feature = "perf-instrumentation")]
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
         return false;
     }
     let _clear = Clear;
+    #[cfg(feature = "perf-instrumentation")]
     if m == REPORT {
         let (taken, order) = crate::list::detach(lists);
         let mut run_ends = Vec::with_capacity(groups);
@@ -507,14 +563,19 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
+            #[cfg(feature = "perf-instrumentation")]
             mode: m,
             bounds: plan.bounds.clone(),
             summaries: plan.summaries,
+            #[cfg(feature = "perf-instrumentation")]
             run_ends: Vec::new(),
             group: 0,
             last_sent: None,
+            #[cfg(feature = "perf-instrumentation")]
             sends: Vec::new(),
+            #[cfg(feature = "perf-instrumentation")]
             begun: None,
+            #[cfg(feature = "perf-instrumentation")]
             prepared: Vec::new(),
         })
     });
@@ -528,14 +589,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
-    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
-    add(GROUPS, sends.len() as u64);
-    if sends.len() > 1 {
-        add(SPLIT, 1);
-        add(EARLY, (sends.len() - 1) as u64);
-        let last = sends[sends.len() - 1];
-        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
-        add(ADVANCE_US, advance);
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+        add(GROUPS, sends.len() as u64);
+        if sends.len() > 1 {
+            add(SPLIT, 1);
+            add(EARLY, (sends.len() - 1) as u64);
+            let last = sends[sends.len() - 1];
+            let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+            add(ADVANCE_US, advance);
+        }
     }
     true
 }
@@ -579,12 +643,16 @@ pub(crate) fn execute_detached(
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
-    line_due();
-    add(CALLS, 1);
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        line_due();
+        add(CALLS, 1);
+    }
     if taken.len() < 2
         || order.len() != taken.len()
         || !order.iter().enumerate().all(|(i, &o)| i == o)
     {
+        #[cfg(feature = "perf-instrumentation")]
         add(SMALL, 1);
         host.execute_late(taken, order, queue, [0; 2]);
         return;
@@ -594,15 +662,20 @@ pub(crate) fn execute_detached(
         // SAFETY: a plain query of the live host queue's fence.
         unsafe { host.fences[queue].GetCompletedValue() }
     }) {
+        #[cfg(feature = "perf-instrumentation")]
         add(BUSY, 1);
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let planning = Instant::now();
     let with_ops = taken.len() >= 6;
     if quick_weight_detached(&taken, with_ops) < min_weight() {
-        add(SMALL, 1);
-        add(PLAN_US, planning.elapsed().as_micros() as u64);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            add(SMALL, 1);
+            add(PLAN_US, planning.elapsed().as_micros() as u64);
+        }
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
@@ -623,6 +696,7 @@ pub(crate) fn execute_detached(
         })
         .collect();
     let bounds = cut_bounds(&sums, parts());
+    #[cfg(feature = "perf-instrumentation")]
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = bounds.len() - 1;
     if groups == 1 || m == REPORT {
@@ -632,14 +706,19 @@ pub(crate) fn execute_detached(
     let _clear = Clear;
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
+            #[cfg(feature = "perf-instrumentation")]
             mode: m,
             bounds: bounds.clone(),
             summaries: sums,
+            #[cfg(feature = "perf-instrumentation")]
             run_ends: Vec::new(),
             group: 0,
             last_sent: None,
+            #[cfg(feature = "perf-instrumentation")]
             sends: Vec::new(),
+            #[cfg(feature = "perf-instrumentation")]
             begun: None,
+            #[cfg(feature = "perf-instrumentation")]
             prepared: Vec::new(),
         })
     });
@@ -655,18 +734,22 @@ pub(crate) fn execute_detached(
         submitted = host.execute_late_group(group_taken, group_order, queue, [0; 2], submitted);
     }
     drop(submitted);
-    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
-    add(GROUPS, sends.len() as u64);
-    if sends.len() > 1 {
-        add(SPLIT, 1);
-        add(EARLY, (sends.len() - 1) as u64);
-        let last = sends[sends.len() - 1];
-        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
-        add(ADVANCE_US, advance);
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+        add(GROUPS, sends.len() as u64);
+        if sends.len() > 1 {
+            add(SPLIT, 1);
+            add(EARLY, (sends.len() - 1) as u64);
+            let last = sends[sends.len() - 1];
+            let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+            add(ADVANCE_US, advance);
+        }
     }
 }
 
 /// `Host::submit`, on entry.
+#[cfg(feature = "perf-instrumentation")]
 pub(super) fn begin() {
     if mode() == OFF {
         return;
@@ -680,6 +763,7 @@ pub(super) fn begin() {
 }
 
 /// `Host::submit`: a run's steps have run.
+#[cfg(feature = "perf-instrumentation")]
 pub(super) fn prepared() {
     if mode() == OFF {
         return;
@@ -696,6 +780,7 @@ pub(super) fn prepared() {
 /// stale refresh under their writes, a fill's wait, the card's compare
 /// results low). Counted for the later groups of a split call: the cost the
 /// checks did not foresee.
+#[cfg(feature = "perf-instrumentation")]
 pub(super) fn blocked() {
     if mode() != LIVE {
         return;
@@ -711,6 +796,8 @@ pub(super) fn blocked() {
 
 /// `Host::submit`: the group was sent with its fence signalled behind it.
 pub(super) fn sent(sent: &super::Sent, runs: usize) {
+    #[cfg(not(feature = "perf-instrumentation"))]
+    let _ = runs;
     if mode() == OFF {
         return;
     }
@@ -718,7 +805,9 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
+        #[cfg(feature = "perf-instrumentation")]
         let now = Instant::now();
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(begun) = call.begun.take() {
             let outside = match (call.prepared.first(), call.prepared.last()) {
                 (Some(&first), Some(&last)) => first.duration_since(begun) + now.duration_since(last),
@@ -727,6 +816,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             add(SUBMITS, 1);
             add(OUTSIDE_US, outside.as_micros() as u64);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if call.mode == REPORT {
             let groups = call.run_ends.len();
             add(GROUPS, groups as u64);
@@ -751,6 +841,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         if let Some((before, value)) = call.last_sent
             && (g <= before || *fence <= value)
         {
+            #[cfg(feature = "perf-instrumentation")]
             add(ORDER_BAD, 1);
             said(
                 "order_violations",
@@ -758,6 +849,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             );
         }
         call.last_sent = Some((g, *fence));
+        #[cfg(feature = "perf-instrumentation")]
         call.sends.push(now);
         let end = call.bounds[g + 1];
         let rest = &call.summaries[end..];
@@ -780,14 +872,17 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut p.by_copy, more);
         if let Some(why) = rest_reason(&p, rest) {
+            #[cfg(feature = "perf-instrumentation")]
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
         }
+        #[cfg(feature = "perf-instrumentation")]
         add(PLAN_US, now.elapsed().as_micros() as u64);
     });
 }
 
 /// The interval's line every 5 s; called at each call with the switch on.
+#[cfg(feature = "perf-instrumentation")]
 fn line_due() {
     static LINE_MS: AtomicU64 = AtomicU64::new(0);
     static SHOWN: Mutex<([u64; N], u64, u64)> = Mutex::new(([0; N], 0, 0));
@@ -809,6 +904,7 @@ fn line_due() {
     say(&d, frames, &format!("last {secs:.0} s"));
 }
 
+#[cfg(feature = "perf-instrumentation")]
 fn say(d: &[u64; N], frames: f64, when: &str) {
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;

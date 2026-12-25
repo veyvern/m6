@@ -127,12 +127,14 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, _interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    #[cfg(feature = "perf-instrumentation")]
+    let _timed = crate::framewaits::call(if limit < _interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -146,6 +148,7 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    #[cfg(feature = "perf-instrumentation")]
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);

@@ -99,7 +99,7 @@ use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -123,9 +123,15 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
+    #[cfg(test)]
+    if crate::hitch::TEST_QPC.get().is_some() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
+
+pub mod lifecycle;
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
@@ -152,12 +158,20 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Monotonic frame sequence number for per-submission frame association (`LARP_CARD_TIMES`).
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
+/// 1-based per-frame graphics submission ordinal (`LARP_CARD_TIMES`), reset on present.
+static GQ_FRAME_ORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Monotonic logical submission ID (`LARP_CARD_TIMES`), incremented once per `enter_submit`.
+static LOGICAL_SUBS: AtomicU64 = AtomicU64::new(0);
 
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        GQ_FRAME_ORD.store(0, Ordering::Relaxed);
     }
 }
 
@@ -459,11 +473,12 @@ pub(crate) fn layers_sent_now(host: &crate::host::Host, queue: usize) {
     if !times() {
         return;
     }
-    let s = Sending::now(host, queue);
+    let s = Sending::now_traced(host, queue, true, current_send_origin());
+    lifecycle::delivered(&s, 0);
     LAYERS.with(|layers| {
         for layer in layers.borrow_mut().iter_mut() {
             if layer.ahead && layer.sent.submission == 0 {
-                layer.sent = s;
+                layer.sent = s.clone();
             }
         }
     });
@@ -475,13 +490,18 @@ pub(crate) fn layers_sent_ecl() {
         return;
     }
     let t3 = crate::hitch::qpc_now();
+    let mut updated = false;
     LAYERS.with(|layers| {
         for layer in layers.borrow_mut().iter_mut() {
             if layer.ahead && layer.sent.submission != 0 && layer.sent.t3_qpc == 0 {
                 layer.sent.t3_qpc = t3;
+                updated = true;
             }
         }
     });
+    if updated {
+        crate::submitzones::advance_prep_floor(t3);
+    }
 }
 
 /// What a mark of the layer's own work under `name` is told from the one
@@ -558,7 +578,7 @@ impl OwnerLanded {
         }
         close_on(list, &self.zones);
         if self.zones.marks().closed != 0 {
-            self.sent = Sending::now(host, crate::queues::GRAPHICS);
+            self.sent = Sending::now_origin(host, crate::queues::GRAPHICS, crate::hitch::SendOrigin::OwnerLanded);
         }
     }
 
@@ -576,7 +596,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(crate::queues::GRAPHICS, &self.zones, &self.sent);
         self.zones.reset();
     }
 }
@@ -620,49 +640,258 @@ fn behind_name(behind: u8) -> &'static str {
 /// number of its own (0: none taken); what the queue's clock read before
 /// the call that sent its first lists (0: not read); and the waits put on
 /// the queue ahead of them (`WAIT_` bits).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    origin: crate::hitch::SendOrigin,
     t1_qpc: u64,
     t2_qpc: u64,
     t3_qpc: u64,
+    trace: Option<Arc<crate::hitch::SubTraceRecord>>,
 }
 
 impl Sending {
-    /// A submission about to go to host queue `queue`.
-    fn now(host: &crate::host::Host, queue: usize) -> Self {
+    const EMPTY: Self = Self {
+        submission: 0,
+        clock: 0,
+        behind: 0,
+        origin: crate::hitch::SendOrigin::Unknown,
+        t1_qpc: 0,
+        t2_qpc: 0,
+        t3_qpc: 0,
+        trace: None,
+    };
+
+    /// A non-title submission that ran without `send_lists` (e.g. dedicated `present_queue`).
+    fn non_title(origin: crate::hitch::SendOrigin) -> Self {
+        Self { origin, ..Self::EMPTY }
+    }
+
+    /// A submission about to go to host queue `queue` with explicit non-title provenance
+    /// (e.g. `OwnerLanded` frame-generation lists).
+    fn now_origin(host: &crate::host::Host, queue: usize, origin: crate::hitch::SendOrigin) -> Self {
+        Self::now_traced(host, queue, false, origin)
+    }
+
+    /// A submission about to go to host queue `queue`, optionally attaching the calling
+    /// thread's incremental `submitzones` QPC stage trace directly to this `Sending`
+    /// (zero global locks, exact submission-to-landing lifetime).
+    fn now_traced(host: &crate::host::Host, queue: usize, is_ahead: bool, origin: crate::hitch::SendOrigin) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         let (clock, t2_qpc) = host.queue_clock_pair(queue).map_or((0, 0), |(gpu, cpu, _)| (gpu, cpu));
+        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let t1_qpc = ENTRY_QPC.get();
+        let trace = if origin == crate::hitch::SendOrigin::Title && queue == crate::queues::GRAPHICS {
+            Self::title_trace(submission, &GQ_FRAME_ORD, is_ahead, t1_qpc, t2_qpc)
+        } else {
+            None
+        };
         Sending {
-            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
+            submission,
             clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
-            t1_qpc: ENTRY_QPC.get(),
+            origin,
+            t1_qpc,
             t2_qpc,
             t3_qpc: 0,
+            trace,
         }
+    }
+
+    fn title_trace(
+        submission: u64,
+        frame_ord: &std::sync::atomic::AtomicU32,
+        is_ahead: bool,
+        t1_qpc: u64,
+        t2_qpc: u64,
+    ) -> Option<Arc<crate::hitch::SubTraceRecord>> {
+        let ordinal = if is_ahead {
+            frame_ord.load(Ordering::Relaxed).saturating_add(1)
+        } else {
+            frame_ord.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        };
+        let frame_id = FRAME_SEQ.load(Ordering::Relaxed);
+        let (logical, prep, spans, overflowed) = crate::submitzones::snapshot_sub_trace(t2_qpc)?;
+        Some(Arc::new(crate::hitch::SubTraceRecord::new_with_upstream(
+            logical, submission, crate::queues::GRAPHICS as u8, frame_id, ordinal, is_ahead,
+            t1_qpc, prep, t2_qpc, spans, overflowed, take_upstream(),
+        )))
     }
 }
 
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const {
-        Cell::new(Sending { submission: 0, clock: 0, behind: 0, t1_qpc: 0, t2_qpc: 0, t3_qpc: 0 })
-    };
+    static SENT: RefCell<Sending> = const { RefCell::new(Sending::EMPTY) };
     /// CPU QPC captured at title queue entry (`queue::execute`) for `T0 -> T1 -> T2` attribution.
     static ENTRY_QPC: Cell<u64> = const { Cell::new(0) };
+    /// Explicit non-title provenance scope on the calling thread (`Unknown` outside non-title scopes).
+    static NON_TITLE_ORIGIN: Cell<crate::hitch::SendOrigin> = const { Cell::new(crate::hitch::SendOrigin::Unknown) };
+    /// Logical submission ID active on this thread (`LARP_CARD_TIMES` only).
+    static LOGICAL_SUB_ID: Cell<u64> = const { Cell::new(0) };
+    static UPSTREAM: Cell<UpstreamState> = const { Cell::new(UpstreamState::Empty) };
+}
+
+// A held run can finish without a graphics send. Claim only at the actual trace snapshot.
+enum UpstreamState {
+    Empty,
+    Pending(crate::hitch::UpstreamReadiness),
+    Held(Arc<HeldSubmitMeta>),
+    Claimed,
+}
+
+fn take_upstream() -> Option<crate::hitch::UpstreamReadiness> {
+    use crate::hitch::UpstreamReadiness;
+    match UPSTREAM.replace(UpstreamState::Claimed) {
+        UpstreamState::Empty => None,
+        UpstreamState::Pending(up) => {
+            // Missing timing applies to every send in this drain.
+            if up.coalesced || up.held_no_meta {
+                UPSTREAM.set(UpstreamState::Pending(up));
+            }
+            Some(up)
+        }
+        UpstreamState::Held(m) if !m.claimed.swap(true, Ordering::Relaxed) => m.upstream,
+        UpstreamState::Held(_) | UpstreamState::Claimed => Some(UpstreamReadiness::secondary_send()),
+    }
+}
+
+/// All parts of one deferred submission share one claim, including across release threads.
+pub(crate) struct HeldSubmitMeta {
+    t1_qpc: u64,
+    logical_sub_id: u64,
+    upstream: Option<crate::hitch::UpstreamReadiness>,
+    claimed: std::sync::atomic::AtomicBool,
+}
+
+fn set_pending_upstream(up: crate::hitch::UpstreamReadiness) {
+    UPSTREAM.set(UpstreamState::Pending(up));
+}
+
+/// Transfer any remaining readiness after the immediate prefix to the held suffix.
+pub(crate) fn capture_held_meta() -> Option<Arc<HeldSubmitMeta>> {
+    if !times() || ENTRY_QPC.get() == 0 || LOGICAL_SUB_ID.get() == 0 {
+        return None;
+    }
+    Some(Arc::new(HeldSubmitMeta {
+        t1_qpc: ENTRY_QPC.get(),
+        logical_sub_id: LOGICAL_SUB_ID.get(),
+        upstream: take_upstream(),
+        claimed: std::sync::atomic::AtomicBool::new(false),
+    }))
+}
+
+/// Only parts of the very same origin can share timing. Retire every mixed-in
+/// claim, including aliases still waiting behind a later fence.
+pub(crate) fn merge_held_meta(first: &mut Option<Arc<HeldSubmitMeta>>, next: Option<Arc<HeldSubmitMeta>>) {
+    if let (Some(a), Some(b)) = (&*first, &next) && Arc::ptr_eq(a, b) {
+        return;
+    }
+    for m in [first.take(), next].into_iter().flatten() {
+        if let Some(ring) = lifecycle::active() {
+            ring.push([12, m.logical_sub_id, m.t1_qpc, 0, 0, 0, 0, 0]);
+        }
+        m.claimed.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn current_entry_qpc() -> u64 {
+    ENTRY_QPC.get()
+}
+
+struct HeldSubmitScope {
+    saved_entry: u64,
+    saved_logical: u64,
+    saved_sent: Sending,
+    saved_upstream: UpstreamState,
+    saved_trace: crate::submitzones::SavedSubTrace,
+}
+
+impl Drop for HeldSubmitScope {
+    fn drop(&mut self) {
+        ENTRY_QPC.set(self.saved_entry);
+        LOGICAL_SUB_ID.set(self.saved_logical);
+        SENT.set(std::mem::take(&mut self.saved_sent));
+        UPSTREAM.set(std::mem::replace(&mut self.saved_upstream, UpstreamState::Empty));
+        crate::submitzones::restore_sub_trace(&mut self.saved_trace);
+    }
+}
+
+pub(crate) fn with_held_submit(meta: Option<Arc<HeldSubmitMeta>>, coalesced: bool, run: impl FnOnce()) {
+    if times() {
+        with_timed_held_submit(meta, coalesced, run);
+    } else {
+        run();
+    }
+}
+
+// Keep the 64-span save area off the disabled drain's stack.
+#[inline(never)]
+fn with_timed_held_submit(meta: Option<Arc<HeldSubmitMeta>>, coalesced: bool, run: impl FnOnce()) {
+    use crate::hitch::UpstreamReadiness;
+    let (entry, logical, upstream) = match meta {
+        Some(m) => (m.t1_qpc, m.logical_sub_id, UpstreamState::Held(m)),
+        None => {
+            let reason = if coalesced { UpstreamReadiness::coalesced_held() } else { UpstreamReadiness::held_without_meta() };
+            (0, 0, UpstreamState::Pending(reason))
+        }
+    };
+    // A held wait is never submitter preparation. Start the new trace at drain.
+    let _scope = HeldSubmitScope {
+        saved_entry: ENTRY_QPC.replace(entry),
+        saved_logical: LOGICAL_SUB_ID.replace(logical),
+        saved_sent: SENT.take(),
+        saved_upstream: UPSTREAM.replace(upstream),
+        saved_trace: crate::submitzones::save_and_swap_sub_trace(logical),
+    };
+    run();
+}
+
+/// RAII guard marking a known non-title submission scope (e.g. `Host::execute_own` / `execute_own_present`).
+pub(crate) struct NonTitleScope(crate::hitch::SendOrigin);
+
+impl Drop for NonTitleScope {
+    fn drop(&mut self) {
+        NON_TITLE_ORIGIN.set(self.0);
+    }
+}
+
+/// Enter a known non-title graphics submission scope on the calling thread.
+pub(crate) fn enter_non_title(origin: crate::hitch::SendOrigin) -> NonTitleScope {
+    let prev = NON_TITLE_ORIGIN.replace(origin);
+    NonTitleScope(prev)
+}
+
+#[inline]
+fn current_send_origin() -> crate::hitch::SendOrigin {
+    let nt = NON_TITLE_ORIGIN.get();
+    if nt != crate::hitch::SendOrigin::Unknown { nt } else { crate::hitch::SendOrigin::Title }
 }
 
 /// RAII guard for title queue entry QPC (`T1`).
 pub(crate) struct SubmitEntry(bool);
 
+impl SubmitEntry {
+    pub(crate) fn capture_readiness(&self, lists: &[crate::object::This]) {
+        if self.0 {
+            let t1 = ENTRY_QPC.get();
+            if t1 != 0 {
+                set_pending_upstream(crate::list::capture_upstream_readiness(lists, t1, LOGICAL_SUB_ID.get(), lifecycle::active()));
+            }
+        }
+    }
+}
+
 impl Drop for SubmitEntry {
     fn drop(&mut self) {
         if self.0 {
             ENTRY_QPC.set(0);
+            LOGICAL_SUB_ID.set(0);
+            UPSTREAM.set(UpstreamState::Empty);
+            crate::submitzones::end_sub_trace();
         }
     }
 }
@@ -672,7 +901,12 @@ pub(crate) fn enter_submit() -> SubmitEntry {
     if !times() || ENTRY_QPC.get() != 0 {
         return SubmitEntry(false);
     }
-    ENTRY_QPC.set(crate::hitch::qpc_now());
+    let t1 = crate::hitch::qpc_now();
+    ENTRY_QPC.set(t1);
+    let logical_id = LOGICAL_SUBS.fetch_add(1, Ordering::Relaxed) + 1;
+    LOGICAL_SUB_ID.set(logical_id);
+    UPSTREAM.set(UpstreamState::Empty);
+    crate::submitzones::begin_sub_trace(logical_id, t1);
     SubmitEntry(true)
 }
 
@@ -681,10 +915,17 @@ pub(crate) fn sent_ecl() {
     if !times() {
         return;
     }
-    let mut s = SENT.get();
-    if s.submission != 0 && s.t3_qpc == 0 {
-        s.t3_qpc = crate::hitch::qpc_now();
-        SENT.set(s);
+    let mut updated = false;
+    let t3 = crate::hitch::qpc_now();
+    SENT.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.submission != 0 && s.t3_qpc == 0 {
+            s.t3_qpc = t3;
+            updated = true;
+        }
+    });
+    if updated {
+        crate::submitzones::advance_prep_floor(t3);
     }
 }
 
@@ -695,8 +936,10 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
     if !times() {
         return;
     }
-    if SENT.get().submission == 0 {
-        SENT.set(Sending::now(host, queue));
+    let need = SENT.with(|cell| cell.borrow().submission == 0);
+    if need {
+        let s = Sending::now_traced(host, queue, false, current_send_origin());
+        SENT.with(|cell| *cell.borrow_mut() = s);
     } else {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
@@ -707,7 +950,14 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
 /// What [`sending`] noted for the submission this thread prepared, for its
 /// flight, which lands its lists with it ([`landed`]).
 pub(crate) fn sent_at() -> Sending {
-    SENT.take()
+    let s = SENT.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if s.submission == 0 {
+        let nt = NON_TITLE_ORIGIN.get();
+        if nt != crate::hitch::SendOrigin::Unknown {
+            return Sending::non_title(nt);
+        }
+    }
+    s
 }
 
 /// In a submission's preparing on host queue `queue`, once the lists of
@@ -746,7 +996,9 @@ pub(crate) fn layers_unread() {
     if !on() {
         return;
     }
-    SENT.take();
+    SENT.with(|cell| {
+        *cell.borrow_mut() = Sending::EMPTY;
+    });
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
 }
@@ -755,14 +1007,14 @@ pub(crate) fn layers_unread() {
 /// they ran (`usize::MAX`: behind the last): its lists of the layer's own
 /// that ran before it ([`layers_sent`]), each as [`landed`] lands a list.
 /// `sent`: the flight's [`sent_at`].
-pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) {
+pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: &Sending) {
     if layers.is_empty() {
         return;
     }
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        let s = if layer.ahead && layer.sent.submission != 0 { layer.sent } else { sent };
+        let s = if layer.ahead && layer.sent.submission != 0 { &layer.sent } else { sent };
         landed_on(layer.queue, &layer.zones, s);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
@@ -805,7 +1057,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// After the card ran `list` on host queue `queue`, lists in the order it
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
-pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
+pub(crate) fn landed(queue: usize, list: &HostList, sent: &Sending) {
     if !on() {
         return;
     }
@@ -813,7 +1065,7 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: &Sending) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
@@ -834,7 +1086,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
             end,
-            sent,
+            sent: sent.clone(),
             last: m.marks[m.marks.len() - 1].name.clone(),
         });
     }
@@ -966,17 +1218,34 @@ const SENT_LATE_MS: u64 = 1;
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64, hz: u64) -> Gaps {
+fn between(queue: usize, late: u64, hz: u64) -> (Gaps, crate::hitch::AttributionSummary) {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    let mut attr = crate::hitch::AttributionSummary::default();
+    let qhz = if queue == crate::queues::GRAPHICS { crate::hitch::qpc_hz() } else { 0 };
     let hitch_ticks = if hz > 0 { (hz as f64 * crate::hitch::HITCH_GAP_MS / 1e3) as u64 } else { u64::MAX };
     for s in landed {
+        let same_sub = s.sent.submission != 0 && s.sent.submission == spans.submission;
+        if queue == crate::queues::GRAPHICS && !same_sub {
+            attr.correlate_gap(
+                s.sent.submission,
+                s.sent.origin,
+                s.sent.trace.as_deref(),
+                spans.reach,
+                s.start,
+                s.sent.clock,
+                s.sent.t1_qpc,
+                s.sent.t2_qpc,
+                s.sent.t3_qpc,
+                hz,
+                qhz,
+            );
+        }
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
-            let same_sub = s.sent.submission != 0 && s.sent.submission == spans.submission;
             if gap >= hitch_ticks {
                 crate::hitch::log_gap(
                     queue,
@@ -1034,7 +1303,7 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
             (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
         }
     }
-    gaps
+    (gaps, attr)
 }
 
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
@@ -1048,7 +1317,7 @@ fn between(queue: usize, late: u64, hz: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
-pub(crate) fn report() {
+pub(crate) fn report(draws_per_frame: u64) {
     if !times() {
         return;
     }
@@ -1064,12 +1333,20 @@ pub(crate) fn report() {
     let mut cs_baseline: Vec<(String, f64)> = Vec::new();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut gq_attr = crate::hitch::AttributionSummary::default();
+    let mut gq_ref_unsent_us = 0u64;
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
+        let (gaps, attr) = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000), hz.unwrap_or(0));
+        if queue == crate::queues::GRAPHICS {
+            gq_attr = attr;
+            if let Some(hz) = hz {
+                gq_ref_unsent_us = ((u128::from(gaps.unsent.ticks) * 1_000_000) / u128::from(hz)) as u64;
+            }
+        }
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -1216,6 +1493,8 @@ pub(crate) fn report() {
     crate::host::report_begin(frames);
     crate::draw::report_stand(frames);
     crate::hitch::report_v14(frames);
+    crate::hitch::report_33b(frames, &gq_attr, gq_ref_unsent_us);
+    lifecycle::report(&gq_attr, gq_ref_unsent_us, frames as u64, draws_per_frame);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -1265,6 +1544,214 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+    use crate::hitch::{AttributionSummary, CorrelateOutcome, SendOrigin, SubTraceRecord, TEST_QPC, UpstreamReadiness, WindowValidity};
+    use crate::submitzones::{self, Place};
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn profiling_layout_33e() {
+        use std::mem::{align_of, size_of};
+        eprintln!("layout HeldSubmitMeta={}/{} UpstreamState={}/{} SavedSubTrace={}/{} HeldSubmitScope={}/{} SubTraceRecord={}/{}",
+            size_of::<HeldSubmitMeta>(), align_of::<HeldSubmitMeta>(), size_of::<UpstreamState>(), align_of::<UpstreamState>(),
+            size_of::<submitzones::SavedSubTrace>(), align_of::<submitzones::SavedSubTrace>(),
+            size_of::<HeldSubmitScope>(), align_of::<HeldSubmitScope>(), size_of::<SubTraceRecord>(), align_of::<SubTraceRecord>());
+    }
+
+    fn at(t: u64) {
+        TEST_QPC.set(Some(t));
+    }
+
+    fn ready(t1: u64) -> UpstreamReadiness {
+        UpstreamReadiness {
+            valid_count: 2, c2_close_qpc: t1 - 30, r1_open_qpc: t1 - 20, c1_close_qpc: t1 - 10,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn deferred(t1: u64) -> Arc<HeldSubmitMeta> {
+        at(t1);
+        let _entry = enter_submit();
+        set_pending_upstream(ready(t1));
+        capture_held_meta().unwrap()
+    }
+
+    pub(super) fn send(ord: &AtomicU32, id: u64, t2: u64, ahead: bool) -> Arc<SubTraceRecord> {
+        at(t2);
+        Sending::title_trace(id, ord, ahead, ENTRY_QPC.get(), t2).unwrap()
+    }
+
+    pub(super) fn correlate(s: &mut AttributionSummary, r: &SubTraceRecord, reach: u64) -> CorrelateOutcome {
+        // One tick per microsecond. A plausible fallback must never rescue a mixed origin.
+        let t = r.t2_qpc;
+        s.correlate_gap(r.submission, SendOrigin::Title, Some(r), reach, t, t, 100, t, t, 1_000_000, 1_000_000)
+    }
+
+    #[test]
+    fn upstream_33d1a_nested_drains_restore_pending_claimed_sending_and_open_stage() {
+        let ord = AtomicU32::new(0);
+        let held = deferred(100);
+        let inner_id = held.logical_sub_id;
+        at(200);
+        let entry = enter_submit();
+        let outer_id = LOGICAL_SUB_ID.get();
+        assert_ne!(inner_id, outer_id);
+        set_pending_upstream(ready(200));
+        SENT.set(Sending { submission: 77, clock: 78, behind: WAIT_COPY, ..Sending::EMPTY });
+        let zone = submitzones::enter(Place::Queue);
+        at(210);
+        submitzones::to(Place::Release);
+        at(220);
+        let mut summary = AttributionSummary::default();
+        with_held_submit(Some(held.clone()), false, || {
+            assert_eq!(sent_at().submission, 0);
+            assert_eq!((ENTRY_QPC.get(), LOGICAL_SUB_ID.get()), (100, inner_id));
+            at(230);
+            let _inner = submitzones::enter(Place::TexDrain);
+            let r = send(&ord, 1, 240, false);
+            assert_eq!((r.logical_sub_id, r.t1_qpc, r.prep_start_qpc), (inner_id, 100, 220));
+            assert_eq!(r.upstream, Some(ready(100)));
+            assert_eq!(r.spans.len(), 1);
+            let sp = r.spans[0];
+            assert_eq!((sp.place, sp.start_qpc, sp.end_qpc), (Place::TexDrain as u8, 230, 240));
+            assert_eq!(correlate(&mut summary, &r, 50), CorrelateOutcome::Attributed);
+            SENT.set(Sending { submission: 88, ..Sending::EMPTY });
+            at(250);
+        });
+        assert_eq!((ENTRY_QPC.get(), LOGICAL_SUB_ID.get()), (200, outer_id));
+        let restored = sent_at();
+        assert_eq!((restored.submission, restored.clock, restored.behind), (77, 78, WAIT_COPY));
+        let outer = send(&ord, 2, 260, false);
+        assert_eq!((outer.logical_sub_id, outer.t1_qpc, outer.prep_start_qpc), (outer_id, 200, 200));
+        assert_eq!(outer.upstream, Some(ready(200)));
+        let spans: Vec<_> = outer.spans.iter().map(|s| (s.place, s.start_qpc, s.end_qpc)).collect();
+        assert_eq!(spans, [(Place::Queue as u8, 200, 210), (Place::Release as u8, 210, 220), (Place::Release as u8, 250, 260)]);
+        assert_eq!(correlate(&mut summary, &outer, 240), CorrelateOutcome::Attributed);
+
+        // A later release must restore the already-claimed outer and its incremental floor.
+        SENT.set(Sending { submission: 2, trace: Some(outer.clone()), ..Sending::EMPTY });
+        at(270);
+        with_held_submit(Some(held), false, || {
+            let r = send(&ord, 3, 280, false);
+            assert_eq!((r.logical_sub_id, r.t1_qpc), (inner_id, 100));
+            assert_eq!(r.upstream, Some(UpstreamReadiness::secondary_send()));
+            assert!(r.spans.is_empty());
+            assert_eq!(correlate(&mut summary, &r, 260), CorrelateOutcome::Attributed);
+        });
+        assert!(Arc::ptr_eq(&sent_at().trace.unwrap(), &outer));
+        let last = send(&ord, 4, 300, false);
+        assert_eq!((last.logical_sub_id, last.t1_qpc, last.prep_start_qpc), (outer_id, 200, 260));
+        assert_eq!(last.upstream, Some(UpstreamReadiness::secondary_send()));
+        assert_eq!(correlate(&mut summary, &last, 280), CorrelateOutcome::Attributed);
+        drop(zone);
+        drop(entry);
+        assert_eq!((ENTRY_QPC.get(), LOGICAL_SUB_ID.get()), (0, 0));
+        assert!(submitzones::snapshot_sub_trace(310).is_none());
+        TEST_QPC.set(None);
+
+        assert_eq!(summary.ordinals.map(|o| o.unsent_qpc), [190, 20, 20, 20, 0]);
+        assert_eq!(summary.ordinals.map(|o| o.count), [1, 1, 1, 1, 0]);
+        assert_eq!(summary.up_ordinals[0], crate::hitch::UpstreamOrdinalStats {
+            up_qpc: 50, multi_pending_qpc: 20, single_pending_qpc: 20, single_pre_open_qpc: 10,
+            single_open_qpc: 10, all_closed_qpc: 10, unmatched_qpc: 0,
+        });
+        assert_eq!(summary.up_ordinals.map(|o| o.up_qpc), [50, 0, 0, 0, 0]);
+        assert_eq!((summary.total_unsent_qpc, summary.upstream_exposed_qpc, summary.prior_send_exposed_qpc), (250, 50, 130));
+        assert_eq!((summary.reconcile_err_qpc, summary.up_reconcile_err_qpc), (0, 0));
+        assert_eq!(summary.reconcile_against_reference(1_000_000, 250).delta_us, 0);
+        assert_eq!(summary.validate(1_000_000, 250), WindowValidity::Valid);
+        assert_eq!(summary.validate_upstream(1_000_000, 250), WindowValidity::Valid);
+    }
+
+    #[test]
+    fn upstream_33d1a_prefix_suffix_separate_releases_and_same_origin_coalescing() {
+        let ord = AtomicU32::new(0);
+        at(100);
+        let entry = enter_submit();
+        set_pending_upstream(ready(100));
+        let prefix = send(&ord, 1, 110, true);
+        let main = send(&ord, 2, 120, false);
+        assert_eq!((prefix.ordinal, main.ordinal), (1, 1));
+        assert!(prefix.is_ahead && !main.is_ahead);
+        assert_eq!(prefix.queue, crate::queues::GRAPHICS as u8);
+        assert_eq!(prefix.upstream, Some(ready(100)));
+        assert_eq!(main.upstream, Some(UpstreamReadiness::secondary_send()));
+        let suffix = capture_held_meta().unwrap();
+        drop(entry);
+        with_held_submit(Some(suffix), false, || {
+            let r = send(&ord, 3, 130, false);
+            assert_eq!((r.logical_sub_id, r.t1_qpc, r.ordinal), (prefix.logical_sub_id, 100, 2));
+            assert_eq!(r.upstream, Some(UpstreamReadiness::secondary_send()));
+        });
+
+        let held = deferred(200);
+        with_held_submit(Some(held.clone()), false, || {}); // No graphics send, no claim.
+        let mut first = Some(held.clone());
+        merge_held_meta(&mut first, Some(held.clone()));
+        with_held_submit(first, true, || {
+            let owner = send(&ord, 4, 210, false);
+            assert_eq!((owner.t1_qpc, owner.upstream), (200, Some(ready(200))));
+            assert_eq!(send(&ord, 5, 220, false).upstream, Some(UpstreamReadiness::secondary_send()));
+        });
+        std::thread::spawn(move || {
+            at(230);
+            with_held_submit(Some(held), false, || {
+                let r = send(&ord, 6, 240, false);
+                assert_eq!((r.t1_qpc, r.ordinal, r.upstream), (200, 5, Some(UpstreamReadiness::secondary_send())));
+            });
+        }).join().unwrap();
+        TEST_QPC.set(None);
+    }
+
+    #[test]
+    fn upstream_33d1a_mixed_and_missing_held_timing_cannot_validate() {
+        let a = deferred(100);
+        let b = deferred(150);
+        let mut meta = Some(a.clone());
+        merge_held_meta(&mut meta, Some(b.clone()));
+        assert!(meta.is_none());
+        let ord = AtomicU32::new(0);
+        // A good sibling makes this a covered window even if the held send is hidden.
+        at(160);
+        let entry = enter_submit();
+        set_pending_upstream(ready(160));
+        let sibling = send(&ord, 9, 170, false);
+        let mut covered = AttributionSummary::default();
+        assert_eq!(correlate(&mut covered, &sibling, 110), CorrelateOutcome::Attributed);
+        assert_eq!(covered.validate_upstream(1_000_000, 60), WindowValidity::Valid);
+        drop(entry);
+        for mixed in [true, false] {
+            at(200);
+            with_held_submit(None, mixed, || {
+                for (id, reach, gap) in [(1, 205, 5), (2, 0, 0)] {
+                    let r = send(&ord, id, 210, false);
+                    assert_eq!((r.t1_qpc, r.logical_sub_id), (0, 0));
+                    let mut s = covered;
+                    assert_eq!(correlate(&mut s, &r, reach), CorrelateOutcome::MissingTimestamps);
+                    assert_eq!((s.missing_t1_count, s.missing_unsent_qpc), (1, gap));
+                    assert_eq!(s.up_reasons.coalesced_held, u64::from(mixed));
+                    assert_eq!(s.up_reasons.held_no_meta, u64::from(!mixed));
+                    assert_eq!(s.ordinals, covered.ordinals);
+                    assert_eq!(s.up_ordinals, covered.up_ordinals);
+                    assert_eq!(s.reconcile_against_reference(1_000_000, 60 + gap).delta_us, 0);
+                    assert_eq!(s.validate(1_000_000, 60 + gap), WindowValidity::Inconclusive);
+                    assert_eq!(s.validate_upstream(1_000_000, 60 + gap), WindowValidity::Inconclusive);
+                }
+            });
+        }
+        for original in [a, b] {
+            let t1 = original.t1_qpc;
+            with_held_submit(Some(original), false, || {
+                let r = send(&ord, 3, 230, false);
+                assert_eq!((r.t1_qpc, r.upstream), (t1, Some(UpstreamReadiness::secondary_send())));
+            });
+        }
+        TEST_QPC.set(None);
     }
 }
 

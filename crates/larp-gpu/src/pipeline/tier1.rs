@@ -14,7 +14,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+#[cfg(feature = "perf-instrumentation")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
@@ -132,16 +134,22 @@ pub(crate) const TARGET_HASHES: [&str; 100] = [
     "5ee34f7a7bdae85b",
 ];
 
+#[cfg(feature = "perf-instrumentation")]
 const NUM_TARGETS: usize = TARGET_HASHES.len();
 
 /// Hard cap on unique Tier-1 PSO creations per run.
 pub(crate) const MAX_TIER1_PSOS: u64 = 192;
 
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static USED: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
+#[cfg(feature = "perf-instrumentation")]
 static FALLBACK: [AtomicU64; NUM_TARGETS] = [const { AtomicU64::new(0) }; NUM_TARGETS];
+#[cfg(feature = "perf-instrumentation")]
 static CREATED: [AtomicBool; NUM_TARGETS] = [const { AtomicBool::new(false) }; NUM_TARGETS];
 
 pub(crate) struct SpecializedDxil {
@@ -166,6 +174,7 @@ pub(crate) struct Tier1Variant {
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) stage_idx: usize,
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) target_idx: usize,
     #[allow(dead_code)]
     pub(crate) user_dword: u32,
@@ -206,11 +215,13 @@ pub(crate) fn target_index(hash: &str) -> Option<usize> {
     TARGET_HASHES.iter().position(|&h| h == hash)
 }
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline]
 pub(crate) fn record_created(target_idx: usize) {
     CREATED[target_idx].store(true, Relaxed);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline]
 pub(crate) fn is_created(hash: &str) -> bool {
     target_index(hash).is_some_and(|i| CREATED[i].load(Relaxed))
@@ -437,11 +448,13 @@ pub(crate) fn cached_create_pso(
         && !bytes.is_empty()
         && let Ok(pso) = make(Some(&bytes))
     {
+        #[cfg(feature = "perf-instrumentation")]
         CACHE_HITS.fetch_add(1, Relaxed);
         return Ok(pso);
     }
 
     let pso = make(None)?;
+    #[cfg(feature = "perf-instrumentation")]
     CACHE_MISSES.fetch_add(1, Relaxed);
 
     if let Some(p) = &path
@@ -462,48 +475,63 @@ pub(crate) fn cached_create_pso(
     Ok(pso)
 }
 
+#[cfg(feature = "perf-instrumentation")]
 static FWD_FINAL_OWN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static FB_DIRTY_CBV: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static FB_GUARD: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static FB_OOB: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static FB_CBV_UNRES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static FB_NO_SLOT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fwd_final_own() {
     FWD_FINAL_OWN.fetch_add(1, Relaxed);
 }
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fb_dirty_cbv() {
     FB_DIRTY_CBV.fetch_add(1, Relaxed);
 }
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fb_guard() {
     FB_GUARD.fetch_add(1, Relaxed);
 }
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fb_oob() {
     FB_OOB.fetch_add(1, Relaxed);
 }
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fb_cbv_unres() {
     FB_CBV_UNRES.fetch_add(1, Relaxed);
 }
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fb_no_slot() {
     FB_NO_SLOT.fetch_add(1, Relaxed);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_used(target_idx: usize) {
     USED[target_idx].fetch_add(1, Relaxed);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_fallback(target_idx: usize) {
     FALLBACK[target_idx].fetch_add(1, Relaxed);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report(frames: f64) {
     if !crate::cardzones::times() || frames <= 0.0 {
         return;

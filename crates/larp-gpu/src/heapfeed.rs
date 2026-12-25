@@ -103,6 +103,7 @@ impl Event {
 }
 
 /// How many [`Event`]s there are.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const EVENTS: usize = 9;
 
 /// Whether the title-side hooks are all in ([`hooked`]).
@@ -251,7 +252,11 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new(
+        "upload memory of the fed graphics heap",
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        uploads_made,
+    ),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -319,21 +324,29 @@ fn early_due(queued: u64) -> bool {
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const REFUSED: usize = 2 * EVENTS;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const DROPPED: usize = 2 * EVENTS + 2;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const FAULTED: usize = 2 * EVENTS + 4;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const HELD_US: usize = 2 * EVENTS + 5;
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`Staging`]'s note of an upload buffer made.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn uploads_made(arena: bool, bytes: u64) {
     let i = usize::from(!arena);
     MADE[i].fetch_add(1, Ordering::Relaxed);
@@ -349,6 +362,7 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
@@ -925,6 +939,8 @@ fn copy_parts(at: u64, len: u64, start: usize, own: &[(usize, usize)]) -> Outsid
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
+    #[cfg(not(any(feature = "perf-instrumentation", feature = "diagnostics")))]
+    let _ = event;
     if len == 0 || !on() {
         return;
     }
@@ -939,15 +955,20 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut at = address;
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                count(DROPPED, 1);
+                count(DROPPED + 1, len as u64);
+            }
             return;
         };
         let heap_end = heap.end;
@@ -956,13 +977,17 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             let mut kept = 0;
             for (a, b) in pieces {
                 match feed.queue(start, heap_end, a, b, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                        {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -976,16 +1001,20 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             }
             // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
             }
         }
         drop(feed);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1922,6 +1951,7 @@ pub(crate) fn report(frames: f64) {
 /// the microseconds announcements held the feed's lock. (What the copy
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
@@ -1975,6 +2005,7 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    #[cfg(feature = "perf-instrumentation")]
     lie_line(frames);
 }
 
@@ -1985,14 +2016,18 @@ pub(crate) fn line(frames: f64) {
 /// upload piece also begins where that copy's ends), within [`LIE_NEAR`]
 /// bytes behind it and those bytes, within [`LIE_CLOSE`] and those bytes,
 /// and further.
+#[cfg(feature = "perf-instrumentation")]
 static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+#[cfg(feature = "perf-instrumentation")]
 const LIE_NEAR: u64 = 64;
+#[cfg(feature = "perf-instrumentation")]
 const LIE_CLOSE: u64 = 4096;
 
 /// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
+#[cfg(feature = "perf-instrumentation")]
 fn lie(queued: &[Queued]) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
@@ -2025,6 +2060,7 @@ fn lie(queued: &[Queued]) {
 }
 
 /// Behind [`line`], where sends were counted ([`lie`]).
+#[cfg(feature = "perf-instrumentation")]
 fn lie_line(frames: f64) {
     let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c[0] == 0.0 {
@@ -2141,6 +2177,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     };
     drop(dropped_own);
     let (queued, buffer) = result?;
+    #[cfg(feature = "perf-instrumentation")]
     if crate::cardzones::times() {
         lie(&queued);
     }

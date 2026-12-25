@@ -78,16 +78,21 @@ fn emit_timed_slice(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
     batch: bool,
-    timed: bool,
+    _timed: bool,
     copy: impl FnMut(usize, u64),
 ) -> u64 {
+    #[cfg(feature = "perf-instrumentation")]
     let mut sort_ns = 0u64;
+    #[cfg(not(feature = "perf-instrumentation"))]
+    let sort_ns = 0;
     if batch && run.len() > 2 {
-        let t = timed.then(std::time::Instant::now);
+        #[cfg(feature = "perf-instrumentation")]
+        let t = _timed.then(std::time::Instant::now);
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
         });
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(t) = t {
             sort_ns = t.elapsed().as_nanos() as u64;
         }

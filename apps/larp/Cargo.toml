@@ -32,6 +32,8 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]
+# Optional card and CPU timings. Gameplay ships without the instrumentation.
+perf-instrumentation = ["larp-gpu/perf-instrumentation", "larp-hle/perf-instrumentation"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -44,7 +46,7 @@ diagnostics = [
 # A Tracy profiler client (`larp-tracy`): zones, frame marks, plots and
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
-tracy = ["larp-tracy/tracy"]
+tracy = ["larp-tracy/tracy", "perf-instrumentation"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]

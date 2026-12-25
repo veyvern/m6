@@ -106,6 +106,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the card's time in the copy [`before_target_draw`] records goes
 /// under (`crate::cardzones`): the draw behind it takes a mark of its own.
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) const CARD_COPY: &str =
     "layer: frame generation's copy of the colour without the interface";
 
@@ -169,6 +170,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
+    #[cfg(feature = "perf-instrumentation")]
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.

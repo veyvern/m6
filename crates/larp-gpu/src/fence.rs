@@ -230,6 +230,7 @@ pub(crate) fn set(this: This, value: u64) {
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     wake_address((&raw const fence.value).cast());
+    #[cfg(feature = "perf-instrumentation")]
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

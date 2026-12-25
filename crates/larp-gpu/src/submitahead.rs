@@ -27,8 +27,11 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+#[cfg(feature = "perf-instrumentation")]
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Mutex, OnceLock};
+#[cfg(feature = "perf-instrumentation")]
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
@@ -94,9 +97,25 @@ enum Work {
     Present(Box<dyn FnOnce() + Send>),
 }
 
+struct Queued {
+    work: Work,
+    #[cfg(feature = "perf-instrumentation")]
+    at: Instant,
+}
+
+impl Queued {
+    fn new(work: Work) -> Self {
+        Self {
+            work,
+            #[cfg(feature = "perf-instrumentation")]
+            at: Instant::now(),
+        }
+    }
+}
+
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
-    queue: VecDeque<(Work, Instant)>,
+    queue: VecDeque<Queued>,
     pushed: u64,
     done: u64,
     presents_pushed: u64,
@@ -142,28 +161,45 @@ pub(crate) enum Drain {
 }
 
 // Per-interval telemetry counters.
+#[cfg(feature = "perf-instrumentation")]
 const CALLS: usize = 0;
+#[cfg(feature = "perf-instrumentation")]
 const LISTS: usize = 1;
+#[cfg(feature = "perf-instrumentation")]
 const OTHER: usize = 2;
+#[cfg(feature = "perf-instrumentation")]
 const TAKE_US: usize = 3;
+#[cfg(feature = "perf-instrumentation")]
 const RUN_US: usize = 4;
+#[cfg(feature = "perf-instrumentation")]
 const DELAY_US: usize = 5;
+#[cfg(feature = "perf-instrumentation")]
 const DELAY_MOST_US: usize = 6;
+#[cfg(feature = "perf-instrumentation")]
 const QUEUED_MOST: usize = 7;
+#[cfg(feature = "perf-instrumentation")]
 const FULL: usize = 8;
+#[cfg(feature = "perf-instrumentation")]
 const FULL_US: usize = 9;
+#[cfg(feature = "perf-instrumentation")]
 const RUNS: usize = 10;
 /// Drains that waited, and their microseconds, by [`Drain`] (2 slots each).
+#[cfg(feature = "perf-instrumentation")]
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
+#[cfg(feature = "perf-instrumentation")]
 const LATE: usize = DRAINS + 8;
+#[cfg(feature = "perf-instrumentation")]
 const N: usize = LATE + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
+#[cfg(feature = "perf-instrumentation")]
 const LATE_US: u64 = 8_000;
 
+#[cfg(feature = "perf-instrumentation")]
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+#[cfg(feature = "perf-instrumentation")]
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
 }
@@ -188,31 +224,41 @@ fn push(work: Work) {
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
+        #[cfg(feature = "perf-instrumentation")]
         let began = Instant::now();
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(FULL, 1);
-        add(FULL_US, began.elapsed().as_micros() as u64);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            add(FULL, 1);
+            add(FULL_US, began.elapsed().as_micros() as u64);
+        }
     }
-    line.queue.push_back((work, Instant::now()));
+    line.queue.push_back(Queued::new(work));
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
+    #[cfg(feature = "perf-instrumentation")]
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
-pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
-    add(CALLS, 1);
-    add(LISTS, ahead.lists() as u64);
+pub(crate) fn push_lists(ahead: crate::queue::Ahead, #[cfg(feature = "perf-instrumentation")] began: Instant) {
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        add(CALLS, 1);
+        add(LISTS, ahead.lists() as u64);
+    }
     push(Work::Lists(ahead));
+    #[cfg(feature = "perf-instrumentation")]
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+    #[cfg(feature = "perf-instrumentation")]
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
 }
@@ -226,25 +272,34 @@ pub(crate) fn push_present(call: impl FnOnce() + Send + 'static) {
     }
     let mut line = lock();
     if line.presents_pushed > line.presents_done {
+        #[cfg(feature = "perf-instrumentation")]
         let began = Instant::now();
         while line.presents_pushed > line.presents_done {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(DRAINS + 2 * Drain::Present as usize, 1);
-        add(DRAINS + 2 * Drain::Present as usize + 1, began.elapsed().as_micros() as u64);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            add(DRAINS + 2 * Drain::Present as usize, 1);
+            add(DRAINS + 2 * Drain::Present as usize + 1, began.elapsed().as_micros() as u64);
+        }
     }
     if line.queue.len() >= MOST_QUEUED {
+        #[cfg(feature = "perf-instrumentation")]
         let began = Instant::now();
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(FULL, 1);
-        add(FULL_US, began.elapsed().as_micros() as u64);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            add(FULL, 1);
+            add(FULL_US, began.elapsed().as_micros() as u64);
+        }
     }
-    line.queue.push_back((Work::Present(Box::new(call)), Instant::now()));
+    line.queue.push_back(Queued::new(Work::Present(Box::new(call))));
     line.pushed += 1;
     line.presents_pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
+    #[cfg(feature = "perf-instrumentation")]
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
@@ -259,7 +314,8 @@ pub(crate) fn drain(why: Drain) {
     wait_all(why);
 }
 
-fn wait_all(why: Drain) {
+fn wait_all(_why: Drain) {
+    #[cfg(feature = "perf-instrumentation")]
     let began = Instant::now();
     let mut line = lock();
     let target = line.pushed;
@@ -270,8 +326,11 @@ fn wait_all(why: Drain) {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
-    add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    #[cfg(feature = "perf-instrumentation")]
+    {
+        add(DRAINS + 2 * _why as usize, 1);
+        add(DRAINS + 2 * _why as usize + 1, began.elapsed().as_micros() as u64);
+    }
 }
 
 fn run(work: Work) -> bool {
@@ -302,23 +361,27 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (work, at) = {
+        let queued = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some(queued) = line.queue.pop_front() else { continue };
+            queued
         };
-        let delay = at.elapsed().as_micros() as u64;
-        add(RUNS, 1);
-        add(DELAY_US, delay);
-        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
-        if delay > LATE_US {
-            add(LATE, 1);
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            let delay = queued.at.elapsed().as_micros() as u64;
+            add(RUNS, 1);
+            add(DELAY_US, delay);
+            STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+            if delay > LATE_US {
+                add(LATE, 1);
+            }
         }
+        #[cfg(feature = "perf-instrumentation")]
         let began = Instant::now();
-        let is_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))) {
+        let is_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(queued.work))) {
             Ok(p) => p,
             Err(_) => {
                 // Mirror the title-thread FFI boundary where unwinding is impossible.
@@ -326,6 +389,7 @@ fn worker() {
                 std::process::abort();
             }
         };
+        #[cfg(feature = "perf-instrumentation")]
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
@@ -340,6 +404,7 @@ fn worker() {
 }
 
 /// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;

@@ -95,6 +95,11 @@ enum PixOp {
     EndEvent,
 }
 
+#[cfg(feature = "perf-instrumentation")]
+type HeldMeta = Option<std::sync::Arc<crate::cardzones::HeldSubmitMeta>>;
+#[cfg(not(feature = "perf-instrumentation"))]
+type HeldMeta = ();
+
 /// One thing a waiting queue holds back.
 enum Held<L = crate::list::Detached> {
     /// The queue waits for the fence to reach the value.
@@ -106,7 +111,7 @@ enum Held<L = crate::list::Detached> {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<L>, Vec<usize>, [u64; 2]),
+    Run(Vec<L>, Vec<usize>, [u64; 2], HeldMeta),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -159,18 +164,22 @@ pub(crate) enum Releaser {
 
 /// Since the last frame-rate line: microseconds spent waiting to take
 /// [`RELEASING`], by [`Releaser`].
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+fn releasing(_by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
-    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+    RELEASE_WAITED[_by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     one
 }
 
 /// For the frame-rate line: [`RELEASE_WAITED`] since the last one, and
 /// zeroed.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn release_waited() -> [u64; 5] {
     RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
 }
@@ -219,13 +228,16 @@ fn watch_values() {
             })
         });
         if met {
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen <= 4 || seen.is_power_of_two() {
-                tracing::debug!(
-                    times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
-                );
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                if seen <= 4 || seen.is_power_of_two() {
+                    tracing::debug!(
+                        times = seen,
+                        "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+                    );
+                }
             }
             release_held(false, Releaser::Watcher);
         }
@@ -291,10 +303,15 @@ fn submit_cut(this: This, lists: &[This]) {
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
     if crate::submitahead::on() {
+        #[cfg(feature = "perf-instrumentation")]
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
         crate::dlssfg::submitted(lists);
-        crate::submitahead::push_lists(ahead, began);
+        crate::submitahead::push_lists(
+            ahead,
+            #[cfg(feature = "perf-instrumentation")]
+            began,
+        );
         return;
     }
     let held = lock(&queue(this).held);
@@ -351,22 +368,29 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::debug!(
-                kind = queue(this).kind,
-                lists = lists.len(),
-                run_at_once = first,
-                parts = parts.len(),
-                waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
-                "queues: a submission is given to its queue part by part (its lists wait for memory values)"
-            );
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::debug!(
+                    kind = queue(this).kind,
+                    lists = lists.len(),
+                    run_at_once = first,
+                    parts = parts.len(),
+                    waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
+                    "queues: a submission is given to its queue part by part (its lists wait for memory values)"
+                );
+            }
         }
+        #[cfg(feature = "perf-instrumentation")]
+        let held_meta = crate::cardzones::capture_held_meta();
+        #[cfg(not(feature = "perf-instrumentation"))]
+        let held_meta = ();
         {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], held_meta.clone()));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -402,6 +426,8 @@ fn coalesce_ready_runs<L>(
     lists: &mut Vec<L>,
     order: &mut Vec<usize>,
     after: &mut [u64; 2],
+    #[cfg(feature = "perf-instrumentation")]
+    meta: &mut HeldMeta,
     fence_value: impl Fn(This) -> u64,
     value_met: impl Fn(&crate::list::ValueWait) -> Option<[u64; 2]>,
 ) -> usize {
@@ -439,9 +465,13 @@ fn coalesce_ready_runs<L>(
         }
         // Consumed met `Held::Wait` entries drop their `FenceRef` cleanly here.
         held.drain(..scan);
-        let Held::Run(next_lists, next_order, next_after) = held.remove(0) else {
+        let Held::Run(next_lists, next_order, next_after, _next_meta) = held.remove(0) else {
             unreachable!("scan stopped at Held::Run");
         };
+        #[cfg(feature = "perf-instrumentation")]
+        if meta.is_some() || _next_meta.is_some() {
+            crate::cardzones::merge_held_meta(meta, _next_meta);
+        }
         for (b, a) in bridged_after.iter_mut().zip(next_after) {
             *b = (*b).max(a);
         }
@@ -495,7 +525,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -514,57 +544,66 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(mut lists, mut order, mut after) => {
-                        let coalesced = coalesce_ready_runs(
+                    Held::Run(mut lists, mut order, mut after, _meta) => {
+                        #[cfg(feature = "perf-instrumentation")]
+                        let mut meta = _meta;
+                        let _coalesced = coalesce_ready_runs(
                             &mut held,
                             &mut lists,
                             &mut order,
                             &mut after,
+                            #[cfg(feature = "perf-instrumentation")]
+                            &mut meta,
                             crate::fence::value,
                             value_met,
                         );
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        #[cfg(feature = "diagnostics")]
-                        if coalesced > 0 {
-                            crate::copystat::add(crate::copystat::C::PartsTogether, coalesced as u64);
-                        }
-                        let _ = coalesced;
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
+                        let run = || {
+                            // Diagnostics: the fed heap's check names the
+                            // lists a released part (`crate::heapfeed::Released`).
+                            #[cfg(feature = "diagnostics")]
+                            let _released = crate::heapfeed::Released::part();
+                            #[cfg(feature = "diagnostics")]
+                            crate::capture::op(q, || {
+                                format!(
+                                    "RUN held submission of {} lists (forced {all})",
+                                    order.len()
+                                )
+                            });
+                            #[cfg(feature = "diagnostics")]
+                            if _coalesced > 0 {
+                                crate::copystat::add(crate::copystat::C::PartsTogether, _coalesced as u64);
                             }
-                        }
+                            if crate::host::late()
+                                && let Some(host) = crate::host::host()
+                            {
+                                // Not waited for: the host keeps the lists
+                                // until they are settled.
+                                // SAFETY: a live queue, as above.
+                                let kind = unsafe { (*(q as *const Queue)).kind };
+                                host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            } else {
+                                let _ = after;
+                                let ran = {
+                                    let runs: Vec<&crate::host::HostList> =
+                                        order.iter().map(|&i| lists[i].host()).collect();
+                                    match crate::host::host() {
+                                        Some(host) => {
+                                            host.execute(&runs);
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                // They have run: their host lists are used again.
+                                if ran {
+                                    crate::list::recycle(lists, &order);
+                                }
+                            }
+                        };
+                        #[cfg(feature = "perf-instrumentation")]
+                        crate::cardzones::with_held_submit(meta, _coalesced > 0, run);
+                        #[cfg(not(feature = "perf-instrumentation"))]
+                        run();
                         if all {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -613,6 +652,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
@@ -649,6 +689,7 @@ fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
@@ -690,7 +731,7 @@ pub(crate) fn held_report() -> Vec<String> {
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
             Some(Held::Pix(op)) => match op {
                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
@@ -838,12 +879,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
-    let _entry_qpc = crate::cardzones::enter_submit();
+    #[cfg(feature = "perf-instrumentation")]
+    let entry = crate::cardzones::enter_submit();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        #[cfg(feature = "perf-instrumentation")]
+        entry.capture_readiness(lists);
         larp_tracy::title_thread_name("title: submits");
+        #[cfg(feature = "perf-instrumentation")]
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -858,7 +904,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            #[cfg(feature = "perf-instrumentation")]
+            let meta = crate::cardzones::capture_held_meta();
+            #[cfg(not(feature = "perf-instrumentation"))]
+            let meta = ();
+            Held::Run(taken, order, [0; 2], meta)
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -1034,8 +1084,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+    #[cfg(feature = "perf-instrumentation")]
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    #[cfg(feature = "perf-instrumentation")]
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
@@ -1071,7 +1124,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+    #[cfg(feature = "perf-instrumentation")]
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
@@ -1086,6 +1141,7 @@ fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1102,6 +1158,7 @@ fn wait_now(this: This, fence: This, value: u64) {
             }
             behind
         };
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1273,7 +1330,9 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    #[cfg(feature = "perf-instrumentation")]
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+    #[cfg(feature = "perf-instrumentation")]
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::cbattr::on_present();
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
@@ -1352,7 +1411,8 @@ extern "system" fn present(
         // met at a present" (each wait passed so, the first 16) and "a queue
         // still held a submission at a present" (once).
         release_held_at_present(crate::host::late());
-        if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
+        #[cfg(feature = "diagnostics")]
+        if frame.is_power_of_two() {
             let (draws, dispatches) = crate::list::take_counts();
             let (drawn, dispatched) = {
                 static DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -1464,6 +1524,7 @@ pub(crate) struct Ahead {
     to: usize,
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
+    #[cfg(feature = "perf-instrumentation")]
     lists: usize,
 }
 
@@ -1482,10 +1543,12 @@ impl Ahead {
             to: crate::queues::for_kind(queue(this).kind),
             head,
             tail,
+            #[cfg(feature = "perf-instrumentation")]
             lists: lists.len(),
         }
     }
 
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn lists(&self) -> usize {
         self.lists
     }
@@ -1507,12 +1570,12 @@ impl Ahead {
         {
             let mut held = lock(&queue(this).held);
             for (taken, order) in behind {
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], Default::default()));
                 pushed = true;
             }
             for (waits, taken, order) in self.tail {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], Default::default()));
                 pushed = true;
             }
         }
@@ -1607,6 +1670,18 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiling_layout_33e() {
+        use std::mem::{align_of, needs_drop, size_of};
+        assert_eq!(needs_drop::<HeldMeta>(), cfg!(feature = "perf-instrumentation"));
+        #[cfg(not(feature = "perf-instrumentation"))]
+        assert_eq!((size_of::<HeldMeta>(), align_of::<HeldMeta>()), (0, 1));
+        #[cfg(feature = "perf-instrumentation")]
+        assert_eq!(size_of::<HeldMeta>(), size_of::<usize>());
+        eprintln!("layout Held={}/{} HeldMeta={}/{}", size_of::<Held>(), align_of::<Held>(),
+            size_of::<HeldMeta>(), align_of::<HeldMeta>());
+    }
 
     const SRGB: u32 = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 
@@ -2136,6 +2211,40 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(feature = "perf-instrumentation")]
+    #[test]
+    fn upstream_33d1a_coalescing_keeps_only_a_single_shared_origin() {
+        use crate::cardzones::{capture_held_meta, enter_submit};
+        use crate::hitch::TEST_QPC;
+        use std::sync::Arc;
+
+        let origin = || {
+            TEST_QPC.set(Some(100)); // Equal T1 does not prove equal identity.
+            let entry = enter_submit();
+            entry.capture_readiness(&[]);
+            capture_held_meta().unwrap()
+        };
+        let a = origin();
+        let b = origin();
+        let mut meta = Some(a.clone());
+        let mut lists = vec![1];
+        let mut order = vec![0];
+        let mut after = [1, 0];
+        for (id, next) in [(2, a.clone()), (3, b)] {
+            let mut held = vec![Held::Run(vec![id], vec![0], [0, id], Some(next))];
+            let count = coalesce_ready_runs(
+                &mut held, &mut lists, &mut order, &mut after, &mut meta, crate::fence::value, |_| None,
+            );
+            assert_eq!(count, 1);
+            if id == 2 {
+                assert!(Arc::ptr_eq(meta.as_ref().unwrap(), &a));
+            }
+        }
+        assert!(meta.is_none());
+        assert_eq!((lists, order, after), (vec![1, 2, 3], vec![0, 1, 2], [1, 3]));
+        TEST_QPC.set(None);
+    }
+
     #[test]
     fn drain_coalesces_consecutive_ready_runs_and_stops_at_signals_pix_and_unmet_waits() {
         let make_fence = |initial: u64| -> This {
@@ -2169,10 +2278,10 @@ mod tests {
         let mut held: Vec<Held<u32>> = vec![
             Held::Wait(crate::fence::FenceRef::retain(met_wait), 5),
             Held::Value(crate::list::ValueWait::for_test(1)),
-            Held::Run(vec![30, 40], vec![1, 0], [8, 2]),
-            Held::Run(vec![50], vec![0], [4, 9]),
+            Held::Run(vec![30, 40], vec![1, 0], [8, 2], Default::default()),
+            Held::Run(vec![50], vec![0], [4, 9], Default::default()),
             Held::Signal(crate::fence::FenceRef::retain(sig_fence), 7),
-            Held::Run(vec![60], vec![0], [100, 100]),
+            Held::Run(vec![60], vec![0], [100, 100], Default::default()),
         ];
         assert_eq!(refs(met_wait), 2);
         assert_eq!(refs(sig_fence), 2);
@@ -2185,6 +2294,8 @@ mod tests {
             &mut lists,
             &mut order,
             &mut after,
+            #[cfg(feature = "perf-instrumentation")]
+            &mut None,
             crate::fence::value,
             |wait| (wait.test_address() == 1).then_some([6, 3]),
         );
@@ -2199,31 +2310,31 @@ mod tests {
 
         let mut pix_held: Vec<Held<u32>> = vec![
             Held::Pix(PixOp::EndEvent),
-            Held::Run(vec![99], vec![0], [50, 50]),
+            Held::Run(vec![99], vec![0], [50, 50], Default::default()),
         ];
         assert_eq!(
-            coalesce_ready_runs(&mut pix_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| Some([0, 0])),
+            coalesce_ready_runs(&mut pix_held, &mut lists, &mut order, &mut after, #[cfg(feature = "perf-instrumentation")] &mut None, crate::fence::value, |_| Some([0, 0])),
             0
         );
         assert_eq!(pix_held.len(), 2);
 
         let mut wait_held: Vec<Held<u32>> = vec![
             Held::Wait(crate::fence::FenceRef::retain(unmet_wait), 2),
-            Held::Run(vec![99], vec![0], [50, 50]),
+            Held::Run(vec![99], vec![0], [50, 50], Default::default()),
         ];
         assert_eq!(refs(unmet_wait), 2);
         assert_eq!(
-            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| Some([0, 0])),
+            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, #[cfg(feature = "perf-instrumentation")] &mut None, crate::fence::value, |_| Some([0, 0])),
             0
         );
         assert_eq!(refs(unmet_wait), 2);
 
         let mut val_held: Vec<Held<u32>> = vec![
             Held::Value(crate::list::ValueWait::for_test(2)),
-            Held::Run(vec![99], vec![0], [50, 50]),
+            Held::Run(vec![99], vec![0], [50, 50], Default::default()),
         ];
         assert_eq!(
-            coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| None),
+            coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, #[cfg(feature = "perf-instrumentation")] &mut None, crate::fence::value, |_| None),
             0
         );
         assert_eq!(val_held.len(), 2);

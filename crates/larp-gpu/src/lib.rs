@@ -15,8 +15,16 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(feature = "perf-instrumentation")]
 mod submitzones;
+#[cfg(not(feature = "perf-instrumentation"))]
+mod submitzones {
+    // The wrapped host operation is functional in every build.
+    #[inline(always)]
+    pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R { f() }
+}
 mod submitahead;
+#[cfg(feature = "perf-instrumentation")]
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -86,12 +94,14 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod finals;
+#[cfg(feature = "perf-instrumentation")]
 pub mod cardzones;
 mod cbattr;
 mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) mod hitch;
 pub(crate) mod hudless;
 mod host;

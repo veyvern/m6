@@ -1818,19 +1818,24 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        #[cfg(feature = "perf-instrumentation")]
         let timed = crate::cardzones::times();
         let frame = crate::frame::current();
         if self.again.active() {
+            #[cfg(feature = "perf-instrumentation")]
             let t0 = timed.then(std::time::Instant::now);
             self.hold_share();
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(t0) = t0 {
                 TRIM_HOLD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
         if self.looked == Some(frame) {
+            #[cfg(feature = "perf-instrumentation")]
             let t0 = timed.then(std::time::Instant::now);
             self.trim_to_limit(frame);
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(t0) = t0 {
                 TRIM_DROP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
@@ -1839,8 +1844,10 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        #[cfg(feature = "perf-instrumentation")]
         let t_fig = timed.then(std::time::Instant::now);
         let figs = crate::cardmem::figures();
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(t_fig) = t_fig {
             TRIM_FIG_NS.fetch_add(t_fig.elapsed().as_nanos() as u64, Relaxed);
         }
@@ -1850,14 +1857,17 @@ impl Store {
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
+            #[cfg(feature = "perf-instrumentation")]
             let t0 = timed.then(std::time::Instant::now);
             self.trim_to_limit(frame);
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(t0) = t0 {
                 TRIM_DROP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
+        #[cfg(feature = "perf-instrumentation")]
         let t_drop = timed.then(std::time::Instant::now);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -1871,6 +1881,7 @@ impl Store {
                 free += bytes;
             }
         }
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(t_drop) = t_drop {
             TRIM_DROP_NS.fetch_add(t_drop.elapsed().as_nanos() as u64, Relaxed);
         }
@@ -2008,13 +2019,19 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_FIG_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_DROP_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_MAX_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Sub-timers for `mips::submission()` / `Store::trim()` under `LARP_CARD_TIMES=1`.
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report_trim(frames: f64) {
     let lock_ns = TRIM_LOCK_NS.swap(0, Relaxed);
     let hold_ns = TRIM_HOLD_NS.swap(0, Relaxed);
@@ -2047,6 +2064,7 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
+    #[cfg(feature = "perf-instrumentation")]
     if crate::cardzones::times() {
         let t_start = std::time::Instant::now();
         with_mips(|m| {
@@ -2058,6 +2076,8 @@ pub(crate) fn submission() {
     } else {
         with_mips(|m| m.store.trim());
     }
+    #[cfg(not(feature = "perf-instrumentation"))]
+    with_mips(|m| m.store.trim());
     crate::keptagain::second();
 }
 
@@ -2615,10 +2635,12 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
         Got::Card(hosted, plan) => (hosted, plan),
     };
+    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let read = crate::host::host()
         .zip(hosted.made())
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    #[cfg(feature = "diagnostics")]
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
@@ -2968,6 +2990,7 @@ const UNNAMED: usize = 20;
 const OBJECTS_MADE: usize = 21;
 const IMAGES_UPLOAD: usize = 22;
 const IMAGES_CARD: usize = 23;
+#[cfg(feature = "diagnostics")]
 const WAIT_US: usize = 24;
 const DISCARDED_BYTES: usize = 25;
 const RESET_BYTES: usize = 26;

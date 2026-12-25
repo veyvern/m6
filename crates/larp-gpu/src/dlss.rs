@@ -1575,6 +1575,7 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
@@ -1708,6 +1709,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (None, slot.take())
             } else {
                 made_here = true;
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
@@ -1726,12 +1728,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             }
             return;
         };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
             let _held = lock();
@@ -1807,6 +1812,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             once_failed("evaluating", result);
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {

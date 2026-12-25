@@ -25,6 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+#[cfg(feature = "perf-instrumentation")]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -40,11 +41,15 @@ const IDLE_MS: u64 = 5_000;
 const PRESSURE_IDLE_MS: u64 = 1_000;
 const PRESSURE_RAM_BYTES: u64 = 2_500 << 20;
 
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_RECLAIMED_ARENAS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static TRIM_PRESSURE_ARENAS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static ARENAS_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `(reclaimed_arenas, pressure_reclaimed_arenas, new_arenas_made)` since last call (each = 16 MiB).
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn take_trim_stats() -> (u64, u64, u64) {
     (
         TRIM_RECLAIMED_ARENAS.swap(0, Relaxed),
@@ -108,6 +113,7 @@ pub(crate) struct Staging {
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     made: fn(bool, u64),
 }
 
@@ -119,8 +125,18 @@ unsafe impl Send for Staging {}
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
-    pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+    pub(crate) const fn new(
+        name: &'static str,
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        made: fn(bool, u64),
+    ) -> Staging {
+        Staging {
+            arenas: Vec::new(),
+            current: None,
+            name,
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            made,
+        }
     }
 
     /// The bytes a cut for `len` bytes holds: pieces lie on 16-byte bounds
@@ -141,8 +157,16 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let name = self.name;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        let made = self.made;
+        let want = |own| Want {
+            len,
+            own,
+            name,
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            made,
+        };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -275,6 +299,7 @@ impl Staging {
                 released.push(slot.take().unwrap().buffer);
             }
         }
+        #[cfg(feature = "perf-instrumentation")]
         if !released.is_empty() {
             let n = released.len() as u64;
             TRIM_RECLAIMED_ARENAS.fetch_add(n, Relaxed);
@@ -292,6 +317,7 @@ pub(crate) struct Want {
     len: u64,
     own: bool,
     name: &'static str,
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     made: fn(bool, u64),
 }
 
@@ -306,9 +332,11 @@ impl Want {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
         }
+        #[cfg(feature = "perf-instrumentation")]
         if !self.own {
             ARENAS_MADE.fetch_add(1, Relaxed);
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
@@ -358,8 +386,18 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
-        let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let mut staging = Staging::new(
+            "test upload",
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            |_, _| {},
+        );
+        let make = || Want {
+            len: ARENA_PIECE_MOST,
+            own: false,
+            name: "test upload",
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            made: |_, _| {},
+        }.make().unwrap();
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();

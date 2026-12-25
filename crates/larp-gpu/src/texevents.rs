@@ -93,13 +93,15 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry as HashEntry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::host::{FastMap, FastSet};
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
@@ -430,9 +432,9 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture, its bytes on the card, and its actual D3D12 description once
+    /// made; `None` inside: the host had no memory for it.
+    made: OnceLock<Option<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -488,6 +490,22 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// another description than the one their footprints were worked out from
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Submitter-side `Maker::Drain` texture lookups in `LARP_CARD_TIMES` mode:
+/// `[0] = reused (already initialized)`, `[1] = created_ok`, `[2] = created_fail`,
+/// `[3] = concurrent_init (uninitialized before call, initialized by another thread; does not prove blocking)`.
+#[cfg(feature = "perf-instrumentation")]
+static DRAIN_TEX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Swap and return `(reused, created_ok, created_fail, concurrent_init)` for `Maker::Drain` lookups.
+#[cfg(feature = "perf-instrumentation")]
+pub(crate) fn take_drain_tex_stats() -> (u64, u64, u64, u64) {
+    (
+        DRAIN_TEX_STATS[0].swap(0, Relaxed),
+        DRAIN_TEX_STATS[1].swap(0, Relaxed),
+        DRAIN_TEX_STATS[2].swap(0, Relaxed),
+        DRAIN_TEX_STATS[3].swap(0, Relaxed),
+    )
+}
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -572,8 +590,25 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        self.texture_with_desc(by).map(|(texture, _)| texture)
+    }
+
+    /// As [`Hosted::texture`], also returning the actual `D3D12_RESOURCE_DESC`
+    /// queried once at creation to avoid repeated `ID3D12Resource::GetDesc` calls.
+    pub(crate) fn texture_with_desc(&self, by: Maker) -> Option<(&ID3D12Resource, &D3D12_RESOURCE_DESC)> {
+        #[cfg(feature = "perf-instrumentation")]
+        let track_drain = matches!(by, Maker::Drain) && crate::cardzones::times();
+        #[cfg(feature = "perf-instrumentation")]
+        let was_init = track_drain && self.made.get().is_some();
+        #[cfg(feature = "perf-instrumentation")]
+        let mut created_here = false;
+        let out = self
+            .made
             .get_or_init(|| {
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    created_here = true;
+                }
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
@@ -605,20 +640,32 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
+                Some((texture, bytes, made))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _, desc)| (texture, desc));
+        #[cfg(feature = "perf-instrumentation")]
+        if track_drain {
+            let bucket = if was_init {
+                0
+            } else if created_here {
+                if out.is_some() { 1 } else { 2 }
+            } else {
+                3
+            };
+            DRAIN_TEX_STATS[bucket].fetch_add(1, Relaxed);
+        }
+        out
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get()?.as_ref().map(|(texture, _, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get()?.as_ref().map(|(_, bytes, _)| *bytes)
     }
 
     /// The host had no memory for it (it never will).
@@ -665,7 +712,7 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some(Some((texture, bytes, _))) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -709,51 +756,114 @@ struct Entry {
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
-    /// handle the view it was made from, and by address the handles and
-    /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    /// handle the view it was made from (and the hosted texture directly),
+    /// and by address the handles and textures.
+    by_handle: FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
-    by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+    written: FastMap<u64, u64>,
+    by_address: FastMap<u64, Vec<(u64, Arc<Hosted>)>>,
+    /// Ordered mirror of `by_address` keys so `release(start..end)` retains exact
+    /// range semantics (including addresses whose `entries` record already left)
+    /// while point lookups stay O(1) in `by_address`.
+    by_address_keys: BTreeSet<u64>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: FastMap<u64, Shown>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    waiting: FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
 }
 
 impl Registry {
-    /// The title slot at `handle` is made from `view` of the texture
-    /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
-        let at = address(desc);
-        let mut words = [0; 10];
-        words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
-        self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+    fn by_address_insert(&mut self, at: u64, handle: u64, hosted: Arc<Hosted>) {
+        match self.by_address.entry(at) {
+            HashEntry::Occupied(mut slots) => slots.get_mut().push((handle, hosted)),
+            HashEntry::Vacant(slot) => {
+                slot.insert(vec![(handle, hosted)]);
+                self.by_address_keys.insert(at);
+            }
+        }
     }
 
-    fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
-        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+    fn by_address_remove_handle(&mut self, at: u64, handle: u64) {
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
                 self.by_address.remove(&at);
+                self.by_address_keys.remove(&at);
             }
         }
+    }
+
+    fn forget_by_handle(&mut self, handle: u64) {
+        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        self.by_address_remove_handle(at, handle);
+    }
+
+    /// The title slot at `handle` is made from `view` of the texture
+    /// `found` has, or (none) shows no texture of the registry.
+    fn show(&mut self, handle: u64, view: &View, found: &Found) {
+        if !self.lingering.is_empty() {
+            self.lingering.remove(&handle);
+        }
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_by_handle(handle);
+            return;
+        };
+        let at = address(desc);
+        let key = crate::resource::placed_desc_key(resource);
+        let mut words = [0; 10];
+        words.copy_from_slice(&desc[..10]);
+        match self.by_handle.entry(handle) {
+            HashEntry::Occupied(mut occ) => {
+                let shown = occ.get_mut();
+                if shown.address == at {
+                    let same_hosted = Arc::ptr_eq(&shown.hosted, hosted);
+                    shown.key = key;
+                    shown.view = words;
+                    if !same_hosted {
+                        shown.hosted = hosted.clone();
+                        if let Some(slots) = self.by_address.get_mut(&at) {
+                            if let Some(slot) = slots.iter_mut().find(|(h, _)| *h == handle) {
+                                slot.1 = hosted.clone();
+                            } else {
+                                slots.push((handle, hosted.clone()));
+                            }
+                        } else {
+                            self.by_address_insert(at, handle, hosted.clone());
+                        }
+                    }
+                    return;
+                }
+                let old_at = shown.address;
+                shown.address = at;
+                shown.key = key;
+                shown.view = words;
+                shown.hosted = hosted.clone();
+                self.by_address_remove_handle(old_at, handle);
+                self.by_address_insert(at, handle, hosted.clone());
+            }
+            HashEntry::Vacant(vac) => {
+                vac.insert(Shown { address: at, key, view: words, hosted: hosted.clone() });
+                self.by_address_insert(at, handle, hosted.clone());
+            }
+        }
+    }
+
+    fn forget_slot(&mut self, handle: u64) {
+        if !self.lingering.is_empty() {
+            self.lingering.remove(&handle);
+        }
+        self.forget_by_handle(handle);
     }
 
     /// No entry at `address` after an event that makes none; the event is
@@ -1598,26 +1708,35 @@ impl Found {
 
 /// [`lookup`], in the registry as it stands under its lock.
 fn find(r: &Registry, view: &View) -> Found {
-    let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
+    find_with_entry(r, view).0
+}
+
+/// Single `entries.get(&address)` lookup returning both [`Found`] and the
+/// matching entry's [`Hosted`] (even if `from_level` rejects the view words).
+fn find_with_entry(r: &Registry, view: &View) -> (Found, Option<Arc<Hosted>>) {
+    let View::Placed(false, resource, desc) = view else {
+        return (Found::none(Miss::Other, None), None);
+    };
     let address = address(desc);
     if address == 0 {
-        return Found::none(Miss::NoMemory, None);
+        return (Found::none(Miss::NoMemory, None), None);
     }
     let key = crate::resource::placed_desc_key(resource);
     let e = match r.entries.get(&address) {
         Some(e) if e.key == key => e,
-        Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
-        None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
-        None => return Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)),
+        Some(_) => return (Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)), None),
+        None if crate::mips::is_handle(address) => return (Found::none(Miss::Creation, Some(CREATION_NULL)), None),
+        None => return (Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)), None),
     };
+    let hosted = e.hosted.clone();
     let clamped = e.first != crate::resource::first_mip(desc);
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
-        return Found { texture: Err(Miss::Other), miss: None, clamped };
+        return (Found { texture: Err(Miss::Other), miss: None, clamped }, Some(hosted));
     };
     if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
-        return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
+        return (Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped }, Some(hosted));
     }
-    Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
+    (Found { texture: Ok((hosted.clone(), words)), miss: None, clamped }, Some(hosted))
 }
 
 /// Moves a texture view's levels (description words) to a host texture
@@ -1676,11 +1795,12 @@ pub(crate) fn not_held(handle: u64) {
 
 /// The view a title slot's host slot was made from, when it shows a
 /// texture of the registry: the view's address, its resource description
-/// key and its view description words.
+/// key, its view description words, and the hosted texture directly.
 struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    hosted: Arc<Hosted>,
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -1970,16 +2090,16 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let new_key = crate::resource::placed_desc_key(resource);
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
-        // decision is taken under.
-        let texture = find(r, view);
+        // decision is taken under (single `entries.get(&address)` lookup).
+        let (texture, new_entry) = find_with_entry(r, view);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
         let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+            Some(s) => (Some((s, &s.hosted)), false),
+            None => (r.lingering.get(&handle).map(|s| (s, &s.hosted)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = new_entry else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2254,7 +2374,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
+            if r.lingering.get(handle).is_some_and(|s| Arc::ptr_eq(&s.hosted, hosted)) {
                 r.lingering.remove(handle);
             }
             // One made again since shows what the registry records for it:
@@ -2356,11 +2476,8 @@ pub(crate) fn slot_freed(handle: u64) {
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
         r.written.remove(&handle);
-        let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
-        let shows = r.by_handle.get(&handle).and_then(|s| {
-            let slots = r.by_address.get(&s.address)?;
-            slots.iter().find(|(h, _)| *h == handle).map(|(_, hosted)| hosted.clone())
-        });
+        let lingering = r.lingering.get(&handle).map(|s| s.hosted.clone());
+        let shows = r.by_handle.get(&handle).map(|s| s.hosted.clone());
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
@@ -2593,10 +2710,10 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// preserving first-seen order without repeating duplicate addresses or slots.
 fn collect_slots_showing<T>(
     addresses: &[u64],
-    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+    by_address: &FastMap<u64, Vec<(u64, T)>>,
 ) -> Vec<u64> {
-    let mut seen_addrs = crate::host::FastSet::default();
-    let mut seen_slots = crate::host::FastSet::default();
+    let mut seen_addrs = FastSet::default();
+    let mut seen_slots = FastSet::default();
     let mut out = Vec::new();
     for &address in addresses {
         if !seen_addrs.insert(address) {
@@ -2636,6 +2753,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     if len == 0 {
         return 0;
     }
+    #[cfg(feature = "perf-instrumentation")]
     let t_total = crate::cardzones::times().then(std::time::Instant::now);
     add(why, 1);
     let end = start.saturating_add(len);
@@ -2652,27 +2770,39 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
+        let addresses: Vec<u64> = r.by_address_keys.range(start..end).copied().collect();
         let mut unbind = Vec::new();
         for a in addresses {
+            r.by_address_keys.remove(&a);
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                if let Some(mut shown) = r.by_handle.remove(&handle) {
+                    shown.hosted = hosted.clone();
+                    r.lingering.insert(handle, shown);
                 }
                 unbind.push((handle, hosted));
             }
         }
+        #[cfg(feature = "perf-instrumentation")]
         let mut scanned = 0u64;
+        #[cfg(feature = "perf-instrumentation")]
         let mut matched = 0u64;
+        #[cfg(feature = "perf-instrumentation")]
         let mut q_ns = 0u64;
         with_queue(|q| {
+            #[cfg(feature = "perf-instrumentation")]
             let t_q = t_total.map(|_| std::time::Instant::now());
-            scanned = q.uploads.len() as u64;
+            #[cfg(feature = "perf-instrumentation")]
+            {
+                scanned = q.uploads.len() as u64;
+            }
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                matched += 1;
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    matched += 1;
+                }
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
@@ -2685,10 +2815,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(tq) = t_q {
                 q_ns = tq.elapsed().as_nanos() as u64;
             }
         });
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(tt) = t_total {
             crate::hitch::note_unmap(tt.elapsed().as_nanos() as u64, q_ns, scanned, matched);
         }
@@ -3673,7 +3805,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mut mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -3716,9 +3848,31 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
+    dedup_mirrors(&mut mirrors);
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// Deduplicates queued mirror handles in-place, keeping each handle's final
+/// occurrence in relative order so every slot mirrors its latest written state.
+fn dedup_mirrors(mirrors: &mut Vec<u64>) {
+    if mirrors.len() <= 1 {
+        return;
+    }
+    let mut seen = FastSet::default();
+    seen.reserve(mirrors.len());
+    let mut write = mirrors.len();
+    for read in (0..mirrors.len()).rev() {
+        let h = mirrors[read];
+        if seen.insert(h) {
+            write -= 1;
+            mirrors[write] = h;
+        }
+    }
+    if write > 0 {
+        mirrors.drain(..write);
+    }
 }
 
 /// The host state of the registry's textures after a drain.
@@ -4951,13 +5105,96 @@ pub mod mips {
 
 #[cfg(test)]
 mod slots_showing_batch_tests {
-    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-    use super::collect_slots_showing;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::{
+        Entry, Found, Hosted, LEVELS, Miss, Registry, SHADER_READ, Shape, collect_slots_showing,
+        dedup_mirrors, find_with_entry, hold, make_shape, release, with_queue, with_registry,
+    };
+    use crate::descriptor::View;
+    use crate::host::FastMap;
+
+    fn test_hosted() -> Arc<Hosted> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        Arc::new(Hosted {
+            desc,
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: LEVELS,
+            ready: AtomicBool::new(true),
+            sent: AtomicU64::new(1),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    fn test_resource(mips: u32) -> [u32; 14] {
+        let mut r = [0u32; 14];
+        r[0] = 3; // Texture2D
+        r[4] = 64;
+        r[6] = 64;
+        r[7] = (mips << 16) | 1;
+        r[8] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        r[9] = 1; // SampleDesc.Count
+        r
+    }
+
+    fn test_view(address: u64, mips: u32, first_mip: u32, view_dim: u32) -> View {
+        let resource = test_resource(mips);
+        let mut desc = [0u32; 16];
+        desc[0] = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+        desc[1] = view_dim; // 4 = Tex2D, 2 = Tex1D
+        desc[4] = first_mip;
+        desc[5] = mips.saturating_sub(first_mip).max(1);
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(false, resource, desc)
+    }
+
+    fn test_shape(mips: u32, first: u32) -> Arc<Shape> {
+        let key = crate::resource::placed_desc_key(&test_resource(mips));
+        Arc::new(make_shape(&key, first, true).expect("valid 2D RGBA8 placed shape"))
+    }
+
+    fn assert_by_address_invariants(r: &Registry) {
+        assert_eq!(r.by_address.len(), r.by_address_keys.len());
+        for (&addr, slots) in &r.by_address {
+            assert!(!slots.is_empty(), "empty slot vec left in by_address at {addr:#x}");
+            assert!(r.by_address_keys.contains(&addr), "missing key {addr:#x} in by_address_keys");
+            for (handle, hosted) in slots {
+                let shown = r.by_handle.get(handle).expect("by_address handle missing from by_handle");
+                assert_eq!(shown.address, addr);
+                assert!(Arc::ptr_eq(&shown.hosted, hosted));
+            }
+        }
+        for (&handle, shown) in &r.by_handle {
+            let slots = r.by_address.get(&shown.address).expect("by_handle address missing from by_address");
+            let count = slots.iter().filter(|(h, _)| *h == handle).count();
+            assert_eq!(count, 1, "handle {handle:#x} must appear exactly once in by_address");
+        }
+    }
 
     #[test]
     fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
-        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        let mut by_address: FastMap<u64, Vec<(u64, ())>> = FastMap::default();
         by_address.insert(0x1000, vec![(11, ()), (12, ())]);
         by_address.insert(0x2000, vec![(12, ()), (13, ())]);
         by_address.insert(0x3000, vec![(14, ())]);
@@ -4967,5 +5204,194 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    #[test]
+    fn dedup_mirrors_keeps_final_occurrence_in_order() {
+        let mut empty = Vec::new();
+        dedup_mirrors(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![42];
+        dedup_mirrors(&mut single);
+        assert_eq!(single, vec![42]);
+
+        let mut unique = vec![1, 2, 3];
+        dedup_mirrors(&mut unique);
+        assert_eq!(unique, vec![1, 2, 3]);
+
+        let mut dups = vec![10, 20, 10, 30, 20, 40, 10];
+        dedup_mirrors(&mut dups);
+        assert_eq!(dups, vec![30, 20, 40, 10]);
+    }
+
+    #[test]
+    fn registry_show_in_place_address_change_and_forget_slot() {
+        let mut r = Registry::default();
+        let h1 = test_hosted();
+        let h2 = test_hosted();
+        let h3 = test_hosted();
+
+        let v_a0 = test_view(0x10_0000, 4, 0, 4);
+        let f1 = Found { texture: Ok((h1.clone(), [0; 10])), miss: None, clamped: false };
+        r.show(1, &v_a0, &f1);
+        r.show(2, &v_a0, &f1);
+        assert_by_address_invariants(&r);
+        assert_eq!(collect_slots_showing(&[0x10_0000], &r.by_address), vec![1, 2]);
+
+        // Same address, same Hosted: updates view words in place.
+        let v_a1 = test_view(0x10_0000, 4, 1, 4);
+        r.show(1, &v_a1, &f1);
+        assert_by_address_invariants(&r);
+        assert_eq!(r.by_handle[&1].view[4], 1);
+
+        // Same address, new Hosted: updates shown.hosted and by_address slot in place.
+        let f2 = Found { texture: Ok((h2.clone(), [0; 10])), miss: None, clamped: false };
+        r.show(1, &v_a1, &f2);
+        assert_by_address_invariants(&r);
+        assert!(Arc::ptr_eq(&r.by_handle[&1].hosted, &h2));
+
+        // Address change for handle 1 while handle 2 stays on 0x10_0000.
+        let v_b = test_view(0x20_0000, 4, 0, 4);
+        let f3 = Found { texture: Ok((h3.clone(), [0; 10])), miss: None, clamped: false };
+        r.show(1, &v_b, &f3);
+        assert_by_address_invariants(&r);
+        assert_eq!(collect_slots_showing(&[0x10_0000, 0x20_0000], &r.by_address), vec![2, 1]);
+
+        // Address change for handle 2 empties 0x10_0000 from both by_address and by_address_keys.
+        r.show(2, &v_b, &f3);
+        assert_by_address_invariants(&r);
+        assert!(!r.by_address.contains_key(&0x10_0000));
+        assert!(!r.by_address_keys.contains(&0x10_0000));
+
+        // Non-OK Found clears handle 1; forget_slot clears handle 2.
+        r.show(1, &v_b, &Found::none(Miss::NoEntry, None));
+        assert_by_address_invariants(&r);
+        assert!(!r.by_handle.contains_key(&1));
+        r.forget_slot(2);
+        assert_by_address_invariants(&r);
+        assert!(r.by_handle.is_empty());
+        assert!(r.by_address.is_empty());
+        assert!(r.by_address_keys.is_empty());
+    }
+
+    #[test]
+    fn find_with_entry_single_lookup_handles_from_level_failure() {
+        let mut r = Registry::default();
+        let addr = 0x30_0000;
+        let hosted = test_hosted();
+        let shape = test_shape(4, 1);
+        assert!(shape.held > 0);
+        let key = crate::resource::placed_desc_key(&test_resource(4));
+        r.entries.insert(
+            addr,
+            Entry {
+                key,
+                first: 1,
+                serial: 1,
+                kind: LEVELS,
+                shape,
+                hosted: hosted.clone(),
+                hash: None,
+                frame: 1,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            },
+        );
+
+        // Normal 2D view succeeds and returns the entry's Hosted.
+        let (ok_found, ok_entry) = find_with_entry(&r, &test_view(addr, 4, 1, 4));
+        assert!(ok_found.texture.is_ok());
+        assert!(Arc::ptr_eq(ok_entry.as_ref().unwrap(), &hosted));
+
+        // Invalid view dimension (0) fails from_level while still returning Some(hosted),
+        // matching the previous separate `r.entries.get(&address)` in `hold`.
+        let (bad_found, bad_entry) = find_with_entry(&r, &test_view(addr, 4, 1, 0));
+        assert!(matches!(bad_found.texture, Err(Miss::Other)));
+        assert!(Arc::ptr_eq(bad_entry.as_ref().unwrap(), &hosted));
+
+        // Missing address returns (Err(NoEntry), None).
+        let (miss_found, miss_entry) = find_with_entry(&r, &test_view(addr + 0x1000, 4, 1, 4));
+        assert!(matches!(miss_found.texture, Err(Miss::NoEntry)));
+        assert!(miss_entry.is_none());
+    }
+
+    #[test]
+    fn hold_and_release_cover_by_address_outside_entries() {
+        // Use high synthetic addresses/handles outside any valid GPU VA range.
+        let base = 0x7F00_0000_0000u64;
+        let addr_unplaced = base + 0x1000;
+        let addr_live = base + 0x2000;
+        let slot_a = base + 0xA000;
+        let slot_b = base + 0xB000;
+
+        let h_a = test_hosted();
+        let h_b = test_hosted();
+        let shape = test_shape(4, 0);
+        let key = crate::resource::placed_desc_key(&test_resource(4));
+
+        with_registry(|r| {
+            for (addr, h) in [(addr_unplaced, &h_a), (addr_live, &h_b)] {
+                h.enter();
+                r.entries.insert(
+                    addr,
+                    Entry {
+                        key,
+                        first: 0,
+                        serial: 1,
+                        kind: LEVELS,
+                        shape: shape.clone(),
+                        hosted: h.clone(),
+                        hash: None,
+                        frame: 1,
+                        #[cfg(feature = "diagnostics")]
+                        chain: Default::default(),
+                    },
+                );
+            }
+        });
+
+        let view_a = test_view(addr_unplaced, 4, 0, 4);
+        let view_b = test_view(addr_live, 4, 0, 4);
+        assert!(matches!(hold(slot_a, 11, &view_a, false), super::Hold::Make(Some(_), _)));
+        assert!(matches!(hold(slot_b, 22, &view_b, false), super::Hold::Make(Some(_), _)));
+
+        // Remove addr_unplaced from `entries` (simulating `unplace` / overlap replacement)
+        // while slot_a remains registered in `by_handle` / `by_address` / `by_address_keys`.
+        with_registry(|r| {
+            r.unplace(addr_unplaced);
+            assert!(!r.entries.contains_key(&addr_unplaced));
+            assert!(r.by_address_keys.contains(&addr_unplaced));
+            assert_by_address_invariants(r);
+        });
+
+        // Releasing [base, base + 0x4000) must still find and linger slot_a (outside entries)
+        // as well as slot_b (inside entries).
+        let removed = release(base, 0x4000, super::UNMAPS);
+        assert_eq!(removed, 1);
+
+        with_registry(|r| {
+            assert!(!r.by_handle.contains_key(&slot_a));
+            assert!(!r.by_handle.contains_key(&slot_b));
+            assert!(!r.by_address.contains_key(&addr_unplaced));
+            assert!(!r.by_address.contains_key(&addr_live));
+            assert!(!r.by_address_keys.contains(&addr_unplaced));
+            assert!(!r.by_address_keys.contains(&addr_live));
+            assert!(Arc::ptr_eq(&r.lingering[&slot_a].hosted, &h_a));
+            assert!(Arc::ptr_eq(&r.lingering[&slot_b].hosted, &h_b));
+            assert_by_address_invariants(r);
+        });
+
+        // Clean up global test state.
+        with_registry(|r| {
+            r.forget_slot(slot_a);
+            r.forget_slot(slot_b);
+            r.written.remove(&slot_a);
+            r.written.remove(&slot_b);
+        });
+        with_queue(|q| {
+            q.unbind.retain(|(h, _)| *h != slot_a && *h != slot_b);
+        });
+        assert_eq!(h_a.sent.load(Relaxed), 1);
     }
 }

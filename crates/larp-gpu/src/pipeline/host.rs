@@ -627,6 +627,7 @@ pub(crate) struct HostPipeline {
     pub(crate) quad_stage: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
@@ -1021,12 +1022,14 @@ impl HostPipeline {
                 )
                 .ok()?;
                 crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
+                #[cfg(feature = "perf-instrumentation")]
                 super::tier1::record_created(tidx);
                 tracing::info!(shader = stages[0].0.hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
                 Some(Arc::new(super::tier1::Tier1Variant {
                     root: t1_root,
                     pso: t1_pso,
                     stage_idx: 0,
+                    #[cfg(feature = "perf-instrumentation")]
                     target_idx: tidx,
                     user_dword: spec.user_dword,
                     user_table_slot,
@@ -1051,6 +1054,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                #[cfg(feature = "perf-instrumentation")]
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1124,7 +1128,7 @@ impl HostPipeline {
                     chosen = Some((sidx, ti, v, udp, sp));
                     break;
                 }
-                let Some((stage_idx, tidx, vis, ud_param, spec)) = chosen else {
+                let Some((stage_idx, _tidx, vis, ud_param, spec)) = chosen else {
                     // Pure mesh vertex-export relocation (zero root-signature change).
                     let rms = relocated_ms?;
                     if !super::tier1::reserve_pso_slot() {
@@ -1155,6 +1159,7 @@ impl HostPipeline {
                         root: root.clone(),
                         pso: t1_pso,
                         stage_idx: usize::MAX,
+                        #[cfg(feature = "perf-instrumentation")]
                         target_idx: 0,
                         user_dword: 0,
                         user_table_slot: None,
@@ -1231,7 +1236,8 @@ impl HostPipeline {
                 )
                 .ok()?;
                 crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
-                super::tier1::record_created(tidx);
+                #[cfg(feature = "perf-instrumentation")]
+                super::tier1::record_created(_tidx);
                 tracing::info!(
                     shader = stages[stage_idx].0.hash,
                     stage = stage_idx,
@@ -1243,7 +1249,8 @@ impl HostPipeline {
                     root: t1_root,
                     pso: t1_pso,
                     stage_idx,
-                    target_idx: tidx,
+                    #[cfg(feature = "perf-instrumentation")]
+                    target_idx: _tidx,
                     user_dword: spec.user_dword,
                     user_table_slot,
                     entries: spec.entries,
@@ -1267,6 +1274,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                #[cfg(feature = "perf-instrumentation")]
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1445,12 +1453,14 @@ impl HostPipeline {
             )
             .ok()?;
             crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
+            #[cfg(feature = "perf-instrumentation")]
             super::tier1::record_created(tidx);
             tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
             Some(Arc::new(super::tier1::Tier1Variant {
                 root: t1_root,
                 pso: t1_pso,
                 stage_idx: 1,
+                #[cfg(feature = "perf-instrumentation")]
                 target_idx: tidx,
                 user_dword: spec.user_dword,
                 user_table_slot,
@@ -1474,6 +1484,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            #[cfg(feature = "perf-instrumentation")]
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -2111,5 +2122,292 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "Sprint 32B.4 offline deterministic Mode-B reconstruction diagnostic"]
+    fn sprint32b4_deterministic_offline_mode_b_reconstruction() {
+        use std::path::PathBuf;
+        use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        use windows::core::w;
+
+        let out_dir = PathBuf::from(
+            std::env::var("M6_32B4_OUT_DIR")
+                .expect("M6_32B4_OUT_DIR must be set to a fresh directory"),
+        );
+        assert!(
+            !out_dir.exists(),
+            "refusing to overwrite existing output dir: {}",
+            out_dir.display()
+        );
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+
+        let scratch = PathBuf::from(
+            r"<M6_TEST_SCRATCH_DIR>",
+        );
+        let pso_dir = PathBuf::from(
+            r"<M6_TEST_TIER1_PSO_DIR>",
+        );
+
+        // Production translation setup (no D3D12 device, no probe_view_limit, no cache writes).
+        crate::descriptor::translate_as_host(999_999);
+        larp_shader::emit::set_host_max_wave(32);
+        let heap_size = larp_shader::emit::view_heap_limit().saturating_add(1);
+        let title_limit = larp_shader::emit::view_title_limit();
+        assert_eq!(heap_size, 1_000_000, "heap_size mismatch");
+        assert_eq!(title_limit, 606_782, "title_limit mismatch");
+        assert!(larp_shader::emit::host_uses_wave32(), "host_uses_wave32 must be true");
+
+        let targets = [
+            (
+                "87df99711607dd60",
+                scratch.join(r"cdxil-targets\87df99711607dd60.compute.cdxil"),
+                "87df99711607dd60614ab7478cb664e8cbf3374d4463de0f241912111d0cdf5b",
+            ),
+            (
+                "915ed81ea580a276",
+                scratch.join(r"cdxil-targets\915ed81ea580a276.compute.cdxil"),
+                "915ed81ea580a2760b968029ffeddfce659da0f76489b002c6e21324a37b4d07",
+            ),
+        ];
+
+        let mut json_entries = Vec::<String>::new();
+        let mut loaded_dxil_path = String::new();
+
+        for (hash, cdxil_path, exp_b3) in targets {
+            let cdxil = std::fs::read(&cdxil_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", cdxil_path.display()));
+            let cdxil_b3 = blake3::hash(&cdxil).to_hex().to_string();
+            assert_eq!(cdxil_b3, exp_b3, "{hash}: CDXIL BLAKE3 mismatch");
+
+            let translated = larp_shader::emit::translate(&cdxil)
+                .unwrap_or_else(|e| panic!("{hash}: translate failed: {e}"));
+            let baseline_dxil = &translated.dxil;
+
+            let tidx = super::super::tier1::target_index(hash)
+                .unwrap_or_else(|| panic!("{hash}: not in TIER1 targets"));
+            let spec = super::super::tier1::specialized_dxil(tidx, baseline_dxil)
+                .unwrap_or_else(|| panic!("{hash}: specialized_dxil returned None"));
+            let (_, rep) = super::super::tier1_dxil::specialize_mode_b_auto(baseline_dxil)
+                .unwrap_or_else(|e| panic!("{hash}: specialize_mode_b_auto failed: {e}"));
+
+            if loaded_dxil_path.is_empty() {
+                unsafe {
+                    if let Ok(hmod) = GetModuleHandleW(w!("dxil.dll")) {
+                        let mut buf = [0u16; 1024];
+                        let n = GetModuleFileNameW(Some(hmod), &mut buf) as usize;
+                        if n > 0 {
+                            loaded_dxil_path = String::from_utf16_lossy(&buf[..n]);
+                        }
+                    }
+                }
+            }
+
+            // Reproduce exact production compute root layout from `translated` (no D3D12 device).
+            let visibility = D3D12_SHADER_VISIBILITY_ALL;
+            let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+            let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+
+            let dwords = translated.user_data_dwords();
+            let ud_param = if dwords > 0 {
+                let p = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: USER_DATA_SPACE,
+                            Num32BitValues: dwords,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                Some(p)
+            } else {
+                None
+            };
+            let ud_param = ud_param.expect("compute shader must have user_data");
+
+            for (slots, kind) in [
+                (&translated.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV),
+                (&translated.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
+                (&translated.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
+            ] {
+                for &slot in slots {
+                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                    let tabled = if uav {
+                        !(slot == larp_shader::emit::SLOT_FAULTS
+                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                            || crate::rt::is_positions_slot(slot))
+                    } else {
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && slot == larp_shader::emit::SLOT_TABLES
+                    };
+                    if tabled {
+                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                            RangeType: if uav {
+                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                            },
+                            NumDescriptors: 1,
+                            BaseShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                | if uav {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                } else {
+                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                },
+                            OffsetInDescriptorsFromTableStart: 0,
+                        }));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                    NumDescriptorRanges: 1,
+                                    pDescriptorRanges: range,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: kind,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(slot),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: if uav {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                } else {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                },
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
+            }
+            for (n, s) in translated.static_samplers.iter().enumerate() {
+                samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER(s.filter as i32),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                    MipLODBias: s.mip_lod_bias,
+                    MaxAnisotropy: s.max_anisotropy,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                    MinLOD: s.min_lod,
+                    MaxLOD: s.max_lod,
+                    ShaderRegister: n as u32,
+                    RegisterSpace: SAMPLER_SPACE,
+                    ShaderVisibility: visibility,
+                });
+            }
+
+            let mut t1_params = params.clone();
+            unsafe {
+                t1_params[ud_param as usize].Anonymous.Constants.Num32BitValues += 4;
+            }
+            let cbv_params: Vec<(u32, usize, u32, u32)> = spec
+                .cbvs
+                .iter()
+                .map(|&(ud, entry, reg, span)| {
+                    let param = push_tier1_cbv_param(&mut t1_params, reg, visibility);
+                    (ud, entry, span, param)
+                })
+                .collect();
+
+            let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: t1_params.len() as u32,
+                        pParameters: t1_params.as_ptr(),
+                        NumStaticSamplers: samplers.len() as u32,
+                        pStaticSamplers: samplers.as_ptr(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE
+                            | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    },
+                },
+            };
+            let t1_root_blob: Vec<u8> = unsafe {
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None)
+                    .expect("D3D12SerializeVersionedRootSignature");
+                let blob = blob.expect("serialized root blob");
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+                .to_vec()
+            };
+
+            // Exact production BLAKE3 PSO key from `tier1.rs:421-432`.
+            let mut h = blake3::Hasher::new();
+            h.update(b"m6-tier1-pso-v7\0");
+            h.update(b"compute");
+            h.update(&(t1_root_blob.len() as u64).to_le_bytes());
+            h.update(&t1_root_blob);
+            h.update(&(spec.dxil.len() as u64).to_le_bytes());
+            h.update(&spec.dxil);
+            h.update(b"");
+            let pso_filename = format!("{}.pso", h.finalize().to_hex());
+            let pso_matched = pso_dir.join(&pso_filename).is_file();
+
+            std::fs::write(out_dir.join(format!("{hash}.baseline.dxil")), baseline_dxil)
+                .expect("write baseline dxil");
+            std::fs::write(out_dir.join(format!("{hash}.specialized.dxil")), &spec.dxil)
+                .expect("write specialized dxil");
+            std::fs::write(out_dir.join(format!("{hash}.t1_root.bin")), &t1_root_blob)
+                .expect("write t1_root");
+
+            let cbvs_json: Vec<String> = rep
+                .cbvs
+                .iter()
+                .zip(cbv_params.iter())
+                .map(|(c, &(_, _, _, param))| {
+                    format!(
+                        "{{\"user_dword\":{},\"entry\":{},\"shader_register\":{},\"span_bytes\":{},\"root_param\":{},\"replaced_loads\":{},\"unique_rows\":{},\"local_rows\":{}}}",
+                        c.user_dword, c.entry, c.shader_register, c.span_bytes, param,
+                        c.replaced_loads, c.unique_rows, c.local_rows
+                    )
+                })
+                .collect();
+            json_entries.push(format!(
+                "\"{hash}\":{{\"cdxil_blake3\":\"{cdxil_b3}\",\"baseline_len\":{},\"baseline_blake3\":\"{}\",\"specialized_len\":{},\"specialized_blake3\":\"{}\",\"t1_root_len\":{},\"t1_root_blake3\":\"{}\",\"user_dword\":{},\"entries\":{:?},\"old_ud_dwords\":{},\"new_ud_dwords\":{},\"replaced_loads\":{},\"matched_entries\":{:?},\"eliminated_clamps\":{},\"fused_loads\":{},\"guards_len\":{},\"cbvs\":[{}],\"pso_filename\":\"{pso_filename}\",\"pso_matched\":{pso_matched}}}",
+                baseline_dxil.len(),
+                blake3::hash(baseline_dxil).to_hex(),
+                spec.dxil.len(),
+                blake3::hash(&spec.dxil).to_hex(),
+                t1_root_blob.len(),
+                blake3::hash(&t1_root_blob).to_hex(),
+                rep.user_dword,
+                rep.entries,
+                rep.old_ud_dwords,
+                rep.new_ud_dwords,
+                rep.replaced_loads,
+                rep.matched_entries,
+                rep.eliminated_clamps,
+                rep.fused_loads,
+                rep.guards.len(),
+                cbvs_json.join(","),
+            ));
+        }
+
+        let receipt = format!(
+            "{{\"pid\":{},\"heap_size\":{heap_size},\"title_limit\":{title_limit},\"host_max_wave\":32,\"dxil_dll_path\":{:?},\"shaders\":{{{}}}}}\n",
+            std::process::id(),
+            loaded_dxil_path,
+            json_entries.join(","),
+        );
+        std::fs::write(out_dir.join("receipt.json"), receipt).expect("write receipt.json");
     }
 }

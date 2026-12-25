@@ -305,12 +305,14 @@ thread_local! {
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
     let mut out = [0u64; 10];
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
@@ -397,10 +399,12 @@ pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// compare of the relay's landing and of a waited-for submission (1,
 /// `find_all`), unused (2), the relay's merge (3), diagnostics (4:
 /// `cpu_side`).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static MAPPED_READ: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Counts `bytes` read by the CPU from a mapped copy, for `caller` of
 /// [`MAPPED_READ`].
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn mapped_read(caller: usize, bytes: usize) {
     MAPPED_READ[caller].fetch_add(bytes as u64, Ordering::Relaxed);
 }
@@ -984,10 +988,12 @@ struct Workers {
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
 /// the jobs.
 struct WideBatch {
+    #[cfg(feature = "diagnostics")]
     id: u64,
     jobs: std::collections::VecDeque<Job>,
 }
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -995,6 +1001,7 @@ thread_local! {
 
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
@@ -1004,6 +1011,7 @@ pub(crate) fn wide_behind() {
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
 /// run by a caller.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -1077,9 +1085,13 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
         }
         return;
     };
+    #[cfg(feature = "diagnostics")]
     static CALLS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "diagnostics")]
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
+    #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
@@ -1099,7 +1111,11 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            #[cfg(feature = "diagnostics")]
+            id,
+            jobs,
+        });
     }
     for _ in 0..wake {
         workers.more.notify_one();
@@ -1108,8 +1124,10 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
+            #[cfg(feature = "diagnostics")]
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
             let job = next_job(&mut queue);
+            #[cfg(feature = "diagnostics")]
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
@@ -1123,6 +1141,7 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
@@ -1130,10 +1149,13 @@ fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
     drop(n);
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1270,6 +1292,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
         .iter()
         .map(|(shadow, address, end)| {
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             if shadow.mapped {
                 mapped_read(1, to.saturating_sub(from));
             }
@@ -1379,12 +1402,14 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// windows outside buffers and in title buffers' copies; bytes compared in
 /// windows, in buffers' copies, and of those in copies of 1 MiB or more;
 /// ranges compared in windows and in buffers' copies.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
 /// where the card does the search ([`CARD_LEAST`]); a
 /// window outside buffers cannot as the code stands.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn back_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
@@ -1458,9 +1483,11 @@ fn back_piece(
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
 /// compared, changed runs put in, and their bytes.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// [`MERGED`], taken.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
@@ -2634,8 +2661,11 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if self.mapped {
             mapped_read(0, taken);
         }
@@ -2687,6 +2717,7 @@ impl Shadow {
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         self.compared(from, to);
         if let Some(before) = &*snapshot
             && from < to
@@ -2733,6 +2764,7 @@ impl Shadow {
 
     /// Offsets `[from, to)` of the copy are compared with the snapshot: for
     /// the frame line's counts.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
@@ -2748,6 +2780,7 @@ impl Shadow {
     /// in the PC's memory is about to be looked through
     /// (`crate::shadow::find_all`) by the thread that settles: counted as
     /// [`Shadow::copy_back_with`] counts it.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     pub(crate) fn relay_compared(&self, address: usize, len: usize) {
         let (from, to) = self.inside(address, len);
         self.compared(from, to);
@@ -2777,6 +2810,7 @@ impl Shadow {
             race(4, || format!("copy {id}: merge of {:#x}+{n:#x} found no snapshot", start + at));
             return 0;
         };
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if self.mapped {
             mapped_read(3, n);
         }
@@ -2997,6 +3031,7 @@ impl Shadow {
                 if !crate::host::read_into(lo as *const u8, title) {
                     continue;
                 }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
                 let at = lo - start;
                 if self.card.is_some() {
@@ -3012,7 +3047,9 @@ impl Shadow {
                     for (r, m) in runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
                     }
                 } else {
@@ -3030,7 +3067,9 @@ impl Shadow {
                         // written here and nothing around them.
                         unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         MERGED[1].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
                     }
                 }
@@ -4088,7 +4127,11 @@ struct Sends {
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
-    staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    staging: crate::staging::Staging::new(
+        "upload memory of buffer objects and taken buffers",
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        crate::bufobj::upload_memory,
+    ),
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -4942,6 +4985,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            #[cfg(feature = "diagnostics")]
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }

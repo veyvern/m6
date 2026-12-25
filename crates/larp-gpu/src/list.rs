@@ -136,6 +136,187 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// Sprint 33D.1: `LARP_CARD_TIMES`-gated per-recording lifecycle timestamps
+    /// in the runtime-owned region (appended after guest-visible `#[repr(C)]` prefix).
+    #[cfg(feature = "perf-instrumentation")]
+    rec_timing: ListRecTiming,
+}
+
+/// Atomic per-recording lifecycle timestamps on a title `List` (zero locks,
+/// zero QPC calls when `LARP_CARD_TIMES` is disabled).
+#[cfg(feature = "perf-instrumentation")]
+struct ListRecTiming {
+    generation: std::sync::atomic::AtomicU64,
+    open_qpc: std::sync::atomic::AtomicU64,
+    close_enter_qpc: std::sync::atomic::AtomicU64,
+    close_qpc: std::sync::atomic::AtomicU64,
+    open_tid: std::sync::atomic::AtomicU32,
+    close_tid: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(feature = "perf-instrumentation")]
+impl ListRecTiming {
+    fn new_initial() -> Self {
+        let timing = Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            open_qpc: std::sync::atomic::AtomicU64::new(0),
+            close_enter_qpc: std::sync::atomic::AtomicU64::new(0),
+            close_qpc: std::sync::atomic::AtomicU64::new(0),
+            open_tid: std::sync::atomic::AtomicU32::new(0),
+            close_tid: std::sync::atomic::AtomicU32::new(0),
+        };
+        if crate::cardzones::times() {
+            timing.mark_open(crate::hitch::qpc_now(), current_tid());
+        }
+        timing
+    }
+
+    #[inline]
+    fn mark_open(&self, open_qpc: u64, tid: u32) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+        let rec_gen = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+        self.generation.store(0, Ordering::Release);
+        self.close_qpc.store(0, Ordering::Relaxed);
+        self.close_enter_qpc.store(0, Ordering::Relaxed);
+        self.close_tid.store(0, Ordering::Relaxed);
+        self.open_qpc.store(open_qpc, Ordering::Relaxed);
+        self.open_tid.store(tid, Ordering::Relaxed);
+        self.generation.store(rec_gen, Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_close(&self, close_enter_qpc: u64, close_qpc: u64, tid: u32) {
+        use std::sync::atomic::Ordering;
+        self.close_enter_qpc.store(close_enter_qpc, Ordering::Relaxed);
+        self.close_tid.store(tid, Ordering::Relaxed);
+        self.close_qpc.store(close_qpc, Ordering::Release);
+    }
+
+    #[inline]
+    fn snapshot(&self) -> (u64, u64, u64, u64, u32, u32) {
+        use std::sync::atomic::Ordering;
+        let rec_gen = self.generation.load(Ordering::Acquire);
+        let close_qpc = self.close_qpc.load(Ordering::Acquire);
+        let open_qpc = self.open_qpc.load(Ordering::Relaxed);
+        let close_enter_qpc = self.close_enter_qpc.load(Ordering::Relaxed);
+        let open_tid = self.open_tid.load(Ordering::Relaxed);
+        let close_tid = self.close_tid.load(Ordering::Relaxed);
+        // Re-check generation to reject concurrent reset tearing.
+        if self.generation.load(Ordering::Acquire) != rec_gen {
+            return (0, 0, 0, 0, 0, 0);
+        }
+        (rec_gen, open_qpc, close_enter_qpc, close_qpc, open_tid, close_tid)
+    }
+}
+
+#[cfg(feature = "perf-instrumentation")]
+#[inline]
+fn current_tid() -> u32 {
+    // SAFETY: plain Win32 thread-ID query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Scan submitted title command lists at original `queue::execute` `T1`
+/// (before detachment) to capture upstream list-readiness timestamps (`LARP_CARD_TIMES` only).
+#[cfg(feature = "perf-instrumentation")]
+pub(crate) fn capture_upstream_readiness(
+    lists: &[This],
+    t1_qpc: u64,
+    logical: u64,
+    trace: Option<&crate::cardzones::lifecycle::Ring>,
+) -> crate::hitch::UpstreamReadiness {
+    if lists.is_empty() {
+        return crate::hitch::UpstreamReadiness::empty();
+    }
+    let mut valid_count = 0u32;
+    let mut invalid_count = 0u32;
+    let mut c1_close_qpc = 0u64;
+    let mut c2_close_qpc = 0u64;
+    let mut r1_open_qpc = 0u64;
+    let mut c1_close_dur_qpc = 0u64;
+    let mut c1_tid = 0u32;
+
+    let mut record = |ptr: This| {
+        if ptr.is_null() {
+            invalid_count += 1;
+            return;
+        }
+        // SAFETY: `lists` are live title `List` objects passed to `queue::execute`.
+        let list = unsafe { &*ptr.cast::<List>() };
+        let (rec_gen, open_qpc, close_enter_qpc, close_qpc, open_tid, close_tid) = list.rec_timing.snapshot();
+        let enter_ok = close_enter_qpc == 0 || (open_qpc <= close_enter_qpc && close_enter_qpc <= close_qpc);
+        let valid = rec_gen != 0 && open_qpc != 0 && close_qpc != 0 && open_qpc <= close_qpc && close_qpc <= t1_qpc && enter_ok;
+        if !valid {
+            invalid_count += 1;
+            return;
+        }
+        valid_count += 1;
+        if let Some(ring) = trace {
+            let tids = (u64::from(open_tid) << 32) | u64::from(close_tid);
+            let host = list.host.as_ref().map_or(0, crate::host::HostList::id);
+            ring.push([2, logical, rec_gen, open_qpc, close_enter_qpc, close_qpc, tids, host]);
+            for part in &list.earlier {
+                ring.push([3, logical, rec_gen, part.host.id(), 0, 0, 0, 0]);
+            }
+        }
+        if close_qpc >= c1_close_qpc {
+            c2_close_qpc = c1_close_qpc;
+            c1_close_qpc = close_qpc;
+            r1_open_qpc = open_qpc;
+            c1_close_dur_qpc = if close_enter_qpc != 0 { close_qpc.saturating_sub(close_enter_qpc) } else { 0 };
+            c1_tid = close_tid;
+        } else if close_qpc > c2_close_qpc {
+            c2_close_qpc = close_qpc;
+        }
+    };
+    // Small batches need no scratch. For larger ones sort full addresses with their
+    // positions, keep the first reference and replay in title order (including C1 ties).
+    // Each null is invalid, even if repeated. Only grow scratch at a thread high-water mark.
+    let dup_refs = if lists.len() <= 32 {
+        let mut duplicates = 0;
+        for (i, &ptr) in lists.iter().enumerate() {
+            if !ptr.is_null() && lists[..i].contains(&ptr) {
+                duplicates += 1;
+            } else {
+                record(ptr);
+            }
+        }
+        duplicates
+    } else {
+        thread_local! {
+            static INDICES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        INDICES.with_borrow_mut(|indices| {
+            indices.clear();
+            indices.extend(0..lists.len());
+            indices.sort_unstable_by_key(|&i| (lists[i], i));
+            indices.dedup_by(|a, b| !lists[*a].is_null() && lists[*a] == lists[*b]);
+            if indices.len() == lists.len() {
+                lists.iter().copied().for_each(record);
+            } else {
+                indices.sort_unstable();
+                for &i in indices.iter() {
+                    record(lists[i]);
+                }
+            }
+            (lists.len() - indices.len()) as u32
+        })
+    };
+    crate::hitch::UpstreamReadiness {
+        valid_count,
+        invalid_count,
+        dup_refs,
+        empty_sub: false,
+        coalesced: false,
+        held_no_meta: false,
+        secondary_physical_send: false,
+        c1_close_qpc,
+        c2_close_qpc,
+        r1_open_qpc,
+        c1_close_dur_qpc,
+        c1_tid,
+    }
 }
 
 #[derive(Default)]
@@ -951,6 +1132,8 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        #[cfg(feature = "perf-instrumentation")]
+        rec_timing: ListRecTiming::new_initial(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -979,9 +1162,19 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    #[cfg(feature = "perf-instrumentation")]
+    let timed = crate::cardzones::times();
+    #[cfg(feature = "perf-instrumentation")]
+    let close_enter_qpc = if timed { crate::hitch::qpc_now() } else { 0 };
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+    }
+    #[cfg(feature = "perf-instrumentation")]
+    if timed && !this.is_null() {
+        // SAFETY: `this` is one of our live `List` objects; atomic stores are race-free.
+        let list = unsafe { &*this.cast::<List>() };
+        list.rec_timing.mark_close(close_enter_qpc, crate::hitch::qpc_now(), current_tid());
     }
     S_OK
 }
@@ -1015,9 +1208,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
+    #[cfg(feature = "perf-instrumentation")]
+    if crate::cardzones::times() {
+        // SAFETY: `this` is one of our live `List` objects; atomic stores are race-free.
+        let list = unsafe { &*this.cast::<List>() };
+        list.rec_timing.mark_open(crate::hitch::qpc_now(), current_tid());
+    }
     S_OK
 }
 
@@ -1419,10 +1619,14 @@ extern "system" fn copy_texture_region(
         // The title reads two tiny float targets back every frame (5x1
         // and 1x1 RGBA32F, 80 and 16 bytes: one run), and read a buffer
         // nobody wrote.
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        let n = Some(COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         let made = read_back(list, dst, x, y, z, src, source_box);
-        if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
+        #[cfg(not(any(feature = "perf-instrumentation", feature = "diagnostics")))]
+        let n: Option<u64> = None;
+        if made.is_err() || n.is_some_and(|n| n <= 16 || n.is_multiple_of(4096)) {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
                 return;
@@ -2452,7 +2656,9 @@ mod state {
 fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
-    if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    #[cfg(feature = "diagnostics")]
+    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "perf-instrumentation")]
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2527,14 +2733,19 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    #[cfg(feature = "diagnostics")]
+    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "perf-instrumentation")]
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
+#[cfg(feature = "diagnostics")]
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
@@ -3055,6 +3266,22 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
+    #[test]
+    fn profiling_layout_33e() {
+        use std::mem::{align_of, offset_of, size_of};
+        let end = offset_of!(List, open_events) + size_of::<std::sync::Mutex<OpenEvents>>();
+        #[cfg(not(feature = "perf-instrumentation"))]
+        assert_eq!(size_of::<List>(), end.next_multiple_of(align_of::<List>()));
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            assert_eq!(offset_of!(List, rec_timing), end.next_multiple_of(align_of::<ListRecTiming>()));
+            assert_eq!(size_of::<List>(), offset_of!(List, rec_timing) + size_of::<ListRecTiming>());
+            eprintln!("layout ListRecTiming={}/{}", size_of::<ListRecTiming>(), align_of::<ListRecTiming>());
+        }
+        eprintln!("layout List={}/{} State={}/{}", size_of::<List>(), align_of::<List>(),
+            size_of::<crate::draw::State>(), align_of::<crate::draw::State>());
+    }
+
     fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
@@ -3074,6 +3301,8 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            #[cfg(feature = "perf-instrumentation")]
+            rec_timing: ListRecTiming::new_initial(),
         })
     }
 
@@ -3306,5 +3535,176 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[cfg(feature = "perf-instrumentation")]
+    #[test]
+    fn lifecycle_34b_endpoints_distinct_and_stale() {
+        let list = test_list(mock_host_list().0);
+        let p: This = std::ptr::from_ref(&*list).cast();
+        let ring = crate::cardzones::lifecycle::Ring::new(2);
+        list.rec_timing.mark_open(10, 17);
+        list.rec_timing.mark_close(20, 30, 29);
+        let generation = list.rec_timing.snapshot().0;
+        let up = capture_upstream_readiness(&[p; 64], 40, 88, Some(&ring));
+        assert_eq!((up.valid_count, up.dup_refs), (1, 63));
+        list.rec_timing.mark_open(50, 42);
+        assert_eq!(capture_upstream_readiness(&[p], 60, 89, Some(&ring)).invalid_count, 1);
+        list.rec_timing.mark_close(70, 80, 42);
+        assert_eq!(capture_upstream_readiness(&[p], 40, 90, Some(&ring)).invalid_count, 1);
+        let mut events = Vec::new();
+        assert!(ring.drain(|e| events.push(e)));
+        assert_eq!(events, [[2, 88, generation, 10, 20, 30, (17 << 32) | 29, list.host.as_ref().unwrap().id()]]);
+    }
+
+    #[cfg(feature = "perf-instrumentation")]
+    #[test]
+    #[ignore = "bounded offline collection cost, use --ignored --nocapture"]
+    fn lifecycle_34b_probe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let ring = crate::cardzones::lifecycle::Ring::new(32768);
+        for n in [8, 32, 256, 1024] {
+            let lists: Vec<_> = (0..n).map(|_| {
+                let l = test_list(mock_host_list().0);
+                l.rec_timing.mark_open(10, 1);
+                l.rec_timing.mark_close(20, 30, 1);
+                l
+            }).collect();
+            let refs: Vec<This> = lists.iter().map(|l| std::ptr::from_ref(&**l).cast()).collect();
+            let iters = 32768 / n;
+            for enabled in [false, true] {
+                let mut samples = Vec::new();
+                for _ in 0..11 {
+                    let start = Instant::now();
+                    for i in 1..=iters {
+                        black_box(capture_upstream_readiness(black_box(&refs), 40, i as u64, enabled.then_some(&ring)));
+                    }
+                    samples.push(start.elapsed().as_nanos() / iters as u128);
+                    let mut count = 0;
+                    assert!(ring.drain(|_| count += 1));
+                    assert_eq!(count, if enabled { 32768 } else { 0 });
+                }
+                samples.sort_unstable();
+                eprintln!("34B distinct={n} enabled={enabled} iterations={iters} median_ns={} min_ns={}", samples[5], samples[0]);
+            }
+        }
+    }
+
+    #[cfg(feature = "perf-instrumentation")]
+    #[test]
+    fn upstream_33d1a_large_distinct_and_interleaved_duplicates() {
+        let lists: Vec<_> = (0..257).map(|i| {
+            let list = test_list(mock_host_list().0);
+            list.rec_timing.mark_open(10, i);
+            list.rec_timing.mark_close(20, 30, i);
+            list
+        }).collect();
+        let mut refs: Vec<This> = lists.iter().map(|l| std::ptr::from_ref(&**l).cast()).collect();
+        let distinct = capture_upstream_readiness(&refs, 40, 1, None);
+        assert_eq!((distinct.valid_count, distinct.dup_refs, distinct.c1_tid), (257, 0, 256));
+        refs.insert(0, refs[256]);
+        refs.extend_from_within(..);
+        let repeated = capture_upstream_readiness(&refs, 40, 1, None);
+        assert_eq!((repeated.valid_count, repeated.dup_refs, repeated.c1_tid), (257, 259, 255));
+    }
+
+    #[cfg(feature = "perf-instrumentation")]
+    #[test]
+    fn upstream_33d1_list_lifecycle_initial_reset_reuse_and_duplicates() {
+        let mut l1 = Box::new(List {
+            object: Object::new(&LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: std::sync::Mutex::new(crate::draw::State::default()),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            rec_timing: ListRecTiming::new_initial(),
+        });
+        let mut l2 = Box::new(List {
+            object: Object::new(&LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: std::sync::Mutex::new(crate::draw::State::default()),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            rec_timing: ListRecTiming::new_initial(),
+        });
+
+        // Initial open (no reset) -> close
+        l1.rec_timing.mark_open(10_000, 101);
+        l1.rec_timing.mark_close(29_000, 30_000, 101);
+        l2.rec_timing.mark_open(15_000, 102);
+        l2.rec_timing.mark_close(49_500, 50_000, 102);
+
+        let p1 = std::ptr::from_mut(l1.as_mut()).cast::<std::ffi::c_void>() as This;
+        let p2 = std::ptr::from_mut(l2.as_mut()).cast::<std::ffi::c_void>() as This;
+
+        // Duplicate reference to p1 must deduplicate and preserve valid_count = 2.
+        let up = capture_upstream_readiness(&[p1, p1, p2], 60_000, 1, None);
+        assert_eq!(up.valid_count, 2);
+        assert_eq!(up.invalid_count, 0);
+        assert_eq!(up.dup_refs, 1);
+        assert_eq!(up.c1_close_qpc, 50_000);
+        assert_eq!(up.c2_close_qpc, 30_000);
+        assert_eq!(up.r1_open_qpc, 15_000);
+        assert_eq!(up.c1_close_dur_qpc, 500);
+        assert_eq!(up.c1_tid, 102);
+
+        // Tied closes use the last distinct list, even with later references to the first.
+        l1.rec_timing.mark_close(48_000, 50_000, 101);
+        for n in [2, 32, 33, 4096, 64] {
+            let mut refs = vec![p1; n];
+            refs[1] = p2;
+            let tied = capture_upstream_readiness(&refs, 60_000, 1, None);
+            assert_eq!((tied.valid_count, tied.dup_refs), (2, n as u32 - 2));
+            assert_eq!((tied.c1_close_qpc, tied.c2_close_qpc), (50_000, 50_000));
+            assert_eq!((tied.c1_tid, tied.r1_open_qpc, tied.c1_close_dur_qpc), (102, 15_000, 500));
+        }
+
+        // Reset/reuse clears close_qpc and advances generation -> unclosed list rejected!
+        let (gen_before, ..) = l2.rec_timing.snapshot();
+        l2.rec_timing.mark_open(55_000, 103);
+        let (gen_after, _, _, close_after, ..) = l2.rec_timing.snapshot();
+        assert!(gen_after > gen_before);
+        assert_eq!(close_after, 0);
+        let up_unclosed = capture_upstream_readiness(&[p1, p2], 60_000, 1, None);
+        assert_eq!(up_unclosed.valid_count, 1);
+        assert_eq!(up_unclosed.invalid_count, 1);
+        assert!(!up_unclosed.is_usable(60_000));
+        let mut refs = [p2; 65];
+        refs[..3].copy_from_slice(&[p1, std::ptr::null(), std::ptr::null()]);
+        let invalid = capture_upstream_readiness(&refs, 60_000, 1, None);
+        assert_eq!((invalid.valid_count, invalid.invalid_count, invalid.dup_refs), (1, 3, 61));
+        assert_eq!(invalid.c2_close_qpc, 0);
+
+        // Invalid ordering (close_qpc > T1) rejected!
+        l2.rec_timing.mark_close(61_000, 62_000, 103);
+        let up_future = capture_upstream_readiness(&[p2], 60_000, 1, None);
+        assert_eq!(up_future.valid_count, 0);
+        assert_eq!(up_future.invalid_count, 1);
+        assert!(!up_future.is_usable(60_000));
     }
 }

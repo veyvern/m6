@@ -96,8 +96,8 @@ pub(crate) enum Kind {
     Host,
 }
 
-const N_PLACES: usize = 34;
-const PLACE_NAMES: [&str; N_PLACES] = [
+pub(crate) const N_PLACES: usize = 34;
+pub(crate) const PLACE_NAMES: [&str; N_PLACES] = [
     "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
     "pieces_send", "texture_send", "small_send", "card_before", "execute", "after",
     "mips_trim", "mips_ops", "tex_drain", "tex_mirror", "open_uses", "copy_send_refs", "sparse_send", "poolheap_send",
@@ -105,19 +105,180 @@ const PLACE_NAMES: [&str; N_PLACES] = [
     "queue", "join", "most", "land", "release", "present", "signal", "wait", "frame_wait",
 ];
 
+/// Maximum non-overlapping stage spans captured per submission in `LARP_CARD_TIMES` mode.
+pub(crate) const MAX_SUB_SPANS: usize = 64;
+
+/// One contiguous, non-overlapping CPU stage interval in QPC ticks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StageSpan {
+    pub place: u8,
+    pub start_qpc: u64,
+    pub end_qpc: u64,
+}
+
+struct SubTrace {
+    active: bool,
+    logical_sub_id: u64,
+    prep_floor_qpc: u64,
+    spans: [StageSpan; MAX_SUB_SPANS],
+    len: usize,
+    overflowed: u16,
+}
+
+impl SubTrace {
+    const EMPTY: Self = Self {
+        active: false,
+        logical_sub_id: 0,
+        prep_floor_qpc: 0,
+        spans: [StageSpan { place: 0, start_qpc: 0, end_qpc: 0 }; MAX_SUB_SPANS],
+        len: 0,
+        overflowed: 0,
+    };
+
+    #[inline(always)]
+    fn push(&mut self, place: Place, start_qpc: u64, end_qpc: u64) {
+        if !self.active || end_qpc <= start_qpc {
+            return;
+        }
+        let s_eff = start_qpc.max(self.prep_floor_qpc);
+        if end_qpc <= s_eff {
+            return;
+        }
+        if self.len < MAX_SUB_SPANS {
+            self.spans[self.len] = StageSpan { place: place as u8, start_qpc: s_eff, end_qpc };
+            self.len += 1;
+        } else {
+            self.overflowed = self.overflowed.saturating_add(1);
+        }
+    }
+}
+
 static STAGE_NS: [AtomicU64; N_PLACES] = [const { AtomicU64::new(0) }; N_PLACES];
 
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
-    /// Active `(place, start)` when `LARP_CARD_TIMES` stage timing is on.
-    static TIMED: RefCell<Option<(Place, Instant)>> = const { RefCell::new(None) };
+    /// Active `(place, start_instant, start_qpc)` when `LARP_CARD_TIMES` stage timing is on.
+    static TIMED: RefCell<Option<(Place, Instant, u64)>> = const { RefCell::new(None) };
+    /// Per-submission QPC stage trace on the calling thread (`LARP_CARD_TIMES` only).
+    static SUB_TRACE: RefCell<SubTrace> = const { RefCell::new(SubTrace::EMPTY) };
+}
+
+/// Begin capturing per-submission QPC stage intervals on this thread (`LARP_CARD_TIMES` only).
+pub(crate) fn begin_sub_trace(logical_sub_id: u64, t1_qpc: u64) {
+    SUB_TRACE.with(|st| {
+        let mut s = st.borrow_mut();
+        s.active = true;
+        s.logical_sub_id = logical_sub_id;
+        s.prep_floor_qpc = t1_qpc;
+        s.len = 0;
+        s.overflowed = 0;
+    });
+}
+
+/// Advance the preparation floor after a physical send's `T2` or `T3` so preceding
+/// preparation and preceding `ExecuteCommandLists` time cannot be attributed to a later
+/// physical send in the same logical submission.
+pub(crate) fn advance_prep_floor(qpc: u64) {
+    if qpc == 0 {
+        return;
+    }
+    SUB_TRACE.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.active && qpc > s.prep_floor_qpc {
+            s.prep_floor_qpc = qpc;
+        }
+    });
+}
+
+/// Suspend both the completed spans and the open stage. Leaving TIMED live would
+/// inject the outer Release/Queue stage into the held run's first snapshot.
+pub(crate) struct SavedSubTrace(SubTrace, Option<Place>);
+
+pub(crate) fn save_and_swap_sub_trace(logical_sub_id: u64) -> SavedSubTrace {
+    let now = Instant::now();
+    let prep_floor_qpc = crate::hitch::qpc_now();
+    let outer = finish_timed(TIMED.take(), now, prep_floor_qpc);
+    let saved = SUB_TRACE.replace(SubTrace { active: true, logical_sub_id, prep_floor_qpc, ..SubTrace::EMPTY });
+    SavedSubTrace(saved, outer)
+}
+
+pub(crate) fn restore_sub_trace(saved: &mut SavedSubTrace) {
+    let now = Instant::now();
+    let qpc = crate::hitch::qpc_now();
+    finish_timed(TIMED.replace(saved.1.map(|p| (p, now, qpc))), now, qpc);
+    SUB_TRACE.with_borrow_mut(|st| std::mem::swap(st, &mut saved.0));
+}
+
+/// Stop capturing per-submission QPC stage intervals on this thread.
+pub(crate) fn end_sub_trace() {
+    SUB_TRACE.with(|st| {
+        let mut s = st.borrow_mut();
+        s.active = false;
+        s.logical_sub_id = 0;
+        s.prep_floor_qpc = 0;
+        s.len = 0;
+        s.overflowed = 0;
+    });
+}
+
+/// Snapshot the incremental QPC stage intervals since the previous physical send (or `T1`)
+/// up to `t2_qpc`, advancing the preparation floor to `t2_qpc` so subsequent physical sends
+/// cannot double-count already-snapshotted stages.
+/// Returns `Some((logical_sub_id, prep_start_qpc, spans, overflowed))` if active.
+pub(crate) fn snapshot_sub_trace(t2_qpc: u64) -> Option<(u64, u64, Box<[StageSpan]>, u16)> {
+    SUB_TRACE.with(|st| {
+        let mut s = st.borrow_mut();
+        if !s.active {
+            return None;
+        }
+        let logical_sub_id = s.logical_sub_id;
+        let prep_start = s.prep_floor_qpc;
+        let mut overflowed = s.overflowed;
+        let mut out = Vec::with_capacity(s.len + 1);
+        for sp in &s.spans[..s.len] {
+            let s_eff = sp.start_qpc.max(prep_start);
+            let e_eff = sp.end_qpc.min(t2_qpc);
+            if e_eff > s_eff {
+                out.push(StageSpan { place: sp.place, start_qpc: s_eff, end_qpc: e_eff });
+            }
+        }
+        TIMED.with(|t| {
+            if let Some((place, _, start_qpc)) = *t.borrow() {
+                let s_eff = start_qpc.max(prep_start);
+                if t2_qpc > s_eff {
+                    if out.len() < MAX_SUB_SPANS {
+                        out.push(StageSpan { place: place as u8, start_qpc: s_eff, end_qpc: t2_qpc });
+                    } else {
+                        overflowed = overflowed.saturating_add(1);
+                    }
+                }
+            }
+        });
+        if t2_qpc > s.prep_floor_qpc {
+            s.prep_floor_qpc = t2_qpc;
+        }
+        s.len = 0;
+        s.overflowed = 0;
+        Some((logical_sub_id, prep_start, out.into_boxed_slice(), overflowed))
+    })
+}
+
+/// Test helper to feed deterministic QPC stage transitions directly into the real
+/// thread-local `SUB_TRACE` state machine without requiring `LARP_CARD_TIMES=1`.
+#[cfg(test)]
+pub(crate) fn push_sub_trace_qpc_for_test(place: Place, start_qpc: u64, end_qpc: u64) {
+    SUB_TRACE.with(|st| st.borrow_mut().push(place, start_qpc, end_qpc));
 }
 
 #[inline(always)]
-fn finish_timed(entry: Option<(Place, Instant)>) {
-    if let Some((place, start)) = entry {
-        STAGE_NS[place as usize].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+fn finish_timed(entry: Option<(Place, Instant, u64)>, now: Instant, now_qpc: u64) -> Option<Place> {
+    if let Some((place, start, start_qpc)) = entry {
+        STAGE_NS[place as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
+        SUB_TRACE.with(|st| st.borrow_mut().push(place, start_qpc, now_qpc));
+        Some(place)
+    } else {
+        None
     }
 }
 
@@ -209,14 +370,10 @@ pub(crate) fn enter(place: Place) -> Opened {
     let timed = crate::cardzones::times();
     let outer_timed = if timed {
         let now = Instant::now();
+        let now_qpc = crate::hitch::qpc_now();
         TIMED.with(|t| {
-            let prev = t.replace(Some((place, now)));
-            if let Some((p, start)) = prev {
-                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
-                Some(p)
-            } else {
-                None
-            }
+            let prev = t.replace(Some((place, now, now_qpc)));
+            finish_timed(prev, now, now_qpc)
         })
     } else {
         None
@@ -234,14 +391,10 @@ pub(crate) fn submission() -> Opened {
     let timed = crate::cardzones::times();
     let outer_timed = if timed {
         let now = Instant::now();
+        let now_qpc = crate::hitch::qpc_now();
         TIMED.with(|t| {
-            let prev = t.replace(Some((Place::Lock, now)));
-            if let Some((p, start)) = prev {
-                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
-                Some(p)
-            } else {
-                None
-            }
+            let prev = t.replace(Some((Place::Lock, now, now_qpc)));
+            finish_timed(prev, now, now_qpc)
         })
     } else {
         None
@@ -258,9 +411,11 @@ impl Drop for Opened {
     fn drop(&mut self) {
         if self.timed {
             let outer = self.outer_timed.take();
+            let now = Instant::now();
+            let now_qpc = crate::hitch::qpc_now();
             TIMED.with(|t| {
-                let prev = t.replace(outer.map(|p| (p, Instant::now())));
-                finish_timed(prev);
+                let prev = t.replace(outer.map(|p| (p, now, now_qpc)));
+                finish_timed(prev, now, now_qpc);
             });
         }
         if !larp_tracy::ON {
@@ -279,10 +434,10 @@ impl Drop for Opened {
 pub(crate) fn to(place: Place) {
     if crate::cardzones::times() {
         let now = Instant::now();
+        let now_qpc = crate::hitch::qpc_now();
         TIMED.with(|t| {
-            if let Some((p, start)) = t.replace(Some((place, now))) {
-                STAGE_NS[p as usize].fetch_add(now.saturating_duration_since(start).as_nanos() as u64, Relaxed);
-            }
+            let prev = t.replace(Some((place, now, now_qpc)));
+            finish_timed(prev, now, now_qpc);
         });
     }
     if !larp_tracy::ON {

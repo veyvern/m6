@@ -376,6 +376,7 @@ pub(crate) struct State {
     depth: usize,
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
+    #[cfg(feature = "perf-instrumentation")]
     targets_key: u64,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
@@ -1690,6 +1691,7 @@ pub(crate) fn take_dropped() -> u64 {
 }
 
 /// Draws and dispatches dropped since the last [`take_dropped`].
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
@@ -1720,25 +1722,32 @@ pub(crate) fn input_report(frames: f64) {
 }
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `M6_CARD_TIMES=1`-gated `heap_buffers()` phase breakdown:
 /// `[0]=passes, [1]=watch_scan_ns, [2]=slot_loop_ns, [3]=refresh_ns, [4]=watches_sum, [5]=changes_sum, [6]=slots_sum, [7]=self_suppressed`.
+#[cfg(feature = "perf-instrumentation")]
 static HEAP_PHASE_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline(always)]
 pub(crate) fn record_heap_self_suppressed() {
     HEAP_PHASE_STATS[7].fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report_heap_buffers_phases(frames: f64) {
     if !crate::cardzones::times() || frames <= 0.0 {
         return;
@@ -2417,8 +2426,10 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
@@ -2591,14 +2602,18 @@ impl Sent {
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         use crate::tablefill::{N, add};
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let table = kind == Arg::Table;
         let had = self.at(compute, param);
         if (had.kind, had.value) == (kind as u8, value) {
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2644,13 +2659,16 @@ impl Sent {
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         use crate::tablefill::{N, add};
         let range = self.update_constants(compute, param, values);
         if range.is_empty() {
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             add(N::RootConstantsSame, 1);
             return;
         }
         let changed = &values[range.clone()];
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         add(N::RootConstants, 1);
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
@@ -2883,6 +2901,7 @@ impl State {
             index,
             targets,
             depth,
+            #[cfg(feature = "perf-instrumentation")]
             targets_key,
             depth_state,
             targets_noted,
@@ -2950,7 +2969,10 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
-        *targets_key = 0;
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            *targets_key = 0;
+        }
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -3365,7 +3387,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
-        self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        #[cfg(feature = "perf-instrumentation")]
+        {
+            self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3381,6 +3406,7 @@ impl State {
     /// The bound targets for a zone's name (`crate::cardzones`): the size
     /// of the first one's texture (the depth texture's with none), and how
     /// many there are.
+    #[cfg(feature = "perf-instrumentation")]
     fn targets_name(&self) -> std::borrow::Cow<'static, str> {
         let first = self.targets.first().copied().or((self.depth != 0).then_some(self.depth));
         let Some(texture) = first.and_then(|t| crate::resource::host_resource(t as crate::object::This)) else {
@@ -3490,8 +3516,9 @@ impl State {
     /// draw anyway. The dynamic descriptor slots and the lists that name
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
-    pub(crate) fn replay(&mut self, list: &HostList) {
-        crate::cardzones::own(list, crate::cardzones::START);
+    pub(crate) fn replay(&mut self, _list: &HostList) {
+        #[cfg(feature = "perf-instrumentation")]
+        crate::cardzones::own(_list, crate::cardzones::START);
         self.part += 1;
         self.byte_views.clear();
         for block in &mut self.upload_blocks {
@@ -3917,6 +3944,7 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -4077,11 +4105,13 @@ impl State {
             } else {
                 None
             };
-            if let Some(t1) = tier1_req.take() {
+            if let Some(_t1) = tier1_req.take() {
                 if tier1_words.is_some() {
-                    crate::pipeline::tier1::record_used(t1.target_idx);
+                    #[cfg(feature = "perf-instrumentation")]
+                    crate::pipeline::tier1::record_used(_t1.target_idx);
                 } else {
-                    crate::pipeline::tier1::record_fallback(t1.target_idx);
+                    #[cfg(feature = "perf-instrumentation")]
+                    crate::pipeline::tier1::record_fallback(_t1.target_idx);
                     self.scratch.made = made;
                     return self.bind_inner(list, p, compute, false);
                 }
@@ -4505,6 +4535,9 @@ impl State {
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        #[cfg(feature = "perf-instrumentation")]
+        let winner = crate::cardzones::lifecycle::heap(id);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4529,23 +4562,32 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let mut why = [0u64; 5];
+        #[cfg(feature = "perf-instrumentation")]
         let profile_phases = crate::cardzones::times();
+        #[cfg(feature = "perf-instrumentation")]
         let mut watch_scan_ns = 0u64;
+        #[cfg(feature = "perf-instrumentation")]
         let mut watches_count = 0u64;
+        #[cfg(feature = "perf-instrumentation")]
         let mut changes_count = 0u64;
-        let all = match (picks.passes, changes, entries) {
+        let _all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let written = slots.len();
                 for entry in entries {
                     if let Some(at) = picks.by_entry.get(&entry) {
                         at.extend_into(&mut slots);
                     }
                 }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let released = slots.len();
                 if !changes.is_empty() {
+                    #[cfg(feature = "perf-instrumentation")]
                     let t_scan = profile_phases.then(std::time::Instant::now);
                     let changes = joined(changes);
+                    #[cfg(feature = "perf-instrumentation")]
                     if profile_phases {
                         watches_count = picks.by_watch.len() as u64;
                         changes_count = changes.len() as u64;
@@ -4555,13 +4597,17 @@ impl State {
                             at.extend_into(&mut slots);
                         }
                     }
+                    #[cfg(feature = "perf-instrumentation")]
                     if let Some(t0) = t_scan {
                         watch_scan_ns = t0.elapsed().as_nanos() as u64;
                     }
                 }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    why[0] = written as u64;
+                    why[1] = (released - written) as u64;
+                    why[2] = (slots.len() - released) as u64;
+                }
                 false
             }
             _ => {
@@ -4572,7 +4618,8 @@ impl State {
         };
         slots.sort_unstable();
         slots.dedup();
-        if all {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        if _all {
             why[3] = slots.len() as u64;
         }
         picks.seq = seq;
@@ -4589,7 +4636,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if !_all {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -4603,6 +4650,7 @@ impl State {
             }
             why[4] = (slots.len() - named) as u64;
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
@@ -4610,6 +4658,7 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        #[cfg(feature = "perf-instrumentation")]
         let t_loop = profile_phases.then(std::time::Instant::now);
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
@@ -4695,8 +4744,10 @@ impl State {
             }
             picks.update(index, now);
         }
+        #[cfg(feature = "perf-instrumentation")]
         let slot_loop_ns = t_loop.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let views = picks.views;
         let spans = picks.published_spans();
         // Refresh can defer work on the list. Let heap destruction acquire
@@ -4708,8 +4759,12 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        #[cfg(feature = "perf-instrumentation")]
         let t_ref = profile_phases.then(std::time::Instant::now);
         list.refresh_heap_spans(&spans, frame);
+        #[cfg(feature = "perf-instrumentation")]
+        drop(winner);
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(t0) = t_ref {
             HEAP_PHASE_STATS[0].fetch_add(1, Ordering::Relaxed);
             HEAP_PHASE_STATS[1].fetch_add(watch_scan_ns, Ordering::Relaxed);
@@ -4720,23 +4775,26 @@ impl State {
             HEAP_PHASE_STATS[6].fetch_add(slots.len() as u64, Ordering::Relaxed);
         }
         pass.finish();
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-            tracing::debug!(
-                slots = slots.len(),
-                views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
-                ms = started.elapsed().as_millis(),
-                "buffer views picked by index: those of the heap made ready"
-            );
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        {
+            HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+            HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            // The first pass and every growth of the set by half.
+            let seen = LOGGED.load(Ordering::Relaxed);
+            if u64::from(views) > seen + seen / 2 {
+                LOGGED.store(u64::from(views), Ordering::Relaxed);
+                tracing::debug!(
+                    slots = slots.len(),
+                    views,
+                    copies = spans.len(),
+                    mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                    ms = started.elapsed().as_millis(),
+                    "buffer views picked by index: those of the heap made ready"
+                );
+            }
         }
         Some(gpu)
     }
@@ -4969,6 +5027,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         list.note_cb_action(crate::cbattr::Action::Dispatch);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6016,6 +6075,7 @@ impl State {
                         "descriptor table: a draw or dispatch reads one nothing described (not the table of its \
                          thread's last fill, not a persistent table), it is dropped"
                     );
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     crate::tablefill::add(crate::tablefill::N::Dropped, 1);
                     return None;
                 }
@@ -6058,7 +6118,9 @@ impl State {
                     && b.owed == 0
             });
             if fast_stood {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 crate::tablefill::add(crate::tablefill::N::Found, 1);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 crate::tablefill::add(crate::tablefill::N::Skipped, 1);
             } else {
                 let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
@@ -6132,6 +6194,7 @@ impl State {
                     }
                 }
                 if table_plan.every_slot {
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
                 for &(k, kind) in viewed.iter() {
@@ -6161,6 +6224,7 @@ impl State {
                         })
                     });
                     if !guards_ok {
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::pipeline::tier1::record_fb_guard();
                     } else if let (Some(&w0), Some(&w1), Some(&w2), Some(&w3)) = (
                         final_words.get(e[0]),
@@ -6168,11 +6232,13 @@ impl State {
                         final_words.get(e[2]),
                         final_words.get(e[3]),
                     ) {
+                        #[cfg(feature = "perf-instrumentation")]
                         if !clean {
                             crate::pipeline::tier1::record_fwd_final_own();
                         }
                         t1_forwarded = Some([w0, w1, w2, w3]);
                     } else {
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::pipeline::tier1::record_fb_oob();
                     }
                 }
@@ -6186,6 +6252,7 @@ impl State {
                                     && !viewed.iter().any(|&(k, _)| k as usize == entry)
                                     && final_words.get(entry).copied() == built.words.get(entry).copied());
                             if !entry_clean {
+                                #[cfg(feature = "perf-instrumentation")]
                                 crate::pipeline::tier1::record_fb_dirty_cbv();
                                 continue;
                             }
@@ -6214,6 +6281,7 @@ impl State {
                             if resolved.is_some() {
                                 t1_cbv_binds[ci] = resolved;
                             } else {
+                                #[cfg(feature = "perf-instrumentation")]
                                 crate::pipeline::tier1::record_fb_cbv_unres();
                                 once!(
                                     cbv_ud = t1.cbvs[ci].0,
@@ -6261,7 +6329,9 @@ impl State {
                     t1_cbv_binds[1].map(|(p, a, _)| (p, a)),
                 ];
                 *tier1_words = Some(([w0, w1, w2, lane3], args));
-            } else if t1_forwarded.is_none()
+            }
+                #[cfg(feature = "perf-instrumentation")]
+                if t1_forwarded.is_none()
                 && !starts.iter().any(|p| t1.user_table_slot == Some(p.slot))
             {
                 crate::pipeline::tier1::record_fb_no_slot();
@@ -6311,6 +6381,7 @@ impl State {
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
                     (built.chunk, built.offset) = (p.chunk, p.offset);
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
@@ -6377,7 +6448,9 @@ impl State {
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
-        use crate::tablefill::{self, N};
+        use crate::tablefill;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        use crate::tablefill::N;
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
@@ -6388,8 +6461,10 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        #[cfg(feature = "perf-instrumentation")]
         let sample = crate::cardzones::times() && stand_sample_hit();
         if !stands {
+            #[cfg(feature = "perf-instrumentation")]
             let t_enum = sample.then(std::time::Instant::now);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -6460,7 +6535,9 @@ impl State {
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
-            let (mut carried, mut next_bytes) = (0u64, 0);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            let mut carried = 0u64;
+            let mut next_bytes = 0;
             if from_before {
                 let want_words = built.words.len().div_ceil(64);
                 if built.found.len() == want_words {
@@ -6472,12 +6549,16 @@ impl State {
             } else {
                 built.found.clear();
             }
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(t) = t_enum {
                 STAND_STAGE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(feature = "perf-instrumentation")]
             let (mut carry_ns, mut resolve_ns) = (0u64, 0u64);
+            #[cfg(feature = "perf-instrumentation")]
             let mut res_sub_ns = [0u64; 5]; // 0=bytes, 1=quick, 2=take, 3=cbv, 4=other
             for i in 0..built.entries.len() {
+                #[cfg(feature = "perf-instrumentation")]
                 let t_it = sample.then(std::time::Instant::now);
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -6520,7 +6601,11 @@ impl State {
                         if was_bytes {
                             built.bytes.push(slot);
                         }
-                        carried += 1;
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                        {
+                            carried += 1;
+                        }
+                        #[cfg(feature = "perf-instrumentation")]
                         if let Some(t) = t_it {
                             carry_ns += t.elapsed().as_nanos() as u64;
                         }
@@ -6531,14 +6616,17 @@ impl State {
                     Some(old) if same_moved && Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                #[cfg(feature = "perf-instrumentation")]
                 if let Some(t) = t_it {
                     carry_ns += t.elapsed().as_nanos() as u64;
                 }
+                #[cfg(feature = "perf-instrumentation")]
                 let t_res = sample.then(std::time::Instant::now);
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
                 let staged_rec = record.and_then(crate::descriptor::staged_record_from_words);
+                #[cfg(feature = "perf-instrumentation")]
                 let mut res_kind = 0u8;
                 let entry = match staged_rec.as_ref().and_then(|r| bytes_word_rec(list, host, r)) {
                     Some(word) => {
@@ -6559,6 +6647,7 @@ impl State {
                             reads.has(k),
                             kept,
                             &mut cbv_va,
+                            #[cfg(feature = "perf-instrumentation")]
                             &mut res_kind,
                         )?;
                         if let Some((va, room)) = cbv_va {
@@ -6572,12 +6661,14 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+                #[cfg(feature = "perf-instrumentation")]
                 if let Some(t) = t_res {
                     let el = t.elapsed().as_nanos() as u64;
                     resolve_ns += el;
                     res_sub_ns[(res_kind as usize).min(4)] += el;
                 }
             }
+            #[cfg(feature = "perf-instrumentation")]
             if sample {
                 STAND_STAGE_NS[1].fetch_add(carry_ns, std::sync::atomic::Ordering::Relaxed);
                 STAND_STAGE_NS[2].fetch_add(resolve_ns, std::sync::atomic::Ordering::Relaxed);
@@ -6587,35 +6678,45 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "perf-instrumentation")]
             let t_pub = sample.then(std::time::Instant::now);
             built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
+            #[cfg(feature = "perf-instrumentation")]
             if let Some(t) = t_pub {
                 STAND_STAGE_NS[3].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.layout_hash, built.made) = (now, count, layout, cur_hash, true);
-            tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
-            tablefill::add(N::Entries, built.entries.len() as u64);
-            tablefill::add(N::Bytes, built.bytes.len() as u64);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
+                tablefill::add(N::Entries, built.entries.len() as u64);
+                tablefill::add(N::Bytes, built.bytes.len() as u64);
+            }
             if !from_before {
                 return Some(());
             }
-            tablefill::add(N::Carries, 1);
-            tablefill::add(N::Carried, carried);
-            tablefill::add(N::CarriesInPlace, u64::from(!changed));
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                tablefill::add(N::Carries, 1);
+                tablefill::add(N::Carried, carried);
+                tablefill::add(N::CarriesInPlace, u64::from(!changed));
+            }
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
         }
+        #[cfg(feature = "perf-instrumentation")]
         let _t_ready = sample.then(|| StandReadyGuard(std::time::Instant::now()));
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
             for e in &mut built.entries {
@@ -6630,9 +6731,10 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let mut cbv_va = None;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut _rk = 0u8;
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), None, entry_kind(*e), reads.has(k), kept, &mut cbv_va, &mut _rk);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), None, entry_kind(*e), reads.has(k), kept, &mut cbv_va, #[cfg(feature = "perf-instrumentation")] &mut _rk);
                 if let Some((va, room)) = cbv_va {
                     if let Some(slot_va) = built.cbv_vas.iter_mut().find(|(s, _, _)| *s == k as TableSlot) {
                         slot_va.1 = va;
@@ -6667,9 +6769,11 @@ impl State {
             // emptied, a write lock on a buffer object opened.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
             let opened = built.counts.objects != now.objects;
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             if emptied {
                 tablefill::add(N::Emptied, 1);
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             if opened {
                 tablefill::add(N::Opened, 1);
             }
@@ -6693,6 +6797,7 @@ impl State {
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
             built.found.clear();
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             if stands {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
@@ -6701,11 +6806,16 @@ impl State {
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let mut worked = 0;
+        #[cfg_attr(not(any(feature = "perf-instrumentation", feature = "diagnostics")), allow(unused_mut))]
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
-            worked += 1;
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                worked += 1;
+            }
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
@@ -6725,6 +6835,7 @@ impl State {
             }
         }
         built.found.clear();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {
@@ -6759,8 +6870,9 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
+            #[cfg(feature = "perf-instrumentation")]
             let mut _rk = 0u8;
-            self.list_entry(list, title, host, heap_key, staged_here, handle, None, entry_kind(old), false, None, &mut None, &mut _rk)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, None, entry_kind(old), false, None, &mut None, #[cfg(feature = "perf-instrumentation")] &mut _rk)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6991,6 +7103,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         cbv_va: &mut Option<(u64, u32)>,
+        #[cfg(feature = "perf-instrumentation")]
         res_kind: &mut u8,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
@@ -7017,7 +7130,10 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
         if title.is_none() {
-            *res_kind = 4;
+            #[cfg(feature = "perf-instrumentation")]
+            {
+                *res_kind = 4;
+            }
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
@@ -7039,7 +7155,10 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                *res_kind = 1;
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    *res_kind = 1;
+                }
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -7103,7 +7222,10 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    *res_kind = 2;
+                    #[cfg(feature = "perf-instrumentation")]
+                    {
+                        *res_kind = 2;
+                    }
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -7147,7 +7269,10 @@ impl State {
             // the shader reads it through. (A raw view of its scratch would
             // hold no fewer than four bytes, which no fill writes.)
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
-                *res_kind = 3;
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    *res_kind = 3;
+                }
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
@@ -7157,7 +7282,10 @@ impl State {
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
             Some(View::Constant(address, size)) => {
-                *res_kind = 3;
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    *res_kind = 3;
+                }
                 match table_constants(list, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
@@ -7193,7 +7321,10 @@ impl State {
                 }
             }},
             Some(view) => {
-                *res_kind = 4;
+                #[cfg(feature = "perf-instrumentation")]
+                {
+                    *res_kind = 4;
+                }
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
                     None => {
@@ -7252,6 +7383,7 @@ impl State {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
         Some(index)
@@ -8039,6 +8171,7 @@ impl State {
             _ => crate::cbattr::Action::IndirectDispatch,
         });
         if kind == DISPATCH {
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -9518,11 +9651,16 @@ mod picks_tests {
     }
 }
 
+#[cfg(feature = "perf-instrumentation")]
 const STAND_SAMPLE_STRIDE: u64 = 16;
+#[cfg(feature = "perf-instrumentation")]
 static STAND_STAGE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "perf-instrumentation")]
 static STAND_RES_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "perf-instrumentation")]
 static STAND_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "perf-instrumentation")]
 #[inline]
 fn stand_sample_hit() -> bool {
     thread_local! {
@@ -9538,13 +9676,16 @@ fn stand_sample_hit() -> bool {
     }
 }
 
+#[cfg(feature = "perf-instrumentation")]
 struct StandReadyGuard(std::time::Instant);
+#[cfg(feature = "perf-instrumentation")]
 impl Drop for StandReadyGuard {
     fn drop(&mut self) {
         STAND_STAGE_NS[4].fetch_add(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report_stand(frames: f64) {
     let samples = STAND_SAMPLES.swap(0, std::sync::atomic::Ordering::Relaxed);
     let ns: [u64; 5] = std::array::from_fn(|i| STAND_STAGE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed));

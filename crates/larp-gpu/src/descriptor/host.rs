@@ -197,6 +197,7 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// Slots of a view heap the title gave back to its pool
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
 /// view, since the last frame-rate line.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Bytes per element of a buffer view, as the console's descriptor holds
@@ -1454,9 +1455,12 @@ impl HostHeap {
     /// does a slot written, and whatever looks at it then finds no view
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
@@ -1533,7 +1537,9 @@ impl HostHeap {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(index);
-            } else if crate::cardzones::times() {
+            }
+            #[cfg(feature = "perf-instrumentation")]
+            if !notify_changed && crate::cardzones::times() {
                 crate::draw::record_heap_self_suppressed();
             }
         }
@@ -3527,6 +3533,10 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3588,10 +3598,14 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, format, unordered, casts)
+}
+
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -4040,13 +4054,13 @@ fn make_event_found(
     };
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
-    let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+    let Some((texture, tex_desc)) = hosted.texture_with_desc(crate::texevents::Maker::Slot) else {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -5740,5 +5754,70 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn cached_hosted_desc_matches_fits_and_in_texture_rules() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+        };
+
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 2,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+
+        // Valid SRV on typed UNORM resource; same-family sRGB normalizes to resource format.
+        let mut fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(fits_desc(&d, Some(&mut fmt), false, &[]));
+        assert_eq!(fmt, DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        // Cross-family format rejected.
+        let mut bad_fmt = DXGI_FORMAT_R32_FLOAT;
+        assert!(!fits_desc(&d, Some(&mut bad_fmt), false, &[]));
+
+        // DENY_SHADER_RESOURCE rejected for SRV.
+        let mut deny = d;
+        deny.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        let mut ok_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert!(!fits_desc(&deny, Some(&mut ok_fmt), false, &[]));
+
+        // Typed depth format rejected.
+        let mut depth = d;
+        depth.Format = DXGI_FORMAT_D32_FLOAT;
+        let mut depth_fmt = DXGI_FORMAT_D32_FLOAT;
+        assert!(!fits_desc(&depth, Some(&mut depth_fmt), false, &[]));
+
+        // Typeless resource allows same-family typed SRV without overwriting format.
+        d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        let mut srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(fits_desc(&d, Some(&mut srgb), false, &[]));
+        assert_eq!(srgb, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+
+        // in_texture_desc validates mip and array bounds from cached D3D12_RESOURCE_DESC.
+        let mut srv2d = [0u32; 10];
+        srv2d[1] = 4; // Tex2D
+        srv2d[4] = 1; // MostDetailedMip
+        srv2d[5] = 3; // MipLevels (1 + 3 <= 4)
+        assert!(in_texture_desc(&d, &srv2d, 4, false));
+        srv2d[5] = 4; // 1 + 4 > 4 -> out of range
+        assert!(!in_texture_desc(&d, &srv2d, 4, false));
+
+        let mut srv2d_arr = [0u32; 10];
+        srv2d_arr[1] = 5; // Tex2DArray
+        srv2d_arr[4] = 0;
+        srv2d_arr[5] = 4;
+        srv2d_arr[6] = 1; // FirstArraySlice
+        srv2d_arr[7] = 1; // ArraySize (1 + 1 <= 2)
+        assert!(in_texture_desc(&d, &srv2d_arr, 4, false));
+        srv2d_arr[7] = 2; // 1 + 2 > 2 -> out of range
+        assert!(!in_texture_desc(&d, &srv2d_arr, 4, false));
     }
 }

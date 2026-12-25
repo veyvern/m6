@@ -547,13 +547,19 @@ struct CopyEncodeResult {
     up: Vec<crate::shadow::OwnedSend>,
     heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     small: Small,
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     local: [u64; 2 * COPY_CLASSES],
     emitted: bool,
     published: bool,
+    #[cfg(feature = "perf-instrumentation")]
     worker_plan_ns: u64,
+    #[cfg(feature = "perf-instrumentation")]
     worker_sort_ns: u64,
+    #[cfg(feature = "perf-instrumentation")]
     worker_emit_ns: u64,
+    #[cfg(feature = "perf-instrumentation")]
     worker_close_ns: u64,
+    #[cfg(feature = "perf-instrumentation")]
     worker_sub_ns: u64,
     error: Option<windows::core::Error>,
 }
@@ -571,15 +577,23 @@ fn copy_encoder() -> &'static CopyEncoder {
         let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<CopyEncodeResult>(2);
         let _ = std::thread::Builder::new().name("larp-copy-encode".into()).spawn(move || {
             while let Ok(job) = job_rx.recv() {
+                #[cfg(feature = "perf-instrumentation")]
                 let timed = crate::cardzones::times();
+                #[cfg(feature = "perf-instrumentation")]
                 let t_plan = timed.then(std::time::Instant::now);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 let mut emitted = false;
                 let mut published = false;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut worker_plan_ns = 0u64;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut worker_sort_ns = 0u64;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut worker_emit_ns = 0u64;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut worker_close_ns = 0u64;
+                #[cfg(feature = "perf-instrumentation")]
                 let mut worker_sub_ns = 0u64;
                 let mut error = None;
                 {
@@ -624,11 +638,13 @@ fn copy_encoder() -> &'static CopyEncoder {
                         (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
                     };
                     let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(&copies));
+                    #[cfg(feature = "perf-instrumentation")]
                     if let Some(t) = t_plan {
                         worker_plan_ns = t.elapsed().as_nanos() as u64;
                     }
                     let count = runs.len();
                     if count > 0 {
+                        #[cfg(feature = "perf-instrumentation")]
                         let t_emit = timed.then(std::time::Instant::now);
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
@@ -647,20 +663,32 @@ fn copy_encoder() -> &'static CopyEncoder {
                                 if r_idx > 0 {
                                     job.list7.Barrier(&[group]);
                                 }
-                                worker_sort_ns += runs.emit_timed(r_idx, info, true, timed, |i, len| {
+                                let copy = |i: usize, len| {
                                     let c = &copies[i];
                                     job.small.1.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
-                                    local[2 * c.class as usize] += 1;
-                                    local[2 * c.class as usize + 1] += len;
-                                });
+                                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                                    {
+                                        local[2 * c.class as usize] += 1;
+                                        local[2 * c.class as usize + 1] += len;
+                                    }
+                                };
+                                #[cfg(feature = "perf-instrumentation")]
+                                {
+                                    worker_sort_ns += runs.emit_timed(r_idx, info, true, timed, copy);
+                                }
+                                #[cfg(not(feature = "perf-instrumentation"))]
+                                runs.emit(r_idx, info, true, copy);
                             }
                         }
+                        #[cfg(feature = "perf-instrumentation")]
                         if let Some(t) = t_emit {
                             worker_emit_ns = (t.elapsed().as_nanos() as u64).saturating_sub(worker_sort_ns);
                         }
+                        #[cfg(feature = "perf-instrumentation")]
                         let t_close = timed.then(std::time::Instant::now);
                         // SAFETY: open copy list owned exclusively here.
                         let close_res = unsafe { job.small.1.Close() };
+                        #[cfg(feature = "perf-instrumentation")]
                         if let Some(t) = t_close {
                             worker_close_ns = t.elapsed().as_nanos() as u64;
                         }
@@ -676,7 +704,9 @@ fn copy_encoder() -> &'static CopyEncoder {
                     }
                 }
                 if error.is_none() && emitted && let Some(ref queue) = job.publish_queue {
+                    #[cfg(feature = "perf-instrumentation")]
                     let t_sub = timed.then(std::time::Instant::now);
+                    #[cfg(feature = "perf-instrumentation")]
                     let qpc_sub0 = if timed { crate::hitch::qpc_now() } else { 0 };
                     // SAFETY: single-writer FIFO copy_queue serialized by Host::submitted + EARLY_PENDING.
                     let pub_res = unsafe {
@@ -686,6 +716,7 @@ fn copy_encoder() -> &'static CopyEncoder {
                             Ok(())
                         })()
                     };
+                    #[cfg(feature = "perf-instrumentation")]
                     if let Some(t) = t_sub {
                         worker_sub_ns = t.elapsed().as_nanos() as u64;
                         if worker_sub_ns >= crate::hitch::SLOW_EVENT_MS * 1_000_000 {
@@ -715,13 +746,19 @@ fn copy_encoder() -> &'static CopyEncoder {
                         up: job.up,
                         heap: job.heap,
                         small: job.small,
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         local,
                         emitted,
                         published,
+                        #[cfg(feature = "perf-instrumentation")]
                         worker_plan_ns,
+                        #[cfg(feature = "perf-instrumentation")]
                         worker_sort_ns,
+                        #[cfg(feature = "perf-instrumentation")]
                         worker_emit_ns,
+                        #[cfg(feature = "perf-instrumentation")]
                         worker_close_ns,
+                        #[cfg(feature = "perf-instrumentation")]
                         worker_sub_ns,
                         error,
                     })
@@ -778,14 +815,18 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
 /// was put on the queue).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
 /// What a copy on the copy queue carries (for the counts only).
@@ -803,6 +844,7 @@ pub(crate) enum CopyClass {
 }
 
 /// How many [`CopyClass`]es there are.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const COPY_CLASSES: usize = 4;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
@@ -1361,6 +1403,7 @@ mod copy_runs_tests {
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -1374,7 +1417,10 @@ pub(crate) fn copy_line(frames: f64) {
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
+            #[cfg(feature = "perf-instrumentation")]
             if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            #[cfg(not(feature = "perf-instrumentation"))]
+            tracing::debug!($($t)*);
         };
     }
     copy_say!(
@@ -2285,7 +2331,8 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
-/// host queue; how much of that while the thread that holds the submission
+/// host queue. Profiling and diagnostics also measure how much of that
+/// was while the thread that holds the submission
 /// lock was working (the card idle behind us: preparing and copying back
 /// are done with the card standing); how long that thread stood waiting for
 /// the card; how long both host queues had something of ours to run with
@@ -2297,15 +2344,19 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+const CLOCK_COUNTERS: usize = if cfg!(any(feature = "perf-instrumentation", feature = "diagnostics")) { 6 } else { 1 };
+static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; CLOCK_COUNTERS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; CLOCK_COUNTERS];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn working(on: bool) -> bool {
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
@@ -2316,6 +2367,7 @@ fn working(on: bool) -> bool {
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn worked() -> u64 {
     let since = WORKING[1].load(Ordering::Relaxed);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
@@ -2324,6 +2376,7 @@ fn worked() -> u64 {
 
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn stood(since: std::time::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
@@ -2334,11 +2387,13 @@ struct CardClock {
     fences: [ID3D12Fence; 2],
     /// The host's own fence per host queue ([`Host::fences`]), which a
     /// queue's wait for the other names.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     host: [ID3D12Fence; 2],
     state: Mutex<ClockState>,
     /// Per queue: a signal was sent.
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     waits: [std::sync::Condvar; 2],
 }
 
@@ -2349,23 +2404,29 @@ struct ClockState {
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
-    /// While both are idle: since when, and what [`worked`] said then.
-    none: Option<(std::time::Instant, u64)>,
+    /// Since when both queues have been idle.
+    none: Option<std::time::Instant>,
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+    worked_then: u64,
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     waits: [std::collections::VecDeque<(u64, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     held: [Option<std::time::Instant>; 2],
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     both: Option<std::time::Instant>,
 }
 
 /// After a change of a queue's idle or held time: starts or ends the
 /// stretch in which both queues run something ([`ClockState::both`]).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn clock_both(state: &mut ClockState) {
     let on = (0..2).all(|q| state.idle[q].is_none() && state.held[q].is_none());
     if on {
@@ -2379,6 +2440,7 @@ fn clock_both(state: &mut ClockState) {
 /// other queue put on it, in order, notes from when the queue stands at
 /// the wait (what was sent before it has run) until the other queue has
 /// reached the wait's value.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn card_clock_held(clock: &'static CardClock, queue: usize) {
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
@@ -2460,9 +2522,14 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         if state.sent[queue] == target && state.idle[queue].is_none() {
             let now = std::time::Instant::now();
             state.idle[queue] = Some(now);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             clock_both(&mut state);
             if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
+                state.none = Some(now);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    state.worked_then = worked();
+                }
             }
         }
     }
@@ -2473,6 +2540,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 /// chain's `Present` took, and how long after that call the present's own
 /// flight landed (the card had copied the frame to the back buffer). For
 /// the question of how far the title's frames run ahead of the picture.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 #[derive(Default)]
 struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
@@ -2488,14 +2556,17 @@ struct PresentsAhead {
     land: (u64, u64, u64),
 }
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
@@ -2507,6 +2578,7 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
 }
 
 /// Submissions up to `last` have landed: the presents among them.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
@@ -2521,6 +2593,7 @@ fn presents_landed(last: u64) {
 }
 
 /// For the frame-rate line: [`PresentsAhead`].
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn presents_ahead_line() {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
@@ -2558,12 +2631,16 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// `None`, with no line, while the clock's threads do not watch both queues
 /// ([`CARD_CLOCK_WATCHED`]).
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let [idle, behind, stood, both, graphics, compute] =
+    let times =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let idle = times[0];
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+    let [_, behind, stood, both, graphics, compute] = times;
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -2861,6 +2938,7 @@ type EarlyHeld = (u64, Vec<ID3D12Resource>, Vec<std::sync::Arc<crate::shadow::Sh
 static EARLY_HELD: Mutex<Vec<EarlyHeld>> = Mutex::new(Vec::new());
 
 /// Fed-heap copies sent early ([`heap_early`]) since the copy queue's line.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static EARLY_SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lets go of the upload buffers of [`EARLY_HELD`] whose submission has
@@ -2879,30 +2957,55 @@ fn early_let_go() {
     drop(gone);
 }
 
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DETACH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_RETAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_JOIN_EARLY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_JOIN_SUBMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_WORKER_PLAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_WORKER_SORT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_WORKER_EMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_WORKER_CLOSE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_WORKER_SUB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_ASYNC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_INLINE_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_INLINE_GT4096: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_INLINE_NO_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_INLINE_NO_LIST7: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_PRESENT_ATTACH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DEPTH2_ADMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DEPTH2_REJ_RAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DEPTH2_REJ_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DEPTH2_REJ_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_DEPTH2_REJ_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "perf-instrumentation")]
 static EARLY_READY_REAPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3005,6 +3108,7 @@ fn early_batch_meta(
 }
 
 /// `heap_early()` CPU gate timer under `LARP_CARD_TIMES=1`.
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report_early(frames: f64) {
     let ns = EARLY_NS.swap(0, Ordering::Relaxed);
     let detach_ns = EARLY_DETACH_NS.swap(0, Ordering::Relaxed);
@@ -3055,10 +3159,13 @@ pub(crate) fn report_early(frames: f64) {
     );
 }
 
+#[cfg(feature = "perf-instrumentation")]
 static BEGIN_SUB_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "perf-instrumentation")]
 static BEGIN_SUB_MAX_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 #[inline]
+#[cfg(feature = "perf-instrumentation")]
 fn record_begin_sub(idx: usize, qpc0: u64, start: std::time::Instant) {
     let ns = start.elapsed().as_nanos() as u64;
     BEGIN_SUB_NS[idx].fetch_add(ns, Ordering::Relaxed);
@@ -3068,6 +3175,7 @@ fn record_begin_sub(idx: usize, qpc0: u64, start: std::time::Instant) {
     }
 }
 
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report_begin(frames: f64) {
     let ns: [u64; 5] = std::array::from_fn(|i| BEGIN_SUB_NS[i].swap(0, Ordering::Relaxed));
     let mx: [u64; 5] = std::array::from_fn(|i| BEGIN_SUB_MAX_NS[i].swap(0, Ordering::Relaxed));
@@ -3110,8 +3218,11 @@ fn retain_early_batch(
 pub(crate) fn heap_early() {
     let Some(host) = host_if_initialized() else { return };
     let Ok(_submitted) = host.submitted.try_lock() else { return };
+    #[cfg(feature = "perf-instrumentation")]
     let timed = crate::cardzones::times();
+    #[cfg(feature = "perf-instrumentation")]
     let t0 = timed.then(std::time::Instant::now);
+    #[cfg(feature = "perf-instrumentation")]
     let qpc0 = if timed { crate::hitch::qpc_now() } else { 0 };
     // Reap any already-completed early worker results non-blocking first.
     host.try_finish_ready_early();
@@ -3119,6 +3230,7 @@ pub(crate) fn heap_early() {
     if EARLY_PENDING_COUNT.load(Ordering::Acquire) >= 2 {
         host.finish_oldest_early(true);
     }
+    #[cfg(feature = "perf-instrumentation")]
     let t_det = timed.then(std::time::Instant::now);
     // Detach the new batch BEFORE joining any remaining ticket so CPU detachment
     // overlaps the worker's encoding + COPY submit.
@@ -3131,7 +3243,9 @@ pub(crate) fn heap_early() {
         return;
     }
     let (batch_arena, batch_bytes, batch_heap_only) = early_batch_meta(&up, &heap);
+    #[cfg(feature = "perf-instrumentation")]
     let t1 = timed.then(std::time::Instant::now);
+    #[cfg(feature = "perf-instrumentation")]
     if let (Some(td), Some(t1)) = (t_det, t1) {
         EARLY_DETACH_NS.fetch_add(t1.duration_since(td).as_nanos() as u64, Ordering::Relaxed);
     }
@@ -3152,10 +3266,13 @@ pub(crate) fn heap_early() {
                 && agg_bytes.is_some_and(|b| b <= EARLY_DEPTH2_MAX_BYTES);
             let arena_ok = first.heap_only && batch_heap_only;
             if !ram_ok {
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_DEPTH2_REJ_RAM.fetch_add(1, Ordering::Relaxed);
             } else if !batch_ok {
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_DEPTH2_REJ_BATCH.fetch_add(1, Ordering::Relaxed);
             } else if !arena_ok {
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_DEPTH2_REJ_ARENA.fetch_add(1, Ordering::Relaxed);
             } else if let Some(small) = host.copy_list_existing() {
                 if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
@@ -3175,9 +3292,13 @@ pub(crate) fn heap_early() {
                         publish_queue: Some(host.copy_queue.clone()),
                     };
                     if copy_encoder().tx.send(job).is_ok() {
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "perf-instrumentation")]
                         EARLY_ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "perf-instrumentation")]
                         EARLY_DEPTH2_ADMITTED.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "perf-instrumentation")]
                         if let (Some(t0), Some(t1)) = (t0, t1) {
                             let now = std::time::Instant::now();
                             EARLY_COPY_NS.fetch_add(now.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
@@ -3199,20 +3320,25 @@ pub(crate) fn heap_early() {
                     }
                     fail(format_args!("larp-copy-encode worker exited unexpectedly"));
                 }
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_DEPTH2_REJ_LIST.fetch_add(1, Ordering::Relaxed);
                 let _ = unsafe { small.1.Close() };
                 keep_copy(number, small);
             } else {
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_DEPTH2_REJ_LIST.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     host.finish_pending_early(true);
+    #[cfg(feature = "perf-instrumentation")]
     let t2 = timed.then(std::time::Instant::now);
     if !crate::perf_flags::opt_copy_batch() {
+        #[cfg(feature = "perf-instrumentation")]
         EARLY_INLINE_OFF.fetch_add(1, Ordering::Relaxed);
     } else if total > EARLY_ASYNC_MAX_COPIES {
+        #[cfg(feature = "perf-instrumentation")]
         EARLY_INLINE_GT4096.fetch_add(1, Ordering::Relaxed);
     } else if let Some(small) = host.copy_list() {
         if let Ok(list7) = small.1.cast::<ID3D12GraphicsCommandList7>() {
@@ -3232,8 +3358,11 @@ pub(crate) fn heap_early() {
                 publish_queue: Some(host.copy_queue.clone()),
             };
             if copy_encoder().tx.send(job).is_ok() {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "perf-instrumentation")]
                 EARLY_ASYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "perf-instrumentation")]
                 if let (Some(t0), Some(t2)) = (t0, t2) {
                     let now = std::time::Instant::now();
                     EARLY_COPY_NS.fetch_add(now.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
@@ -3255,12 +3384,14 @@ pub(crate) fn heap_early() {
             }
             fail(format_args!("larp-copy-encode worker exited unexpectedly"));
         }
+        #[cfg(feature = "perf-instrumentation")]
         EARLY_INLINE_NO_LIST7.fetch_add(1, Ordering::Relaxed);
         // Fallback: close and return unused list lease before running inline.
         // SAFETY: open copy list owned exclusively here.
         let _ = unsafe { small.1.Close() };
         keep_copy(number, small);
     } else {
+        #[cfg(feature = "perf-instrumentation")]
         EARLY_INLINE_NO_LIST.fetch_add(1, Ordering::Relaxed);
     }
     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
@@ -3281,12 +3412,16 @@ pub(crate) fn heap_early() {
     }
     host.copy_send_refs(number, &copies);
     drop(copies);
+    #[cfg(feature = "perf-instrumentation")]
     let t3 = timed.then(std::time::Instant::now);
+    #[cfg(feature = "perf-instrumentation")]
     if let (Some(t2), Some(t3)) = (t2, t3) {
         EARLY_COPY_NS.fetch_add(t3.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
     }
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     EARLY_SENDS.fetch_add(1, Ordering::Relaxed);
     retain_early_batch(number, up, heap);
+    #[cfg(feature = "perf-instrumentation")]
     if let (Some(t0), Some(t3)) = (t0, t3) {
         let now = std::time::Instant::now();
         EARLY_RETAIN_NS.fetch_add(now.duration_since(t3).as_nanos() as u64, Ordering::Relaxed);
@@ -4306,6 +4441,7 @@ pub(crate) struct HostList {
     queries: crate::query::OnList,
     /// Its timestamps of the card's clock, for the profiler's zones
     /// (`crate::cardzones`).
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) zones: crate::cardzones::OnList,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
@@ -4384,6 +4520,7 @@ impl SubmissionTail<'_> {
         }
     }
 
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn mark(&self, name: &'static str) {
         match self {
             Self::Title(title) => crate::cardzones::own(title, name),
@@ -4391,6 +4528,7 @@ impl SubmissionTail<'_> {
         }
     }
 
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn finish_mark(&self) {
         if let Self::CopyBack(_, list) = self {
             crate::cardzones::layer_close(list);
@@ -5741,6 +5879,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -6195,12 +6334,14 @@ static RELAY_FETCH: Mutex<Option<FetchMark>> = Mutex::new(None);
 /// ([`late`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
 /// copies' pieces, microseconds of landing in all.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged
 /// from the slots their flights fetched them to, their bytes, landings that
 /// went the old way because a plan's pieces overflowed the slots, and
 /// landings that fetched the old way (for any reason, overflow too).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// After a fetch the old way taken with the queue's count at `after`, for
@@ -6517,8 +6658,10 @@ struct Sent {
     /// it may run.
     touch: Option<FlightTouch>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
+    #[cfg(feature = "perf-instrumentation")]
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
+    #[cfg(feature = "perf-instrumentation")]
     sent_at: crate::cardzones::Sending,
 }
 
@@ -6540,8 +6683,10 @@ struct Flight {
     /// As [`Sent`]'s.
     touch: Option<FlightTouch>,
     /// As [`Sent`]'s, landed with its lists.
+    #[cfg(feature = "perf-instrumentation")]
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
+    #[cfg(feature = "perf-instrumentation")]
     sent_at: crate::cardzones::Sending,
 }
 
@@ -6885,6 +7030,11 @@ enum Late {
     Signal(crate::fence::FenceRef, u64),
 }
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+type LandedAt = std::time::Instant;
+#[cfg(not(any(feature = "perf-instrumentation", feature = "diagnostics")))]
+type LandedAt = ();
+
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
@@ -6904,7 +7054,7 @@ struct Line {
     /// Host lists of landed flights, with when they landed: reset and given
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
-    landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<(LandedAt, Vec<crate::list::Detached>, Vec<usize>)>,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -6971,10 +7121,12 @@ const WHY_FENCE: usize = 10;
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
 /// copy, a fill of upload memory, another host copy).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// Diagnostics, since the last frame-rate line: the settles for title
@@ -7887,7 +8039,7 @@ fn blocked_by(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     runs: &[&HostList],
-    count: bool,
+    _count: bool,
 ) -> Option<usize> {
     if written.is_empty() {
         return None;
@@ -7904,9 +8056,10 @@ fn blocked_by(
             }
         }
     }
-    if let Some(stat) = read_stat {
-        if count
-            && let Some(slot) = stat
+    if let Some(_stat) = read_stat {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        if _count
+            && let Some(slot) = _stat
         {
             LATE_STATS[slot].fetch_add(1, Ordering::Relaxed);
         }
@@ -7964,6 +8117,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !line.push_signal(fence, value) {
         return false;
     }
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -8086,6 +8240,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
                     // Apply the same predicate as for the word in guest memory.
                     if wait.holds_for(*v) {
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
                         if let Some((queue, fence, mark)) = by {
@@ -8115,8 +8270,10 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    #[cfg(feature = "perf-instrumentation")]
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "perf-instrumentation")]
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -8147,6 +8304,7 @@ pub(crate) fn set_line_landing(landing: bool) {
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
@@ -8171,10 +8329,12 @@ fn lander() {
             }
             std::mem::take(&mut line.landed)
         };
+        #[cfg(feature = "perf-instrumentation")]
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
+        for (_at, lists, order) in landed {
             crate::list::recycle(lists, &order);
-            LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            LAND_STATS[1].fetch_max(_at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -8227,12 +8387,17 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
-    LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
-    LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+    {
+        LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
+    }
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
         crate::queues::settled();
     }
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     let was_working = working(false);
+    #[cfg(feature = "perf-instrumentation")]
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -8241,12 +8406,18 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     drop(noted);
     drop(line);
+    #[cfg(feature = "perf-instrumentation")]
     drop(zone);
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     stood(waiting);
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
-    LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+    {
+        LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+        LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    }
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
@@ -8279,6 +8450,7 @@ fn relay_worker() {
     crate::copystat::own_thread();
     // Its merges spread over threads are counted apart from the submitting
     // thread's refreshes and snapshots.
+    #[cfg(feature = "diagnostics")]
     crate::shadow::wide_behind();
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
@@ -8324,6 +8496,7 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
@@ -8334,6 +8507,7 @@ fn relay_worker() {
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -8354,6 +8528,7 @@ fn relay_hand_back(back: &[Declared]) {
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -8385,6 +8560,7 @@ fn relay_hand_back(back: &[Declared]) {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn late_line(frames: f64) {
     if !late() {
         return;
@@ -9005,6 +9181,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
+                #[cfg(feature = "perf-instrumentation")]
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
@@ -9028,16 +9205,23 @@ impl Host {
                 let now = std::time::Instant::now();
                 Some(CardClock {
                     fences: [fence()?, fence()?],
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     host: self.fences.clone(),
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
                         idle: [Some(now); 2],
                         none: None,
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                        worked_then: 0,
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         waits: Default::default(),
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         held: [None; 2],
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         both: None,
                     }),
                     sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                 })
             })
@@ -9048,7 +9232,9 @@ impl Host {
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                 }
@@ -9092,11 +9278,13 @@ impl Host {
     /// had, the wait not be recorded or the list not be closed.
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
         // (A list not sent is not closed for the card's times: they are
         // not read.)
         if recorded {
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layer_close(&list);
         }
         // SAFETY: an open list of ours; closed also where nothing was
@@ -9154,28 +9342,35 @@ impl Host {
             if !res.published {
                 fail(format_args!("early copy batch was emitted without worker publication"));
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             for (idx, val) in res.local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
         keep_copy(expected.number, res.small);
         retain_early_batch(expected.number, res.up, res.heap);
+        #[cfg(feature = "perf-instrumentation")]
         if res.worker_plan_ns != 0 {
             EARLY_WORKER_PLAN_NS.fetch_add(res.worker_plan_ns, Ordering::Relaxed);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if res.worker_sort_ns != 0 {
             EARLY_WORKER_SORT_NS.fetch_add(res.worker_sort_ns, Ordering::Relaxed);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if res.worker_emit_ns != 0 {
             EARLY_WORKER_EMIT_NS.fetch_add(res.worker_emit_ns, Ordering::Relaxed);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if res.worker_close_ns != 0 {
             EARLY_WORKER_CLOSE_NS.fetch_add(res.worker_close_ns, Ordering::Relaxed);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if res.worker_sub_ns != 0 {
             EARLY_WORKER_SUB_NS.fetch_add(res.worker_sub_ns, Ordering::Relaxed);
         }
@@ -9195,6 +9390,7 @@ impl Host {
                         t
                     };
                     self.retire_early_result(expected, res);
+                    #[cfg(feature = "perf-instrumentation")]
                     EARLY_READY_REAPED.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -9207,10 +9403,11 @@ impl Host {
 
     /// Blocks for and retires the oldest pending early ticket.
     /// Must be called under `self.submitted` lock.
-    fn finish_oldest_early(&self, from_early: bool) {
+    fn finish_oldest_early(&self, _from_early: bool) {
         if EARLY_PENDING_COUNT.load(Ordering::Acquire) == 0 {
             return;
         }
+        #[cfg(feature = "perf-instrumentation")]
         let t0 = crate::cardzones::times().then(std::time::Instant::now);
         let res = copy_encoder()
             .rx
@@ -9225,9 +9422,10 @@ impl Host {
             t
         };
         self.retire_early_result(expected, res);
+        #[cfg(feature = "perf-instrumentation")]
         if let Some(t0) = t0 {
             let el = t0.elapsed().as_nanos() as u64;
-            if from_early {
+            if _from_early {
                 EARLY_JOIN_EARLY_NS.fetch_add(el, Ordering::Relaxed);
             } else {
                 EARLY_JOIN_SUBMIT_NS.fetch_add(el, Ordering::Relaxed);
@@ -9346,6 +9544,7 @@ impl Host {
     ) {
         match pending {
             PendingCopy::Async { owned } => {
+                #[cfg(feature = "perf-instrumentation")]
                 crate::submitzones::to(crate::submitzones::Place::CopySendRefs);
                 self.try_finish_ready_early();
                 self.finish_pending_early(false);
@@ -9378,15 +9577,18 @@ impl Host {
                     if let Err(e) = sent {
                         fail(format_args!("copies could not be sent on the copy queue ({e})"));
                     }
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     for (idx, val) in res.local.into_iter().enumerate() {
                         if val != 0 {
                             COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                         }
                     }
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                     COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 }
                 keep_copy(number, res.small);
+                #[cfg(feature = "perf-instrumentation")]
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
                 self.retire_copy_batch(res.pieces, res.up, res.heap);
                 if !owned.is_empty() {
@@ -9435,8 +9637,10 @@ impl Host {
                             });
                         }
                     }
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::submitzones::to(crate::submitzones::Place::CopySendRefs);
                     self.copy_send_refs(number, &copies);
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::submitzones::to(crate::submitzones::Place::SmallSend);
                     drop(copies);
                     self.retire_copy_batch(pieces, up, heap);
@@ -9494,6 +9698,7 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
         let buf_barriers = if list7.is_some() {
@@ -9526,6 +9731,7 @@ impl Host {
                     );
                     crate::barriers::record_buffers(list7, &after);
                 }
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
                 pre_lists.push(Some(list.cast()?));
@@ -9590,6 +9796,7 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
         let buf_barriers = if list7.is_some() {
@@ -9624,6 +9831,7 @@ impl Host {
                     );
                     crate::barriers::record_buffers(list7, &after);
                 }
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
                 pre_lists.push(Some(list.cast()?));
@@ -9748,14 +9956,17 @@ impl Host {
         if count == 0 {
             return;
         }
-        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))] local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
-                local[2 * c.class as usize] += 1;
-                local[2 * c.class as usize + 1] += len;
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    local[2 * c.class as usize] += 1;
+                    local[2 * c.class as usize + 1] += len;
+                }
             });
         };
         let mut first_list: Option<Small> = None;
@@ -9775,6 +9986,7 @@ impl Host {
                     NumBarriers: 1,
                     Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                 };
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
@@ -9785,7 +9997,7 @@ impl Host {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, r_idx, &mut local);
+                            emit_run(&list, r_idx, #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))] &mut local);
                         }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -9796,11 +10008,13 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -9812,12 +10026,13 @@ impl Host {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             let mut local = [0u64; 2 * COPY_CLASSES];
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    emit_run(&list, r_idx, #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))] &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -9827,11 +10042,13 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
@@ -9850,6 +10067,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -9871,6 +10089,7 @@ impl Host {
             return;
         }
         waited[queue] = value;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
@@ -9881,7 +10100,9 @@ impl Host {
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -9937,10 +10158,12 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number, pre_lists);
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::TexDrain);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, pre_lists);
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::TexMirror);
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -9989,6 +10212,7 @@ impl Host {
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layer(&list, true, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
@@ -10038,6 +10262,7 @@ impl Host {
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
                     }
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -10082,8 +10307,10 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::MipsTrim);
         crate::mips::submission();
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::MipsOps);
         let ops = crate::mips::take();
         if ops.is_empty() {
@@ -10118,6 +10345,7 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
@@ -10281,6 +10509,7 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -10351,6 +10580,7 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
@@ -10375,6 +10605,7 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer_close(&list);
                 if let Some(pre) = pre_lists {
                     list.Close()?;
@@ -10382,8 +10613,10 @@ impl Host {
                 } else {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::cardzones::layers_sent_now(self, crate::queues::GRAPHICS);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::cardzones::layers_sent_ecl();
                         Ok(())
                     })?;
@@ -10413,16 +10646,19 @@ impl Host {
         let Some(clock) = self.card_clock() else {
             return;
         };
+        #[cfg(feature = "perf-instrumentation")]
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
+            if let Some(since) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(state.worked_then), Ordering::Relaxed);
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             clock_both(&mut state);
         }
         drop(state);
@@ -10704,12 +10940,15 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })?;
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
                     // All copies first, then one barrier, then all passes.
@@ -10753,7 +10992,9 @@ impl Host {
                         } else {
                             ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
@@ -10761,6 +11002,7 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -10794,10 +11036,12 @@ impl Host {
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })?;
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -10886,6 +11130,7 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.Dispatch(r.span.pieces, 1, 1);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -10921,8 +11166,10 @@ impl Host {
                 }
             };
             if let Some(tail) = tail {
+                #[cfg(feature = "perf-instrumentation")]
                 tail.mark("layer: compare of card copies");
                 record_compare(tail.list(), tail.list7(), &mut plan);
+                #[cfg(feature = "perf-instrumentation")]
                 tail.finish_mark();
             } else {
                 let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
@@ -10936,9 +11183,11 @@ impl Host {
                     (|| -> windows::core::Result<ID3D12CommandList> {
                         allocator.Reset()?;
                         list.Reset(allocator, None)?;
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::cardzones::layer(list, false, "layer: compare of card copies");
                         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
                         record_compare(list, list7, &mut plan);
+                        #[cfg(feature = "perf-instrumentation")]
                         crate::cardzones::layer_close(list);
                         list.Close()?;
                         list.cast()
@@ -11149,6 +11398,7 @@ impl Host {
                             total += (hi - lo) as u64;
                         }
                     }
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
@@ -11167,6 +11417,7 @@ impl Host {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
             return;
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if inflight_fetch() {
             INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
         }
@@ -11185,6 +11436,7 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -11244,9 +11496,13 @@ impl Host {
         {
             inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let us = waiting.elapsed().as_micros() as u64;
+        #[cfg(feature = "perf-instrumentation")]
         crate::hitch::note_relay_fallback(waiting.elapsed().as_nanos() as u64);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
@@ -11358,6 +11614,7 @@ impl Host {
                                 return false;
                             }
                             if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
+                                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                                 INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
                                 return false;
                             }
@@ -11404,22 +11661,31 @@ impl Host {
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
         let mut title = Vec::new();
-        let (mut written, mut bytes) = (0, 0u64);
+        let mut written = 0;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        let mut bytes = 0u64;
         for (shadow, lo, hi, at, after) in &pieces {
             // SAFETY: inside the mapping of the slots (checked above); the
             // copy into it ran in the plan's flight, which the card has run.
             let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
             written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
-            bytes += (hi - lo) as u64;
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                bytes += (hi - lo) as u64;
+            }
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         for plan in plans {
             for r in &plan.ranges {
                 crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        {
+            INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+            INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        }
         // The next merge is of a later plan, or a fetch the old way sent now.
         if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
             crate::shadow::relay_fetched(last);
@@ -11491,8 +11757,11 @@ impl Host {
                     release(flight);
                 }
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
-                RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
-                RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                }
             }
         }
         // In the order given: what tells the title the card is done.
@@ -11500,14 +11769,19 @@ impl Host {
         let mut landed = Vec::new();
         for item in items {
             match item {
-                Late::Run(mut flight) => {
+                Late::Run(flight) => {
                     last = flight.number;
-                    for (run, &i) in flight.order.iter().enumerate() {
-                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                    #[cfg(feature = "perf-instrumentation")]
+                    let mut flight = flight;
+                    for (_run, &i) in flight.order.iter().enumerate() {
+                        #[cfg(feature = "perf-instrumentation")]
+                        crate::cardzones::layers_landed(&mut flight.layers, _run, &flight.sent_at);
                         read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        #[cfg(feature = "perf-instrumentation")]
+                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), &flight.sent_at);
                     }
-                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    #[cfg(feature = "perf-instrumentation")]
+                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, &flight.sent_at);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -11519,6 +11793,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             presents_landed(last);
         }
         self.log_messages();
@@ -11536,10 +11811,16 @@ impl Host {
                 ..
             } = &mut *line;
             if !landed.is_empty() {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let at = std::time::Instant::now();
+                #[cfg(not(any(feature = "perf-instrumentation", feature = "diagnostics")))]
+                let at = ();
                 kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
-                let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
-                LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
+                    LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
+                }
             }
             in_hand.clear();
             // What is still in the air, from the flights that are.
@@ -11584,6 +11865,7 @@ impl Host {
         if last > 0 {
             bury(last);
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -11627,6 +11909,7 @@ impl Host {
                     total += (hi - lo) as u64;
                 }
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
@@ -11639,6 +11922,7 @@ impl Host {
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
@@ -11655,9 +11939,12 @@ impl Host {
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     stood(waiting);
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     working(was_working);
                     Ok(())
                 })()
@@ -11665,6 +11952,7 @@ impl Host {
             if let Err(e) = ran {
                 fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             {
                 use crate::shadow::CARD_STATS;
                 CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
@@ -11721,9 +12009,11 @@ impl Host {
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         if let Some(clock) = self.card_clock() {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let before = state.sent[queue];
@@ -11736,11 +12026,13 @@ impl Host {
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         self.queue_clock_pair(queue).map(|(card, _, hz)| (card, hz))
     }
 
     /// Calibrated `(gpu_ticks, cpu_qpc, gpu_hz)` pair for host queue `queue`.
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn queue_clock_pair(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
@@ -11859,9 +12151,11 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sent_ecl();
         }
         #[cfg(feature = "diagnostics")]
@@ -11895,9 +12189,11 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sent_ecl();
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
@@ -12187,6 +12483,7 @@ impl Host {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
 
@@ -12218,6 +12515,7 @@ impl Host {
             return submitted;
         }
         // The profiler's zones of what is done here around the submission.
+        #[cfg(feature = "perf-instrumentation")]
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
@@ -12264,14 +12562,18 @@ impl Host {
                 closed: sent.closed,
                 backs: sent.backs,
                 touch: sent.touch,
+                #[cfg(feature = "perf-instrumentation")]
                 layers: sent.layers,
+                #[cfg(feature = "perf-instrumentation")]
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
@@ -12309,15 +12611,19 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        #[cfg(feature = "perf-instrumentation")]
+        let _origin = crate::cardzones::enter_non_title(crate::hitch::SendOrigin::Present);
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
+        #[cfg(feature = "perf-instrumentation")]
         if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
             EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
         }
@@ -12339,9 +12645,12 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        #[cfg(feature = "perf-instrumentation")]
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
+        #[cfg(feature = "perf-instrumentation")]
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         working(was_working);
         {
             let mut line = line();
@@ -12357,10 +12666,13 @@ impl Host {
                 closed: Vec::new(),
                 backs: Vec::new(),
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
+                #[cfg(feature = "perf-instrumentation")]
                 layers,
+                #[cfg(feature = "perf-instrumentation")]
                 sent_at,
             }));
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
@@ -12376,15 +12688,19 @@ impl Host {
         let Some(pq) = self.present_queue.as_ref() else {
             return self.execute_own(list, textures);
         };
+        #[cfg(feature = "perf-instrumentation")]
+        let _origin = crate::cardzones::enter_non_title(crate::hitch::SendOrigin::Present);
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
+        #[cfg(feature = "perf-instrumentation")]
         if COPIES_UNSIGNALLED.load(Ordering::Relaxed) || EARLY_PENDING_COUNT.load(Ordering::Acquire) != 0 {
             EARLY_PRESENT_ATTACH.fetch_add(1, Ordering::Relaxed);
         }
@@ -12402,9 +12718,13 @@ impl Host {
             let gq = &self.queues[crate::queues::GRAPHICS];
             let ready_val = self.present_ready_sent.fetch_add(1, Ordering::Relaxed) + 1;
             let done_val = self.present_sent.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(feature = "perf-instrumentation")]
             let timed_pq = crate::cardzones::times();
+            #[cfg(feature = "perf-instrumentation")]
             let pq_qpc0 = if timed_pq { crate::hitch::qpc_now() } else { 0 };
+            #[cfg(feature = "perf-instrumentation")]
             let ready_done_before = if timed_pq { unsafe { self.present_ready_fence.GetCompletedValue() } } else { 0 };
+            #[cfg(feature = "perf-instrumentation")]
             let done_completed_before = if timed_pq { unsafe { self.present_fence.GetCompletedValue() } } else { 0 };
             // SAFETY: live queues, fences, and closed command list; ordering guarantees
             // `copy` runs strictly after prior graphics work and `GRAPHICS` waits for
@@ -12412,16 +12732,20 @@ impl Host {
             unsafe {
                 gq.Signal(&self.present_ready_fence, ready_val)?;
                 pq.Wait(&self.present_ready_fence, ready_val)?;
+                #[cfg(feature = "perf-instrumentation")]
                 let pq_ecl0 = if timed_pq { crate::hitch::qpc_now() } else { 0 };
                 pq.ExecuteCommandLists(&[list.list.cast().ok()]);
+                #[cfg(feature = "perf-instrumentation")]
                 let pq_ecl_qpc = if timed_pq { crate::hitch::qpc_now().saturating_sub(pq_ecl0) } else { 0 };
                 pq.Signal(&self.present_fence, done_val)?;
                 gq.Wait(&self.present_fence, done_val)?;
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_PRESENT);
                 let next = submitted[crate::queues::GRAPHICS] + 1;
                 gq.Signal(&self.fences[crate::queues::GRAPHICS], next)?;
                 submitted[crate::queues::GRAPHICS] = next;
                 self.signalled[crate::queues::GRAPHICS].store(next, Ordering::Release);
+                #[cfg(feature = "perf-instrumentation")]
                 if timed_pq {
                     crate::hitch::push_pq(crate::hitch::PqHandoff {
                         qpc_start: pq_qpc0,
@@ -12442,9 +12766,12 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("present queue copy could not be sent ({e})")),
         };
+        #[cfg(feature = "perf-instrumentation")]
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
+        #[cfg(feature = "perf-instrumentation")]
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         working(was_working);
         {
             let mut line = line();
@@ -12460,10 +12787,13 @@ impl Host {
                 closed: Vec::new(),
                 backs: Vec::new(),
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
+                #[cfg(feature = "perf-instrumentation")]
                 layers,
+                #[cfg(feature = "perf-instrumentation")]
                 sent_at,
             }));
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
@@ -12592,6 +12922,7 @@ impl Host {
         after: [u64; 2],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        #[cfg(feature = "perf-instrumentation")]
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -12599,11 +12930,14 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
+        #[cfg(feature = "perf-instrumentation")]
         let _zones = crate::submitzones::submission();
         let pre_locked = submitted.is_some();
         if !pre_locked {
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Sweep);
             self.sweep(late);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Lock);
         }
         let active = enter_submit_guard();
@@ -12618,7 +12952,9 @@ impl Host {
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -12629,10 +12965,12 @@ impl Host {
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
+            #[cfg(feature = "perf-instrumentation")]
             sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
@@ -12647,23 +12985,33 @@ impl Host {
             }
         }
         if pre_locked {
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Sweep);
             self.sweep(late);
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        #[cfg(feature = "perf-instrumentation")]
         let timed_begin = crate::cardzones::times();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        #[cfg(feature = "perf-instrumentation")]
         let b0 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::descriptor::make_waiting();
+        #[cfg(feature = "perf-instrumentation")]
         if let Some((q, t)) = b0 { record_begin_sub(0, q, t); }
         // The title's freed view slots whose lists have finished go back to its pool.
+        #[cfg(feature = "perf-instrumentation")]
         let b1 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::slotfree::send();
+        #[cfg(feature = "perf-instrumentation")]
         if let Some((q, t)) = b1 { record_begin_sub(1, q, t); }
+        #[cfg(feature = "perf-instrumentation")]
         let b2 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         let this_submission = active.advance_started();
+        #[cfg(feature = "perf-instrumentation")]
+        let lifecycle = if late && queue == crate::queues::GRAPHICS { crate::cardzones::lifecycle::active() } else { None };
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -12691,6 +13039,7 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        #[cfg(feature = "perf-instrumentation")]
         if let Some((q, t)) = b2 { record_begin_sub(2, q, t); }
         // Coalesce pre-submission GRAPHICS command lists (object_send, texevents,
         // mips_send, readback copies, card_before) into send_groups (or one
@@ -12700,12 +13049,16 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): recorded ahead of every list
         // of this submission and coalesced into `pre_lists`.
+        #[cfg(feature = "perf-instrumentation")]
         let b3 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         self.object_send(this_submission, Some(&mut pre_lists));
+        #[cfg(feature = "perf-instrumentation")]
         if let Some((q, t)) = b3 { record_begin_sub(3, q, t); }
         // The ranges shaders write are counted for it (with the relay).
+        #[cfg(feature = "perf-instrumentation")]
         let b4 = timed_begin.then(|| (crate::hitch::qpc_now(), std::time::Instant::now()));
         crate::shadow::preparing(this_submission);
+        #[cfg(feature = "perf-instrumentation")]
         if let Some((q, t)) = b4 { record_begin_sub(4, q, t); }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -12728,6 +13081,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -12786,6 +13140,7 @@ impl Host {
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                    #[cfg(feature = "perf-instrumentation")]
                     sendprep::blocked();
                     let settling = std::time::Instant::now();
                     {
@@ -12802,6 +13157,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
+                    #[cfg(feature = "perf-instrumentation")]
                     sendprep::blocked();
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
@@ -12819,6 +13175,7 @@ impl Host {
         let mut tail: Option<SubmissionTail<'_>> = None;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
@@ -12833,6 +13190,7 @@ impl Host {
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
+                        #[cfg(feature = "perf-instrumentation")]
                         sendprep::blocked();
                         let waiting = std::time::Instant::now();
                         {
@@ -12847,7 +13205,9 @@ impl Host {
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
+            #[cfg(feature = "perf-instrumentation")]
             sendprep::prepared();
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -12861,6 +13221,7 @@ impl Host {
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
             }
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
@@ -12882,6 +13243,7 @@ impl Host {
                 list.finish_pending_close();
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
@@ -12900,6 +13262,12 @@ impl Host {
                     list.finish_pending_close();
                 }
                 lists.push(list.list.cast().ok());
+                // Only actual title list entries, after skip decisions. Inserting
+                // preludes moves offsets but preserves the fence group number.
+                #[cfg(feature = "perf-instrumentation")]
+                if let Some(ring) = lifecycle && lists.last().is_some_and(Option::is_some) {
+                    ring.push([7, this_submission, list.id(), ends.len() as u64, 0, 0, 0, 0]);
+                }
                 list.card_budget_submitted();
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -12919,11 +13287,13 @@ impl Host {
         if !own {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -12943,6 +13313,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
+            #[cfg(feature = "perf-instrumentation")]
             sendprep::blocked();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
@@ -12951,12 +13322,14 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
         if crate::perf_flags::opt_copy_batch() {
             // Drain open buffer-object uses first so their `owned_sends` join the
             // COPY batch before `larp-copy-encode` encodes concurrently with `texture_send`.
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::OpenUses);
             let mut sent_objects = std::collections::HashSet::new();
             for l in runs.iter() {
@@ -12967,6 +13340,7 @@ impl Host {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
                         continue;
                     }
+                    #[cfg(feature = "diagnostics")]
                     crate::bufobj::lock_event(object);
                     if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
@@ -12979,17 +13353,22 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::bufobj::check::sweep();
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             let pending_copy = self.begin_async_copy_encode(this_submission);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::TextureSend);
             self.texture_send(this_submission, &mut pre_lists);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.finish_async_copy_encode(this_submission, pending_copy, &mut pre_lists);
         } else {
             // Textures of the title's events (`crate::texevents`): their copies
             // ahead of this submission's lists, then the slots the events wrote.
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::TextureSend);
             self.texture_send(this_submission, &mut pre_lists);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::OpenUses);
             let mut sent_objects = std::collections::HashSet::new();
             for l in runs.iter() {
@@ -13000,6 +13379,7 @@ impl Host {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
                         continue;
                     }
+                    #[cfg(feature = "diagnostics")]
                     crate::bufobj::lock_event(object);
                     if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
@@ -13012,6 +13392,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::bufobj::check::sweep();
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, &mut pre_lists);
@@ -13027,12 +13408,15 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::SparseSend);
         crate::sparse::send(self);
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists.
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::PoolHeapSend);
         crate::poolheap::send(self);
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, &mut pre_lists, tail.as_ref());
@@ -13054,9 +13438,11 @@ impl Host {
         } else {
             if !pre_lists.is_empty() {
                 crate::submitzones::host(|| {
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layers_sent_now(self, crate::queues::GRAPHICS);
                     // SAFETY: closed host lists and our graphics queue.
                     unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&pre_lists) };
+                    #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layers_sent_ecl();
                 });
                 self.card_sent(crate::queues::GRAPHICS);
@@ -13107,6 +13493,7 @@ impl Host {
             None
         };
         if late {
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -13144,6 +13531,7 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -13197,10 +13585,15 @@ impl Host {
                 backs,
                 writes,
                 touch,
+                #[cfg(feature = "perf-instrumentation")]
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
+                #[cfg(feature = "perf-instrumentation")]
                 sent_at: crate::cardzones::sent_at(),
             };
+            #[cfg(feature = "perf-instrumentation")]
+            crate::cardzones::lifecycle::delivered(&sent.sent_at, this_submission);
             sendprep::sent(&sent, runs.len());
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             working(was_working);
             return Some((submitted, sent));
         }
@@ -13217,6 +13610,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        #[cfg(feature = "perf-instrumentation")]
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -13224,6 +13618,7 @@ impl Host {
         self.behind_copies(crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -13233,8 +13628,10 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         working(false);
                         #[cfg(feature = "diagnostics")]
+                        #[cfg(feature = "perf-instrumentation")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         // A submission the card has not finished in 5 s is
                         // named with what it holds, then waited for as
@@ -13260,10 +13657,13 @@ impl Host {
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
+                            #[cfg(feature = "perf-instrumentation")]
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             WaitForSingleObject(self.event, INFINITE);
                         }
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         stood(started);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -13305,9 +13705,10 @@ impl Host {
                     tracing::debug!("  slow list command, {ms:.1} ms: {op}");
                 }
             }
-            let _ = (i, started);
+            let _ = i;
         }
         let _ = &firsts;
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -13399,6 +13800,7 @@ impl Host {
         // submission is done.
         drop(submitted);
         bury(this_submission);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         working(was_working);
         None
     }
@@ -13779,6 +14181,7 @@ impl HostList {
     }
 
     fn close_native(&self) {
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -13881,6 +14284,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
+        #[cfg(feature = "perf-instrumentation")]
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14182,6 +14586,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
@@ -14263,6 +14668,7 @@ impl HostList {
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer(list, false, "layer: preludes");
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
@@ -14303,6 +14709,7 @@ impl HostList {
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
                     .collect();
                 list.ResourceBarrier(&read);
+                #[cfg(feature = "perf-instrumentation")]
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -16609,17 +17016,21 @@ mod replay_sync_elision_tests {
 /// every second (`Second`) or every five (`Lines`, diagnostics builds).
 /// Each is read at every present and the difference plotted; a counter
 /// taken by a line counts from 0 again.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 struct Plots {
     at: Option<std::time::Instant>,
     last: [u64; PLOTTED],
 }
 
 /// [`Plots::read`]'s figures, and those of them the one-second lines take.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const PLOTTED: usize = 17;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const TAKEN_EACH_SECOND: [usize; 7] = [2, 4, 5, 6, 7, 8, 9];
 #[cfg(feature = "diagnostics")]
 const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 impl Plots {
     fn new() -> Plots {
         Plots { at: None, last: Plots::read() }
@@ -16763,6 +17174,7 @@ struct Meter {
     intervals: Vec<u32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     plots: Plots,
 }
 
@@ -16779,6 +17191,7 @@ impl Meter {
             presented: None,
             intervals: Vec::new(),
             caption: None,
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             plots: Plots::new(),
         }
     }
@@ -16833,8 +17246,10 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         self.plots.frame();
         crate::overlay::perf::frame();
+        #[cfg(feature = "perf-instrumentation")]
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -16858,6 +17273,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -16892,16 +17308,19 @@ impl Meter {
                 c(0),
                 c(1) >> 20
             );
-            let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-            tracing::debug!(
-                "  read by the CPU from copies mapped in the card's memory (write-combined, over the bus; each megabyte \
-                 costs some tens of milliseconds), MB per frame: snapshots of declared ranges {:.3}, the compare after \
-                 the card {:.3}, the landing's merges {:.3}, diagnostics {:.3}",
-                r[0],
-                r[1],
-                r[3],
-                r[4],
-            );
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            {
+                let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+                tracing::debug!(
+                    "  read by the CPU from copies mapped in the card's memory (write-combined, over the bus; each megabyte \
+                     costs some tens of milliseconds), MB per frame: snapshots of declared ranges {:.3}, the compare after \
+                     the card {:.3}, the landing's merges {:.3}, diagnostics {:.3}",
+                    r[0],
+                    r[1],
+                    r[3],
+                    r[4],
+                );
+            }
         }
         {
             let r = crate::shadow::RACE.each_ref().map(|r| r.swap(0, Ordering::Relaxed));
@@ -16920,6 +17339,7 @@ impl Meter {
                 r[7],
             );
         }
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
@@ -16950,10 +17370,15 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         crate::heapfeed::line(frames);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         copy_line(frames);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         presents_ahead_line();
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         crate::shadow::back_line(frames);
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -16993,9 +17418,12 @@ impl Meter {
             crate::tableslots::line(frames);
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
@@ -17015,6 +17443,7 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitahead::line(line_frames);
             self.intervals_line();
             #[cfg(feature = "diagnostics")]
@@ -17049,6 +17478,12 @@ impl Meter {
                     merge[3],
                 );
             }
+            #[cfg(not(any(feature = "perf-instrumentation", feature = "diagnostics")))]
+            tracing::debug!(
+                "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB",
+                card[7], card[8] >> 20, card[9] >> 20,
+            );
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::debug!(
@@ -17069,6 +17504,7 @@ impl Meter {
             }
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             {
                 let why = [0, 1, 2, 3, 4].map(|i| {
                     crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
@@ -17103,6 +17539,7 @@ impl Meter {
                     freed[1],
                 );
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
@@ -17138,9 +17575,13 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
-            crate::cardzones::report();
+            #[cfg(feature = "perf-instrumentation")]
+            crate::cardzones::report(draws.round() as u64);
+            #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::report(line_frames);
+            #[cfg(feature = "perf-instrumentation")]
             crate::pipeline::tier1::report(line_frames);
+            #[cfg(feature = "perf-instrumentation")]
             crate::draw::report_heap_buffers_phases(line_frames);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -17258,6 +17699,19 @@ mod meter_tests {
     use tracing::span::{Attributes, Id, Record};
 
     use super::*;
+
+    #[test]
+    fn profiling_layout_33e() {
+        use std::mem::{align_of, size_of};
+        assert_eq!(std::mem::needs_drop::<ClockState>(), cfg!(any(feature = "perf-instrumentation", feature = "diagnostics")));
+        eprintln!("layout ClockState={}/{} Staging={}/{} Want={}/{}",
+            size_of::<ClockState>(), align_of::<ClockState>(),
+            size_of::<crate::staging::Staging>(), align_of::<crate::staging::Staging>(),
+            size_of::<crate::staging::Want>(), align_of::<crate::staging::Want>());
+        eprintln!("layout HostList={}/{} Sent={}/{} Flight={}/{} CopyEncodeResult={}/{}",
+            size_of::<HostList>(), align_of::<HostList>(), size_of::<Sent>(), align_of::<Sent>(),
+            size_of::<Flight>(), align_of::<Flight>(), size_of::<CopyEncodeResult>(), align_of::<CopyEncodeResult>());
+    }
 
     /// A line logged: its level and its text.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17452,6 +17906,7 @@ mod meter_tests {
                     while !stop.load(Ordering::Relaxed) {
                         crate::allocators::skipped();
                         crate::made::at("neighbour", 0);
+                        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                         CARD_PASSES[0].fetch_add(1, Ordering::Relaxed);
                         CARD_CLOCK_US[0].fetch_add(1, Ordering::Relaxed);
                         started.store(true, Ordering::Relaxed);
@@ -17631,7 +18086,10 @@ mod meter_tests {
             // The second was logged at debug level, with the card's times.
             let lines = texts(&lines.lock().unwrap());
             line(&lines, "indirect mesh dispatches: ");
+            #[cfg(feature = "perf-instrumentation")]
             line(&lines, "the card's time by what ran (LARP_CARD_TIMES), ");
+            #[cfg(not(feature = "perf-instrumentation"))]
+            assert!(!lines.iter().any(|l| l.contains("LARP_CARD_TIMES")));
             assert!(budget.starts_with("; the card's budget: "), "{budget}");
             assert!(
                 HOST.get().is_none(),
@@ -17810,15 +18268,18 @@ mod meter_tests {
             for (i, n) in [40, 80, 120, 160].into_iter().enumerate() {
                 crate::shadow::MERGE_SETTLES[i].fetch_add(n, Ordering::Relaxed);
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             for (i, n) in [400, 800, 1200, 1600, 2000].into_iter().enumerate() {
                 crate::draw::HEAP_PASS_WHY[i].fetch_add(n, Ordering::Relaxed);
             }
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             for (i, n) in [400, 800].into_iter().enumerate() {
                 crate::descriptor::host::FREED_SLOTS[i].fetch_add(n, Ordering::Relaxed);
             }
             second(&mut meter, hwnd, 30, Duration::ZERO);
             lines.lock().unwrap().clear();
             // Taken every second: 20 passes over the 10 frames of the last.
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             CARD_PASSES[0].fetch_add(20, Ordering::Relaxed);
             second(&mut meter, hwnd, 10, Duration::from_secs(5));
             let first = texts(&std::mem::take(&mut *lines.lock().unwrap()));
@@ -17837,18 +18298,22 @@ mod meter_tests {
                     "small title buffers' copies",
                     "copies in the card's memory 4.00",
                 ),
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 (
                     "buffer views picked by index, looked at",
                     ": 10 written, 20 whose",
                 ),
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 (
                     "buffer views picked by index, looked at",
                     "30 whose memory's host copies changed, 40 in a pass",
                 ),
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 (
                     "buffer views picked by index, looked at",
                     "the title freed per frame: 10, 20 of them",
                 ),
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 (
                     "our passes over copies in the card's memory per frame:",
                     " 2 hash passes",
@@ -19174,10 +19639,14 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                }
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
@@ -19195,6 +19664,7 @@ impl Host {
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
@@ -19253,9 +19723,10 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            let _flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
@@ -19277,7 +19748,7 @@ impl Host {
                 }
             };
             #[cfg(feature = "diagnostics")]
-            crate::passrec::rows_sent(rows, flown);
+            crate::passrec::rows_sent(rows, _flown);
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
@@ -19292,6 +19763,7 @@ impl Host {
                 drop(presenter);
                 send_to_present_thread(move || {
                     let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                     let called = std::time::Instant::now();
                     // SAFETY: DXGI 1.2+ FLIP_DISCARD Present is free-threaded;
                     // `wait_present_thread()` serializes it before the next
@@ -19299,14 +19771,16 @@ impl Host {
                     let hr = swap_chain.0.Present(0, flags);
                     presented(hr);
                     crate::reflex::present_end(reflex_frame);
-                    if flown != 0 {
-                        present_ahead(flown, air, called.elapsed());
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                    if _flown != 0 {
+                        present_ahead(_flown, air, called.elapsed());
                     }
                 });
                 return Some(false);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
@@ -19316,8 +19790,9 @@ impl Host {
                     crate::slfg::after_present();
                 }
                 crate::reflex::present_end(reflex_frame);
-                if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                if _flown != 0 {
+                    present_ahead(_flown, air, called.elapsed());
                 }
             }
             p.meter.frame(p.hwnd);
@@ -21612,6 +22087,7 @@ pub(crate) mod pix_test_support {
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
+            #[cfg(feature = "perf-instrumentation")]
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),

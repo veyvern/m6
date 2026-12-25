@@ -1886,19 +1886,26 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     }
     // A view of bytes of the fed heap: the record carries where they lie,
     // and no view of them is made here.
-    let way = if *unordered {
-        Way::Unordered
+    if *unordered {
+        #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+        ways::add(Way::Unordered);
     } else {
         match super::host::fed_bytes(resource, desc) {
             Ok((at, len)) => {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 ways::add(Way::Bytes);
                 return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
             }
-            Err(super::host::NotFed::Typed) => Way::Typed,
-            Err(super::host::NotFed::Outside) => Way::Outside,
+            Err(_reason) => {
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                ways::add(match _reason {
+                    super::host::NotFed::Typed => Way::Typed,
+                    super::host::NotFed::Outside => Way::Outside,
+                });
+            }
         }
-    };
-    ways::add(way);
+    }
+
     let Some(heap) = heap() else { return [0; 5] };
     with_mine(|m| {
         m.begin();
@@ -2262,6 +2269,7 @@ pub(crate) fn sweep() {
 
 /// What [`carry`] made of a placed buffer view named whole in its record,
 /// at the title's call: bytes of the fed heap, or why not.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 #[derive(Clone, Copy)]
 pub(crate) enum Way {
     /// Bytes of the fed heap: the record carries their place and no view
@@ -2280,6 +2288,7 @@ pub(crate) enum Way {
 /// threads still hold), and only where a report is printed (a diagnostics
 /// build, or with the card's time, `crate::cardzones::times`), as
 /// `crate::tablefill` counts.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 pub(crate) mod ways {
     use std::cell::Cell;
     use std::sync::Mutex;
@@ -2303,7 +2312,8 @@ pub(crate) mod ways {
     pub(crate) const TOGETHER: u32 = 256;
 
     pub(crate) fn add(way: Way) {
-        if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        #[cfg(not(feature = "diagnostics"))]
+        if !crate::cardzones::times() {
             return;
         }
         LOCAL.with(|l| {
@@ -2355,6 +2365,7 @@ pub(crate) mod ways {
 
     /// Behind the report of the card's time (`LARP_CARD_TIMES`): the
     /// counts since the last report, `frames` being the frames of that time.
+    #[cfg(feature = "perf-instrumentation")]
     pub(crate) fn report(frames: f64) {
         static SEEN: Mutex<[u64; N]> = Mutex::new([0; N]);
         tracing::info!(

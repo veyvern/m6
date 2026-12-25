@@ -17,16 +17,20 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
-use crate::{HleModule, hle_export, runtime};
+use crate::{HleModule, hle_export};
+#[cfg(feature = "perf-instrumentation")]
+use crate::runtime;
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
+#[cfg(feature = "perf-instrumentation")]
 #[unsafe(naked)]
 extern "system" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
 }
 
 /// `Sleep(ms)` called from `caller`.
+#[cfg(feature = "perf-instrumentation")]
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
@@ -37,6 +41,12 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
     });
+}
+
+#[cfg(not(feature = "perf-instrumentation"))]
+extern "system" fn Sleep(ms: u32) {
+    // SAFETY: forward the title's original wait unchanged.
+    unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows

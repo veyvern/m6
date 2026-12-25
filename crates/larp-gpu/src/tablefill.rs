@@ -31,7 +31,9 @@ use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{self, Relaxed},
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+use std::sync::Mutex;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,18 +79,20 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             add(N::OddLayouts, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
                     layout = format_args!("{layout:#x}"),
                     "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
+                     (said once)"
                 )
             });
         }
@@ -331,6 +335,7 @@ pub(crate) fn written(dst: u64, len: u64) {
 }
 
 /// What is counted of tables' lists, since the start.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum N {
@@ -403,22 +408,27 @@ pub(crate) enum N {
     OddLayouts,
 }
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const COUNTS: usize = N::OddLayouts as usize + 1;
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// A thread's counts not yet in [`TOTAL`], and how many were added since
 /// they last went there.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 struct Local {
     counts: [Cell<u64>; COUNTS],
     adds: Cell<u32>,
 }
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 thread_local! {
     static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
 }
 
 /// A thread's counts go to the total after this many additions.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 const TOGETHER: u32 = 256;
 
 /// Counts `by` of `n`. The recording threads count at every bind of every
@@ -427,18 +437,21 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 #[inline(always)]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    #[cfg(not(feature = "diagnostics"))]
+    if !crate::cardzones::times() {
         return;
     }
     add_slow(n, by);
 }
 
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 #[cold]
 #[inline(never)]
 fn add_slow(n: N, by: u64) {
@@ -461,6 +474,7 @@ fn add_slow(n: N, by: u64) {
 }
 
 /// The counts since the last call with `seen`, per frame.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     std::array::from_fn(|i| {
@@ -472,6 +486,7 @@ fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
 }
 
 /// The counts as a report's text.
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn text(v: &[f64; COUNTS]) -> String {
     let at = |n: N| v[n as usize];
     format!(
@@ -516,6 +531,7 @@ fn text(v: &[f64; COUNTS]) -> String {
 }
 
 /// The check's counts, for [`text`].
+#[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
 fn carry_check_text(_v: &[f64; COUNTS]) -> String {
     #[cfg(feature = "diagnostics")]
     return format!(
@@ -538,6 +554,7 @@ pub(crate) fn line(frames: f64) {
 
 /// Behind the report of the card's time (`LARP_CARD_TIMES`): the counts
 /// since the last report, `frames` being the frames of that time.
+#[cfg(feature = "perf-instrumentation")]
 pub(crate) fn report(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
     tracing::info!(

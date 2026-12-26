@@ -1930,8 +1930,13 @@ struct Picks<T = crate::shadow::Shadow> {
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// Slots whose record names each table entry (`entry -> Members`).
     by_entry: crate::host::FastMap<u32, Members>,
-    /// The slots of each watched range (`watch -> Members`).
-    by_watch: crate::host::FastMap<(u64, u64), Members>,
+    /// The slots of each watched range (`watch -> Members`), ordered by
+    /// `(start, end)` so `heap_buffers` queries only `[change.start - max_watch_len, change.end)`.
+    by_watch: std::collections::BTreeMap<(u64, u64), Members>,
+    /// Multiplicity of each distinct watched span length in `by_watch`, keeping
+    /// `max_watch_len` exact as ranges are added and removed.
+    watch_lens: std::collections::BTreeMap<u64, u32>,
+    max_watch_len: u64,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1957,6 +1962,8 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            watch_lens: Default::default(),
+            max_watch_len: 0,
             spans: Default::default(),
             views: 0,
             published: None,
@@ -2051,6 +2058,75 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    fn watch_insert(&mut self, watch: (u64, u64), slot: u32) {
+        if let Some(m) = self.by_watch.get_mut(&watch) {
+            m.insert(slot);
+        } else {
+            self.by_watch.insert(watch, Members::One(slot));
+            let len = watch.1.saturating_sub(watch.0);
+            *self.watch_lens.entry(len).or_default() += 1;
+            if len > self.max_watch_len {
+                self.max_watch_len = len;
+            }
+        }
+    }
+
+    fn watch_remove(&mut self, watch: &(u64, u64), slot: u32) {
+        if let Some(m) = self.by_watch.get_mut(watch)
+            && m.remove(slot)
+        {
+            self.by_watch.remove(watch);
+            let len = watch.1.saturating_sub(watch.0);
+            if let Some(cnt) = self.watch_lens.get_mut(&len) {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    self.watch_lens.remove(&len);
+                    if len == self.max_watch_len {
+                        self.max_watch_len = self.watch_lens.keys().next_back().copied().unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Appends every slot whose watched range meets any range in `changes`
+    /// (assumed sorted and disjoint from [`joined`]), scanning only keys in
+    /// merged `[change.start.saturating_sub(max_watch_len), change.end)` windows.
+    fn collect_watched_slots(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        if self.by_watch.is_empty() || changes.is_empty() {
+            return;
+        }
+        let max_len = self.max_watch_len;
+        let mut cur: Option<(u64, u64)> = None;
+        for &(cs, ce) in changes {
+            if cs >= ce {
+                continue;
+            }
+            let lo = cs.saturating_sub(max_len);
+            match cur {
+                Some((qlo, qhi)) if lo <= qhi => {
+                    cur = Some((qlo, qhi.max(ce)));
+                }
+                Some((qlo, qhi)) => {
+                    for (&watch, at) in self.by_watch.range((qlo, 0)..(qhi, 0)) {
+                        if meets(changes, watch) {
+                            at.extend_into(slots);
+                        }
+                    }
+                    cur = Some((lo, ce));
+                }
+                None => cur = Some((lo, ce)),
+            }
+        }
+        if let Some((qlo, qhi)) = cur {
+            for (&watch, at) in self.by_watch.range((qlo, 0)..(qhi, 0)) {
+                if meets(changes, watch) {
+                    at.extend_into(slots);
+                }
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2091,7 +2167,7 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        members_remove(&mut self.by_watch, &was.watch, slot);
+        self.watch_remove(&was.watch, slot);
         Some(was)
     }
 
@@ -2125,7 +2201,7 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        members_insert(&mut self.by_watch, picked.watch, slot);
+        self.watch_insert(picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2154,10 +2230,9 @@ impl<T> Picks<T> {
                 members_insert(&mut self.by_entry, new_e, slot);
             }
         }
-        if was.watch != next.watch {
-            members_remove(&mut self.by_watch, &was.watch, slot);
-            members_insert(&mut self.by_watch, next.watch, slot);
-        }
+        let old_watch = was.watch;
+        let new_watch = next.watch;
+        let watch_changed = old_watch != new_watch;
         let copy_same = match (&was.copy, &next.copy) {
             (None, None) => true,
             (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
@@ -2274,6 +2349,10 @@ impl<T> Picks<T> {
             }
         }
         *was = next;
+        if watch_changed {
+            self.watch_remove(&old_watch, slot);
+            self.watch_insert(new_watch, slot);
+        }
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -2398,11 +2477,88 @@ mod joined_in_place_tests {
             assert_eq!(fast.views, ref_p.views, "views mismatch at step {step}");
             assert_eq!(fast.by_entry, ref_p.by_entry, "by_entry mismatch at step {step}");
             assert_eq!(fast.by_watch, ref_p.by_watch, "by_watch mismatch at step {step}");
+            assert_eq!(fast.max_watch_len, ref_p.max_watch_len, "max_watch_len mismatch at step {step}");
             let mut s1: Vec<(u32, u64, u64)> = fast.published_spans().iter().map(|(s, a, b)| (**s, *a, *b)).collect();
             let mut s2: Vec<(u32, u64, u64)> = ref_p.published_spans().iter().map(|(s, a, b)| (**s, *a, *b)).collect();
             s1.sort_unstable();
             s2.sort_unstable();
             assert_eq!(s1, s2, "spans mismatch at step {step}");
+        }
+    }
+
+    #[test]
+    fn picks_by_watch_range_query_matches_brute_force() {
+        use super::{Picked, Picks, meets};
+        let mut picks: Picks<u32> = Picks::default();
+        // Edge ranges: near 0, wide span, near u64::MAX, overlapping/adjacent.
+        let init = [
+            (0u32, (0u64, 64u64)),
+            (1, (64, 128)),
+            (2, (100, 1000)),
+            (3, (500, 501)),
+            (4, (0, 1 << 20)),
+            (5, (u64::MAX - 256, u64::MAX)),
+            (6, (u64::MAX - 16, u64::MAX)),
+        ];
+        for (slot, watch) in init {
+            picks.update(slot, Some(Picked { copy: None, watch, entry: None }));
+        }
+        let check = |p: &Picks<u32>, raw: Vec<(u64, u64)>| {
+            let ch = joined(raw);
+            let mut fast = Vec::new();
+            p.collect_watched_slots(&ch, &mut fast);
+            fast.sort_unstable();
+            fast.dedup();
+            let mut brute = Vec::new();
+            for (&w, at) in &p.by_watch {
+                if meets(&ch, w) {
+                    at.extend_into(&mut brute);
+                }
+            }
+            brute.sort_unstable();
+            brute.dedup();
+            assert_eq!(fast, brute, "mismatch for changes={ch:?} max_len={}", p.max_watch_len);
+        };
+        check(&picks, vec![(0, 1)]);
+        check(&picks, vec![(63, 65)]);
+        check(&picks, vec![(500, 501), (999, 1000)]);
+        check(&picks, vec![(u64::MAX - 1, u64::MAX)]);
+        check(&picks, vec![(0, 10), (u64::MAX - 10, u64::MAX)]);
+        // Remove the wide span and verify max_watch_len shrinks cleanly and stays exact.
+        picks.update(4, None);
+        assert_eq!(picks.max_watch_len, 900);
+        check(&picks, vec![(1000, 2000), (999, 1001)]);
+
+        // Randomized fuzz over mutations and multi-interval queries.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut p2: Picks<u32> = Picks::default();
+        for _ in 0..400 {
+            for _ in 0..8 {
+                let slot = (next_u64() % 128) as u32;
+                let next = if next_u64() % 5 == 0 {
+                    None
+                } else {
+                    let s = (next_u64() % 500) * 16;
+                    let len = (1 + (next_u64() % 64)) * 16;
+                    Some(Picked { copy: None, watch: (s, s + len), entry: None })
+                };
+                p2.update(slot, next);
+            }
+            let k = (next_u64() % 6) as usize;
+            let raw: Vec<(u64, u64)> = (0..k)
+                .map(|_| {
+                    let s = (next_u64() % 500) * 16;
+                    let len = (1 + (next_u64() % 32)) * 16;
+                    (s, s + len)
+                })
+                .collect();
+            check(&p2, raw);
         }
     }
 }
@@ -4592,11 +4748,7 @@ impl State {
                         watches_count = picks.by_watch.len() as u64;
                         changes_count = changes.len() as u64;
                     }
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            at.extend_into(&mut slots);
-                        }
-                    }
+                    picks.collect_watched_slots(&changes, &mut slots);
                     #[cfg(feature = "perf-instrumentation")]
                     if let Some(t0) = t_scan {
                         watch_scan_ns = t0.elapsed().as_nanos() as u64;
@@ -4660,6 +4812,7 @@ impl State {
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         #[cfg(feature = "perf-instrumentation")]
         let t_loop = profile_phases.then(std::time::Instant::now);
+        let mut buf_updates = Vec::<u32>::new();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4668,9 +4821,12 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror_heap_pass(index, handle));
-            let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
+            let (view, watched) = match handle.and_then(|handle| host.mirror_heap_pass(index, handle, &mut buf_updates)) {
+                Some((v, w)) => (Some(v), w),
+                None => (None, None),
+            };
+            let now = match (&view, watched, handle) {
+                (Some(_), watched, Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
                     if alive
                         && n % 64 == 63
@@ -4686,9 +4842,9 @@ impl State {
                         tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
                         crate::host::log_removal_context();
                     }
-                    // The copy the slot shows (`buffer_copy`), not the one
-                    // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    // The copy the slot shows (`buffer_copy`), already resolved
+                    // inside `mirror_heap_pass` to avoid a second `shadow::found`.
+                    watched.map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -4744,6 +4900,7 @@ impl State {
             }
             picks.update(index, now);
         }
+        host.flush_buffer_updates(&buf_updates);
         #[cfg(feature = "perf-instrumentation")]
         let slot_loop_ns = t_loop.map_or(0, |t0| t0.elapsed().as_nanos() as u64);
         // Per host copy, the span its picked views cover ([`Picks`]' own).

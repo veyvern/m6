@@ -62,7 +62,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// geometry tiles live in dedicated 16 MiB heaps (`CardGeometryTiles`) so
 /// transient frame buffers empty and return VRAM sooner (Vodka `7132b81`).
 const HEAP: u64 = 128 << 20;
-const SMALL_CARD_HEAP: u64 = 32 << 20;
+const SMALL_CARD_HEAP: u64 = 16 << 20;
 const SMALL_HOST_HEAP: u64 = 64 << 20;
 const GEOMETRY_TILE_HEAP: u64 = 32 << 20;
 const GEOMETRY_TILE_HEAP_TIGHT: u64 = 16 << 20;
@@ -70,7 +70,7 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
-const SPARE_IDLE_MS: u64 = 5_000;
+const SPARE_IDLE_MS: u64 = 1_000;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -326,7 +326,9 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     crate::detile_gpu::trim_idle();
-    if !crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target()) {
+    let Some(f) = crate::cardmem::figures() else { return };
+    let over_target = f.used > f.target();
+    if !over_target && f.used + f.reserve() < f.target() {
         return;
     }
     let now = crate::host::now_ms();
@@ -337,7 +339,11 @@ pub(crate) fn trim_idle_card_spare() {
             if let Some(h) = pools[kind as usize]
                 .heaps
                 .iter_mut()
-                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .find(|h| {
+                    h.as_ref().is_some_and(|h| {
+                        (over_target && h.empty()) || spare_idle(h.empty_since, now)
+                    })
+                })
                 .and_then(Option::take)
             {
                 released.push(h);

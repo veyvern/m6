@@ -137,8 +137,9 @@ pub(crate) const TARGET_HASHES: [&str; 100] = [
 #[cfg(feature = "perf-instrumentation")]
 const NUM_TARGETS: usize = TARGET_HASHES.len();
 
-/// Hard cap on unique Tier-1 PSO creations per run.
-pub(crate) const MAX_TIER1_PSOS: u64 = 192;
+/// Hard cap on unique Tier-1 PSO creations per run (raised from 192 to 512 for
+/// Sprint 40B.3 general draw ISBE packing so draw pairs cannot starve Mode-B PSOs).
+pub(crate) const MAX_TIER1_PSOS: u64 = 512;
 
 static MADE_PSOS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-instrumentation")]
@@ -414,6 +415,161 @@ pub(crate) fn relocated_mesh_dxil(hash: &str, baseline_dxil: &[u8]) -> Option<Ar
     built
 }
 
+const ISBE_DISK_MAGIC: &[u8; 8] = b"ISBEV1\0\0";
+
+fn isbe_disk_path(ms_key: &[u8; 32], ps_key: &[u8; 32]) -> Option<PathBuf> {
+    let dir = cache_dir()?.join("isbe-dxil-v1");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut h = blake3::Hasher::new();
+    h.update(b"m6-tier1-isbe-dxil-v1\0");
+    h.update(ms_key);
+    h.update(ps_key);
+    Some(dir.join(format!("{}.bin", h.finalize().to_hex())))
+}
+
+fn encode_isbe_cache(pair: Option<&super::tier1_isbe::PackedIsbePair>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(ISBE_DISK_MAGIC);
+    match pair {
+        None => buf.push(0),
+        Some(p) => {
+            buf.push(1);
+            buf.extend_from_slice(&p.old_rows.to_le_bytes());
+            buf.extend_from_slice(&p.new_rows.to_le_bytes());
+            buf.extend_from_slice(&(p.packed_f16s as u32).to_le_bytes());
+            buf.extend_from_slice(&(p.packed_words as u32).to_le_bytes());
+            buf.extend_from_slice(&(p.ms_dxil.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&p.ms_dxil);
+            buf.extend_from_slice(&(p.ps_dxil.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&p.ps_dxil);
+        }
+    }
+    let mac = blake3::hash(&buf);
+    buf.extend_from_slice(mac.as_bytes());
+    buf
+}
+
+fn decode_isbe_cache(bytes: &[u8]) -> Option<Option<super::tier1_isbe::PackedIsbePair>> {
+    if bytes.len() < ISBE_DISK_MAGIC.len() + 1 + 32 {
+        return None;
+    }
+    let (payload, mac) = bytes.split_at(bytes.len() - 32);
+    if blake3::hash(payload).as_bytes() != mac || &payload[..8] != ISBE_DISK_MAGIC {
+        return None;
+    }
+    let mut cur = &payload[8..];
+    let status = *cur.first()?;
+    cur = &cur[1..];
+    match status {
+        0 if cur.is_empty() => Some(None),
+        1 => {
+            let take_u32 = |c: &mut &[u8]| -> Option<u32> {
+                if c.len() < 4 { return None; }
+                let v = u32::from_le_bytes(c[..4].try_into().ok()?);
+                *c = &c[4..];
+                Some(v)
+            };
+            let old_rows = take_u32(&mut cur)?;
+            let new_rows = take_u32(&mut cur)?;
+            let packed_f16s = take_u32(&mut cur)? as usize;
+            let packed_words = take_u32(&mut cur)? as usize;
+            let ms_len = take_u32(&mut cur)? as usize;
+            if cur.len() < ms_len { return None; }
+            let ms_dxil = cur[..ms_len].to_vec();
+            cur = &cur[ms_len..];
+            let ps_len = take_u32(&mut cur)? as usize;
+            if cur.len() != ps_len { return None; }
+            let ps_dxil = cur.to_vec();
+            Some(Some(super::tier1_isbe::PackedIsbePair {
+                ms_dxil,
+                ps_dxil,
+                old_rows,
+                new_rows,
+                packed_f16s,
+                packed_words,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites and `dxil.dll`-validates an eligible `(MS, PS)` pair with
+/// `2×f16 -> 1×u32` ISBE packing once per `(ms_blake3, ps_blake3)`, caching
+/// the validated result in RAM and `<pipeline_cache>/m6-tier1-v7/isbe-dxil-v1/`
+/// so warm launches skip re-validation completely.
+pub(crate) fn packed_isbe_pair(
+    ms_hash: &str,
+    ps_hash: &str,
+    ms_dxil: &[u8],
+    ps_dxil: &[u8],
+) -> Option<Arc<super::tier1_isbe::PackedIsbePair>> {
+    if !super::tier1_isbe::isbe_pack_eligible(ms_hash, ps_hash) {
+        return None;
+    }
+    static CACHE: OnceLock<
+        Mutex<HashMap<([u8; 32], [u8; 32]), Option<Arc<super::tier1_isbe::PackedIsbePair>>>>,
+    > = OnceLock::new();
+    let key = (*blake3::hash(ms_dxil).as_bytes(), *blake3::hash(ps_dxil).as_bytes());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let disk_path = isbe_disk_path(&key.0, &key.1);
+    if let Some(p) = &disk_path
+        && let Ok(bytes) = std::fs::read(p)
+        && let Some(decoded) = decode_isbe_cache(&bytes)
+    {
+        let hit = decoded.map(Arc::new);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, hit.clone());
+        return hit;
+    }
+    let built = match super::tier1_isbe::pack_isbe_pair(ms_dxil, ps_dxil) {
+        Ok(pair) => {
+            tracing::info!(
+                ms = ms_hash,
+                ps = ps_hash,
+                old_rows = pair.old_rows,
+                new_rows = pair.new_rows,
+                packed_f16s = pair.packed_f16s,
+                packed_words = pair.packed_words,
+                "tier1 isbe-pack: paired 2xf16->u32 rewrite dxil.dll-validated"
+            );
+            Some(Arc::new(pair))
+        }
+        Err(reason) => {
+            if reason.contains("validation") {
+                tracing::warn!(
+                    ms = ms_hash,
+                    ps = ps_hash,
+                    reason = %reason,
+                    "tier1 isbe-pack: dxil.dll validation failed, keeping baseline pair"
+                );
+            } else {
+                tracing::debug!(
+                    ms = ms_hash,
+                    ps = ps_hash,
+                    reason = %reason,
+                    "tier1 isbe-pack: skipped, keeping baseline pair"
+                );
+            }
+            None
+        }
+    };
+    if let Some(p) = &disk_path {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let encoded = encode_isbe_cache(built.as_deref());
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            if std::fs::rename(&tmp, p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
+    built
+}
+
 fn cache_dir() -> Option<PathBuf> {
     let dir = super::blobs::dir()?.join("m6-tier1-v7");
     let _ = std::fs::create_dir_all(&dir);
@@ -586,5 +742,37 @@ pub(crate) fn report(frames: f64) {
             top.join("; "),
             if fb_top.is_empty() { String::new() } else { format!(" | top_fb: {}", fb_top.join("; ")) },
         );
+    }
+}
+
+#[cfg(test)]
+mod isbe_disk_cache_tests {
+    use super::{decode_isbe_cache, encode_isbe_cache};
+    use crate::pipeline::tier1_isbe::PackedIsbePair;
+
+    #[test]
+    fn isbe_disk_cache_round_trips_some_none_and_rejects_corruption() {
+        let none_bytes = encode_isbe_cache(None);
+        assert!(matches!(decode_isbe_cache(&none_bytes), Some(None)));
+
+        let pair = PackedIsbePair {
+            ms_dxil: vec![1, 2, 3, 4, 5],
+            ps_dxil: vec![9, 8, 7],
+            old_rows: 15,
+            new_rows: 9,
+            packed_f16s: 30,
+            packed_words: 15,
+        };
+        let mut some_bytes = encode_isbe_cache(Some(&pair));
+        let Some(Some(decoded)) = decode_isbe_cache(&some_bytes) else {
+            panic!("expected valid decoded pair");
+        };
+        assert_eq!(decoded.ms_dxil, pair.ms_dxil);
+        assert_eq!(decoded.ps_dxil, pair.ps_dxil);
+        assert_eq!((decoded.old_rows, decoded.new_rows, decoded.packed_f16s, decoded.packed_words), (15, 9, 30, 15));
+
+        some_bytes[12] ^= 0xFF;
+        assert!(decode_isbe_cache(&some_bytes).is_none());
+        assert!(decode_isbe_cache(&some_bytes[..10]).is_none());
     }
 }

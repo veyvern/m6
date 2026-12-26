@@ -36,6 +36,16 @@ pub(crate) fn opt_copy_batch() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_copy_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COPY_COALESCE",
+        "fed-heap copy last-writer-wins culling & contiguous coalesce",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")

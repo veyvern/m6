@@ -1129,32 +1129,115 @@ impl HostPipeline {
                     break;
                 }
                 let Some((stage_idx, _tidx, vis, ud_param, spec)) = chosen else {
-                    // Pure mesh vertex-export relocation (zero root-signature change).
-                    let rms = relocated_ms?;
+                    // Standalone paired ISBE packing and/or mesh vertex-export relocation
+                    // (zero root-signature change).
+                    let base_ms = relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice);
+                    let packed_pair = (stages.len() == 2)
+                        .then(|| {
+                            super::tier1::packed_isbe_pair(
+                                &stages[0].0.hash,
+                                &stages[1].0.hash,
+                                base_ms,
+                                dxil(1),
+                            )
+                        })
+                        .flatten();
+                    if packed_pair.is_none() && relocated_ms.is_none() {
+                        return None;
+                    }
                     if !super::tier1::reserve_pso_slot() {
                         return None;
                     }
-                    let ms_code = D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: rms.as_ptr().cast(),
-                        BytecodeLength: rms.len(),
+                    let mut pso_made = None;
+                    let mut isbe_packed = false;
+                    if let Some(packed) = &packed_pair {
+                        let p_ms = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
+                            BytecodeLength: packed.ms_dxil.len(),
+                        };
+                        let p_ps = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
+                            BytecodeLength: packed.ps_dxil.len(),
+                        };
+                        let pack_state = format!("{state} isbe-pack-v1");
+                        match super::tier1::cached_create_pso(
+                            "mesh",
+                            &root_blob,
+                            &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
+                            &pack_state,
+                            |cached| {
+                                tier1_mesh_pipeline(
+                                    &host.device,
+                                    &root,
+                                    p_ms,
+                                    p_ps,
+                                    g,
+                                    sample_mask,
+                                    depth_bounds,
+                                    cached,
+                                )
+                            },
+                        ) {
+                            Ok(p) => {
+                                pso_made = Some(p);
+                                isbe_packed = true;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    ms = stages[0].0.hash,
+                                    ps = stages[1].0.hash,
+                                    error = %e,
+                                    "tier1 isbe-pack: standalone PSO creation failed, falling back"
+                                );
+                            }
+                        }
+                    }
+                    let t1_pso = match pso_made {
+                        Some(p) => p,
+                        None => {
+                            let rms = relocated_ms?;
+                            let ms_code = D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: rms.as_ptr().cast(),
+                                BytecodeLength: rms.len(),
+                            };
+                            let cache_dxils: Vec<&[u8]> = if stages.len() == 2 {
+                                vec![rms.as_slice(), dxil(1)]
+                            } else {
+                                vec![rms.as_slice()]
+                            };
+                            super::tier1::cached_create_pso(
+                                "mesh",
+                                &root_blob,
+                                &cache_dxils,
+                                &state,
+                                |cached| {
+                                    tier1_mesh_pipeline(
+                                        &host.device,
+                                        &root,
+                                        ms_code,
+                                        code(1),
+                                        g,
+                                        sample_mask,
+                                        depth_bounds,
+                                        cached,
+                                    )
+                                },
+                            )
+                            .ok()?
+                        }
                     };
-                    let cache_dxils: Vec<&[u8]> = if stages.len() == 2 {
-                        vec![rms.as_slice(), dxil(1)]
-                    } else {
-                        vec![rms.as_slice()]
-                    };
-                    let t1_pso = super::tier1::cached_create_pso(
-                        "mesh",
-                        &root_blob,
-                        &cache_dxils,
-                        &state,
-                        |cached| {
-                            tier1_mesh_pipeline(&host.device, &root, ms_code, code(1), g, sample_mask, depth_bounds, cached)
-                        },
-                    )
-                    .ok()?;
-                    crate::host::name(&t1_pso, || format!("tier1-reloc {shaders:?}"));
-                    tracing::info!(shader = stages[0].0.hash, "tier1 mesh-reloc: standalone mesh PSO created");
+                    crate::host::name(&t1_pso, || {
+                        if isbe_packed {
+                            format!("tier1-isbe {shaders:?}")
+                        } else {
+                            format!("tier1-reloc {shaders:?}")
+                        }
+                    });
+                    tracing::info!(
+                        shader = stages[0].0.hash,
+                        isbe_packed,
+                        "tier1 standalone mesh PSO created"
+                    );
                     return Some(Arc::new(super::tier1::Tier1Variant {
                         root: root.clone(),
                         pso: t1_pso,
@@ -1205,6 +1288,22 @@ impl HostPipeline {
                     BytecodeLength: spec.dxil.len(),
                 };
                 let ms_reloc_active = stage_idx == 1 && relocated_ms.is_some();
+                let base_ms_bytes = if stage_idx == 1 {
+                    relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice)
+                } else {
+                    &spec.dxil
+                };
+                let base_ps_bytes = if stage_idx == 1 { &spec.dxil } else { dxil(1) };
+                let packed_pair = (stages.len() == 2)
+                    .then(|| {
+                        super::tier1::packed_isbe_pair(
+                            &stages[0].0.hash,
+                            &stages[1].0.hash,
+                            base_ms_bytes,
+                            base_ps_bytes,
+                        )
+                    })
+                    .flatten();
                 let (ms_code, ps_code) = if stage_idx == 1 {
                     let mc = match &relocated_ms {
                         Some(rms) => D3D12_SHADER_BYTECODE {
@@ -1218,30 +1317,108 @@ impl HostPipeline {
                     (t1_code, code(1))
                 };
                 let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
-                    let m_bytes = relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice);
-                    vec![m_bytes, &spec.dxil]
+                    vec![base_ms_bytes, &spec.dxil]
                 } else if stages.len() == 2 {
                     vec![&spec.dxil, dxil(1)]
                 } else {
                     vec![&spec.dxil]
                 };
-                let t1_pso = super::tier1::cached_create_pso(
-                    "mesh",
-                    &t1_root_blob,
-                    &cache_dxils,
-                    &state,
-                    |cached| {
-                        tier1_mesh_pipeline(&host.device, &t1_root, ms_code, ps_code, g, sample_mask, depth_bounds, cached)
-                    },
-                )
-                .ok()?;
-                crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
+                let mut isbe_packed = false;
+                let t1_pso = if let Some(packed) = &packed_pair {
+                    let p_ms = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
+                        BytecodeLength: packed.ms_dxil.len(),
+                    };
+                    let p_ps = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
+                        BytecodeLength: packed.ps_dxil.len(),
+                    };
+                    let pack_state = format!("{state} isbe-pack-v1");
+                    match super::tier1::cached_create_pso(
+                        "mesh",
+                        &t1_root_blob,
+                        &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
+                        &pack_state,
+                        |cached| {
+                            tier1_mesh_pipeline(
+                                &host.device,
+                                &t1_root,
+                                p_ms,
+                                p_ps,
+                                g,
+                                sample_mask,
+                                depth_bounds,
+                                cached,
+                            )
+                        },
+                    ) {
+                        Ok(p) => {
+                            isbe_packed = true;
+                            p
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                ms = stages[0].0.hash,
+                                ps = stages[1].0.hash,
+                                error = %e,
+                                "tier1 isbe-pack: Mode-B PSO creation failed, falling back to baseline Mode-B"
+                            );
+                            super::tier1::cached_create_pso(
+                                "mesh",
+                                &t1_root_blob,
+                                &cache_dxils,
+                                &state,
+                                |cached| {
+                                    tier1_mesh_pipeline(
+                                        &host.device,
+                                        &t1_root,
+                                        ms_code,
+                                        ps_code,
+                                        g,
+                                        sample_mask,
+                                        depth_bounds,
+                                        cached,
+                                    )
+                                },
+                            )
+                            .ok()?
+                        }
+                    }
+                } else {
+                    super::tier1::cached_create_pso(
+                        "mesh",
+                        &t1_root_blob,
+                        &cache_dxils,
+                        &state,
+                        |cached| {
+                            tier1_mesh_pipeline(
+                                &host.device,
+                                &t1_root,
+                                ms_code,
+                                ps_code,
+                                g,
+                                sample_mask,
+                                depth_bounds,
+                                cached,
+                            )
+                        },
+                    )
+                    .ok()?
+                };
+                crate::host::name(&t1_pso, || {
+                    if isbe_packed {
+                        format!("tier1-isbe {shaders:?}")
+                    } else {
+                        format!("tier1 {shaders:?}")
+                    }
+                });
                 #[cfg(feature = "perf-instrumentation")]
                 super::tier1::record_created(_tidx);
                 tracing::info!(
                     shader = stages[stage_idx].0.hash,
                     stage = stage_idx,
                     ms_reloc = ms_reloc_active,
+                    isbe_packed,
                     cbvs = ?cbvs,
                     "tier1 mode-b: mesh PSO created"
                 );

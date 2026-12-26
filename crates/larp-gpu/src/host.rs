@@ -637,7 +637,8 @@ fn copy_encoder() -> &'static CopyEncoder {
                         let c = &copies[i];
                         (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
                     };
-                    let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(&copies));
+                    let coalesce = crate::perf_flags::opt_copy_coalesce();
+                    let mut runs = copy_stream::prepare(copies.len(), info, coalesce, || copy_runs(&copies));
                     #[cfg(feature = "perf-instrumentation")]
                     if let Some(t) = t_plan {
                         worker_plan_ns = t.elapsed().as_nanos() as u64;
@@ -663,9 +664,9 @@ fn copy_encoder() -> &'static CopyEncoder {
                                 if r_idx > 0 {
                                     job.list7.Barrier(&[group]);
                                 }
-                                let copy = |i: usize, len| {
+                                let copy = |i: usize, at: u64, offset: u64, len: u64| {
                                     let c = &copies[i];
-                                    job.small.1.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                                    job.small.1.CopyBufferRegion(c.to, at, c.from, offset, len);
                                     #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                                     {
                                         local[2 * c.class as usize] += 1;
@@ -9947,21 +9948,22 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
+        let coalesce = opt && crate::perf_flags::opt_copy_coalesce();
         let info = |i: usize| {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = copy_stream::prepare(copies.len(), info, coalesce, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))] local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
+            runs.emit(k, info, opt, |i, at, offset, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
-                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                unsafe { list.CopyBufferRegion(c.to, at, c.from, offset, len) };
                 #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
                 {
                     local[2 * c.class as usize] += 1;

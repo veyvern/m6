@@ -1025,6 +1025,7 @@ mod manifest;
 pub(crate) mod samplers;
 pub(crate) mod tier1;
 pub(crate) mod tier1_dxil;
+pub(crate) mod tier1_isbe;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

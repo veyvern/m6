@@ -122,10 +122,13 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. Tight cards
+    /// (`budget <= 6 GiB`) hold [`RESERVE_TIGHT`] (80 MiB) instead of
+    /// `budget / 16` (~297 MiB) so `Store::trim` does not evict live kept
+    /// mip textures just to hold ~250 MiB dead-empty in already-allocated
+    /// heaps. Override with `LARP_TEXHEAP_RESERVE_MB=<n>`.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for_budget(self.budget, reserve_override())
     }
 }
 
@@ -133,7 +136,36 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_TIGHT: u64 = 80 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+const TIGHT_BUDGET: u64 = 6 << 30;
+
+fn parse_reserve_mb(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    (mb > 0).then(|| (mb.min(1024) << 20).clamp(16 << 20, RESERVE_MOST))
+}
+
+fn reserve_override() -> Option<u64> {
+    static OVER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVER.get_or_init(|| {
+        let over = parse_reserve_mb(std::env::var("LARP_TEXHEAP_RESERVE_MB").ok().as_deref());
+        if let Some(bytes) = over {
+            tracing::info!(mb = bytes >> 20, "card memory: texheap reserve override (LARP_TEXHEAP_RESERVE_MB)");
+        }
+        over
+    })
+}
+
+fn reserve_for_budget(budget: u64, override_bytes: Option<u64>) -> u64 {
+    if let Some(bytes) = override_bytes {
+        return bytes;
+    }
+    if budget > 0 && budget <= TIGHT_BUDGET {
+        RESERVE_TIGHT
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -357,4 +389,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RESERVE_LEAST, RESERVE_TIGHT, parse_reserve_mb, reserve_for_budget};
+
+    #[test]
+    fn tight_budget_uses_80m_reserve_and_honors_override() {
+        assert_eq!(reserve_for_budget(4777 << 20, None), RESERVE_TIGHT);
+        assert_eq!(reserve_for_budget(8192 << 20, None), 512 << 20);
+        assert_eq!(reserve_for_budget(0, None), RESERVE_LEAST);
+        assert_eq!(reserve_for_budget(4777 << 20, parse_reserve_mb(Some("297"))), 297 << 20);
+        assert_eq!(parse_reserve_mb(Some("0")), None);
+    }
 }

@@ -20,16 +20,16 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 const BLOCKINFO_BLOCK: u64 = 0;
-const MODULE_BLOCK: u64 = 8;
-const CONSTANTS_BLOCK: u64 = 11;
-const FUNCTION_BLOCK: u64 = 12;
-const VALUE_SYMTAB_BLOCK: u64 = 14;
-const METADATA_BLOCK: u64 = 15;
-const METADATA_ATTACHMENT_BLOCK: u64 = 16;
-const TYPE_BLOCK: u64 = 17;
+pub(super) const MODULE_BLOCK: u64 = 8;
+pub(super) const CONSTANTS_BLOCK: u64 = 11;
+pub(super) const FUNCTION_BLOCK: u64 = 12;
+pub(super) const VALUE_SYMTAB_BLOCK: u64 = 14;
+pub(super) const METADATA_BLOCK: u64 = 15;
+pub(super) const METADATA_ATTACHMENT_BLOCK: u64 = 16;
+pub(super) const TYPE_BLOCK: u64 = 17;
 
 #[derive(Clone, Debug)]
-enum Item {
+pub(super) enum Item {
     Enter { bid: u64, abbrev: u32 },
     End,
     Rec { code: u64, ops: Vec<u64> },
@@ -221,7 +221,7 @@ fn decode_char6(c: u64) -> u64 {
 /// abbreviated records (`FIXED`, `VBR`, `ARRAY`, `CHAR6`, `BLOB`), expanding
 /// every record into unabbreviated `Item::Rec` so `encode_bitcode` can emit
 /// clean, validator-accepted bitcode with `abbrev_len = 2`.
-fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
+pub(super) fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
     let mut r = BitReader::new(bc)?;
     struct Frame {
         bid: Option<u64>,
@@ -353,7 +353,7 @@ fn decode_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
     Some(items)
 }
 
-fn encode_bitcode(items: &[Item]) -> Vec<u8> {
+pub(super) fn encode_bitcode(items: &[Item]) -> Vec<u8> {
     let mut w = BitWriter::new();
     for it in items {
         match it {
@@ -365,15 +365,15 @@ fn encode_bitcode(items: &[Item]) -> Vec<u8> {
     w.finish()
 }
 
-fn svbr_decode(x: u64) -> i64 {
+pub(super) fn svbr_decode(x: u64) -> i64 {
     if x & 1 != 0 { -((x >> 1) as i64) } else { (x >> 1) as i64 }
 }
 
-fn svbr_encode(x: i64) -> u64 {
+pub(super) fn svbr_encode(x: i64) -> u64 {
     if x < 0 { ((-x) as u64) << 1 | 1 } else { (x as u64) << 1 }
 }
 
-fn extract_dxil_bitcode(container: &[u8]) -> Option<(Vec<(u32, Vec<u8>)>, Vec<u8>, Vec<u8>)> {
+pub(super) fn extract_dxil_bitcode(container: &[u8]) -> Option<(Vec<(u32, Vec<u8>)>, Vec<u8>, Vec<u8>)> {
     if container.len() < 32 || &container[..4] != b"DXBC" {
         return None;
     }

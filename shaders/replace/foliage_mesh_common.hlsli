@@ -12,6 +12,8 @@
 //   FOLIAGE_WIND_CURVE_OFF   (288u rigid, 352u skinned)
 //   FOLIAGE_CAM_CBV_OFF      (320u rigid, 384u skinned)
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[4];
@@ -22,9 +24,8 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 ByteAddressBuffer vb       : register(t3,   space1);
 SamplerState      s_static : register(s0,   space0);
 
-static const uint TITLE_VIEW_LIMIT = 606782u;
-static const uint HEAP_VIEW_SLOT   = 606783u;
-static const uint NULL_VIEW_SLOT   = 999999u;
+static const uint TITLE_VIEW_LIMIT = TITLE_LIMIT;
+static const uint NULL_VIEW_SLOT   = NULL_SLOT;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
@@ -75,8 +76,6 @@ struct MeshVert
     float4 color1    : COLOR1;
     float4 prevPos   : TEXCOORD6;
 };
-
-groupshared uint2 gs_meshCounts;
 
 uint safe_addr(uint base, uint off)
 {
@@ -480,11 +479,11 @@ float3 eval_wind_field(
 }
 
 // Compute full hierarchical branch bend + trunk LOD blend + leaf flutter for one frame
+// using instance-cached world wind field vectors (worldW1, worldW2).
 float3 compute_frame_wind_delta(
     bool   isPrevFrame,
-    bool   sameTrunkPose,
-    inout float3 savedWorldW2,
-    float3 instPos,
+    float3 worldW1,
+    float3 worldW2,
     float3 instR0,
     float3 instR1,
     float3 instR2,
@@ -499,7 +498,6 @@ float3 compute_frame_wind_delta(
     uint   lastNodeOff,
     uint   trunkHdr,
     float  trunkLen,
-    uint   propModeBit,
     float3 treeHash,
     float2 treeVf,
     uint   bHdr,
@@ -513,47 +511,16 @@ float3 compute_frame_wind_delta(
     float  vtxColB,
     float  frameTimeO2Pi,
     float  curTimeO2Pi,
-    uint   tabA,
-    float3 camWorldOff,
     RawBuf propTreeBuf,
     RawBuf windBuf,
-    RawBuf volBuf,
     Texture1D<float4> windCurve1D,
     Texture2D<float4> noiseTex,
-    SamplerState samp64,
     SamplerState samp65,
-    SamplerState samp66,
     SamplerState samp67,
-    float  cbC_64_z,
     float4 cbC_80,
     float4 cbC_96,
-    float3 cbC_112,
-    bool   propWindNonZero)
+    float3 cbC_112)
 {
-    // 1. Unified wind field sampling (1 pass at 0.8*trunkLen when windFade >= 1 or reusing
-    //    frame-0's identical trunk-LOD sample on static props, plus 2nd pass when needed -> single copy in DXIL/I-cache!)
-    float3 samplePos1 = mad(trunkLen * 0.8f, instR2, instPos) - camWorldOff;
-    float3 samplePos2 = mad(trunkLen,        instR2, instPos) - camWorldOff;
-    float3 worldW1    = float3(0.0f, 0.0f, 0.0f);
-    float3 worldW2    = savedWorldW2;
-    bool   needPass2  = (windFade < 1.0f) && !(isPrevFrame && sameTrunkPose);
-    uint   windPasses = needPass2 ? 2u : 1u;
-
-    [loop]
-    for (uint wp = 0u; wp < windPasses; ++wp)
-    {
-        // Pass 0 uses frame's wind field; Pass 1 (trunk LOD) matches title's frame-0 lookup
-        bool   usePrevW = (wp == 0u) && isPrevFrame;
-        float3 sPos     = (wp == 0u) ? samplePos1 : samplePos2;
-        float3 wRes     = eval_wind_field(sPos, usePrevW, tabA, windBuf, volBuf, samp64, samp66, cbC_64_z, propModeBit, propWindNonZero);
-        if (wp == 0u)
-            worldW1 = wRes;
-        else
-            worldW2 = wRes;
-    }
-    if (!isPrevFrame)
-        savedWorldW2 = worldW2;
-
     // 2. Transform world wind into object local space
     uint  runSeed = asuint(treeHash.z);
     uint  wbBase1 = windBuf.base + (isPrevFrame ? 680u : 0u);
@@ -802,10 +769,10 @@ void blend_bone_matrix(
 }
 #endif
 
-[numthreads(128, 1, 1)]
+[numthreads(32, 1, 1)]
 [outputtopology("triangle")]
 void main(
-    uint  tid     : SV_GroupIndex,
+    uint  lane    : SV_GroupIndex,
     uint3 groupId : SV_GroupID,
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
@@ -823,118 +790,52 @@ void main(
 
     uint meshletHdr0  = meshletBuf.buf.Load(meshletBuf.base);
     uint meshletCount = meshletHdr0 & 131071u;
+    uint idxByteBase  = meshletBuf.buf.Load(meshletBuf.base + 4u);
 
-    uint baseMeshlet  = gid;
-    uint meshletSlot  = gid;
-    uint meshletSlotP = gid;
-    uint subV         = 0u;
-    uint subP         = 0u;
-    uint packV        = 0u;
-    uint packP        = 0u;
+    uint baseMeshlet    = (packShift != 0u) ? (gid << packShift) : gid;
+    uint packV          = 0u;
+    uint packP          = 0u;
+    uint totalPacked    = 0u;
+    bool hasTotalPacked = ((packedCmd & 0x08000000u) != 0u);
 
     if (packShift != 0u)
     {
-        baseMeshlet = gid << packShift;
         uint packWord = meshletBuf.buf.Load(meshletBuf.base + 12u);
         packV = (packWord & 127u) + 1u;
         packP = ((packWord >> 7) & 127u) + 1u;
-        subV = tid / packV;
-        subP = tid / packP;
-        meshletSlot  = baseMeshlet + subV;
-        meshletSlotP = baseMeshlet + subP;
     }
 
-    uint totalPacked = 0u;
-    bool hasTotalPacked = ((packedCmd & 0x08000000u) != 0u);
-    uint subMeshlet;
-    uint subMeshletP;
-    uint instSlot;
-
 #if !FOLIAGE_SKINNED
-    int indirectEntry  = -1;
-    int indirectEntryP = -1;
-    if ((packedCmd & 0x10000000u) != 0u)
+    bool isIndirect  = ((packedCmd & 0x10000000u) != 0u);
+    bool validTyped  = false;
+    uint typedSlot   = 0u;
+    uint typedBase   = 0u;
+    if (isIndirect)
     {
-        uint typedSlot  = 0u;
-        uint typedIdx   = 0u;
-        uint typedIdxP  = 0u;
-        bool validTyped = true;
-
-        if ((packedCmd & 0x08000000u) != 0u)
+        if (hasTotalPacked)
         {
             RawBuf listBuf = open_raw(tabA, 2752u);
             uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
-            uint clampSlot  = meshletSlot;
-            uint clampSlotP = meshletSlotP;
             if (packShift != 0u)
-            {
                 totalPacked = listWord >> 15;
-                if (totalPacked != 0u)
-                {
-                    clampSlot  = min(totalPacked - 1u, meshletSlot);
-                    clampSlotP = min(totalPacked - 1u, meshletSlotP);
-                }
-            }
             uint baseIdx = listWord & 32767u;
-            if (baseIdx == 32767u)
-            {
-                validTyped = false;
-            }
-            else
+            if (baseIdx != 32767u)
             {
                 RawBuf globalCfg = open_raw(tabA, 1600u);
-                typedSlot = globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu;
-                typedIdx  = (baseIdx << 4) + clampSlot;
-                typedIdxP = (baseIdx << 4) + clampSlotP;
+                typedSlot  = globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu;
+                typedBase  = baseIdx << 4;
+                validTyped = true;
             }
         }
         else
         {
-            typedSlot = packedCmd & 1023u;
-            uint baseOff = (packedCmd >> 6) & 0x1ffff0u;
-            typedIdx  = baseOff + meshletSlot;
-            typedIdxP = baseOff + meshletSlotP;
+            typedSlot  = packedCmd & 1023u;
+            typedBase  = (packedCmd >> 6) & 0x1ffff0u;
+            validTyped = true;
         }
-
-        if (validTyped)
-        {
-            Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
-            indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
-            if (packShift != 0u && typedIdxP != typedIdx)
-                indirectEntryP = asint(typedBuf.Load(min(typedIdxP, 134217727u)).x);
-            else
-                indirectEntryP = indirectEntry;
-        }
-    }
-
-    if (indirectEntry >= 0)
-    {
-        subMeshlet = asuint(indirectEntry) & 65535u;
-        instSlot   = asuint(indirectEntry) >> 16;
-    }
-    else
-    {
-        instSlot   = meshletSlot / meshletCount;
-        subMeshlet = meshletSlot % meshletCount;
-    }
-
-    if (packShift == 0u)
-    {
-        subMeshletP = subMeshlet;
-    }
-    else if (indirectEntryP >= 0)
-    {
-        subMeshletP = asuint(indirectEntryP) & 65535u;
-    }
-    else
-    {
-        subMeshletP = meshletSlotP % meshletCount;
     }
 #else
-    instSlot    = meshletSlot / meshletCount;
-    subMeshlet  = meshletSlot % meshletCount;
-    subMeshletP = (packShift != 0u) ? (meshletSlotP % meshletCount) : subMeshlet;
-    if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
+    if (hasTotalPacked && (packShift != 0u))
     {
         RawBuf listBuf = open_raw(tabA, 2752u);
         uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
@@ -942,52 +843,58 @@ void main(
     }
 #endif
 
-    uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
-    uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
-    uint  mVertCount  = (mDesc.x & 127u) + 1u;
-    uint  mPrimCount  = ((mDesc.x >> 7) & 127u) + 1u;
-    uint  vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
-    uint  primListIdx = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
-    uint  mPrimCountP = mPrimCount;
-    if (packShift != 0u && subMeshletP != subMeshlet)
-    {
-        uint2 mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
-        mPrimCountP  = ((mDescP.x >> 7) & 127u) + 1u;
-        primListIdx  = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
-    }
-
+    // Uniform meshlet descriptor (used directly when packShift == 0; packCount*packV/P when packShift != 0)
     uint primSectionBase = ((meshletHdr0 << 4) & 0x1ffff0u) | 12u;
     uint vertSectionBase = primSectionBase + (idxByteBase << 2);
-    uint vertStreamOff   = vertSectionBase + (vertListIdx << 1);
 
-    uint totalVerts   = mVertCount;
-    uint totalPrims   = mPrimCount;
-    uint localV       = tid;
-    uint localP       = tid;
-    uint primVertBase = 0u;
+    uint uSubMeshlet    = 0u;
+    uint uInstSlot      = 0u;
+    uint uVertCount     = 0u;
+    uint uPrimCount     = 0u;
+    uint uPrimListIdx   = 0u;
+    uint uVertStreamOff = 0u;
+    uint outV           = 0u;
+    uint outP           = 0u;
 
-    if (packShift != 0u)
+    if (packShift == 0u)
+    {
+#if !FOLIAGE_SKINNED
+        int indirectEntry = -1;
+        if (validTyped)
+        {
+            Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
+            indirectEntry = asint(typedBuf.Load(min(typedBase + gid, 134217727u)).x);
+        }
+        if (indirectEntry >= 0)
+        {
+            uSubMeshlet = asuint(indirectEntry) & 65535u;
+            uInstSlot   = asuint(indirectEntry) >> 16;
+        }
+        else
+        {
+            uInstSlot   = gid / meshletCount;
+            uSubMeshlet = gid % meshletCount;
+        }
+#else
+        uInstSlot   = gid / meshletCount;
+        uSubMeshlet = gid % meshletCount;
+#endif
+        uint2 mDesc    = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (uSubMeshlet << 4)));
+        uVertCount     = (mDesc.x & 127u) + 1u;
+        uPrimCount     = ((mDesc.x >> 7) & 127u) + 1u;
+        uint vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
+        uPrimListIdx   = (mDesc.y >> 16) | ((mDesc.x << 1) & 65536u);
+        uVertStreamOff = vertSectionBase + (vertListIdx << 1);
+        outV           = uVertCount;
+        outP           = uPrimCount;
+    }
+    else
     {
         uint packCount = hasTotalPacked
             ? ((baseMeshlet < totalPacked) ? min(1u << packShift, totalPacked - baseMeshlet) : 0u)
             : (1u << packShift);
-        totalVerts   = packCount * packV;
-        totalPrims   = packCount * packP;
-        localV       = tid - subV * packV;
-        localP       = tid - subP * packP;
-        primVertBase = subP * packV;
-    }
-
-    // Group-uniform mesh output counts (zero barrier when packShift == 0)
-    uint outV = totalVerts;
-    uint outP = totalPrims;
-    if (packShift != 0u)
-    {
-        if (tid == 0u)
-            gs_meshCounts = uint2(totalVerts, totalPrims);
-        GroupMemoryBarrierWithGroupSync();
-        outV = gs_meshCounts.x;
-        outP = gs_meshCounts.y;
+        outV = packCount * packV;
+        outP = packCount * packP;
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
@@ -997,56 +904,76 @@ void main(
     if (invalid)
         return;
 
-    // Emit triangle indices immediately so primitive registers die before vertex/wind work
-    if (tid < outP)
+    // Emit triangle indices first across 32 lanes (zero LDS, zero barriers)
+    [loop]
+    for (uint p = lane; p < outP; p += 32u)
     {
-        uint3 tri = uint3(0u, 0u, 0u);
-        if (tid < totalPrims && localP < mPrimCountP)
+        uint localP       = p;
+        uint primVertBase = 0u;
+        uint mPrimCountP  = uPrimCount;
+        uint primListIdxP = uPrimListIdx;
+
+        if (packShift != 0u)
         {
-            uint triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdx) << 2)));
-            uint3 idx = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
+            uint subP         = p / packP;
+            localP            = p - subP * packP;
+            primVertBase      = subP * packV;
+            uint meshletSlotP = baseMeshlet + subP;
+            uint subMeshletP;
+#if !FOLIAGE_SKINNED
+            int indirectEntryP = -1;
+            if (validTyped)
+            {
+                uint clampSlotP = (hasTotalPacked && totalPacked != 0u)
+                    ? min(totalPacked - 1u, meshletSlotP)
+                    : meshletSlotP;
+                Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
+                indirectEntryP = asint(typedBuf.Load(min(typedBase + clampSlotP, 134217727u)).x);
+            }
+            subMeshletP = (indirectEntryP >= 0) ? (asuint(indirectEntryP) & 65535u) : (meshletSlotP % meshletCount);
+#else
+            subMeshletP = meshletSlotP % meshletCount;
+#endif
+            uint2 mDescP = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
+            mPrimCountP  = ((mDescP.x >> 7) & 127u) + 1u;
+            primListIdxP = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+        }
+
+        uint3 tri = uint3(0u, 0u, 0u);
+        if (localP < mPrimCountP)
+        {
+            uint  triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdxP) << 2)));
+            uint3 idx     = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
             if (idx.x < outV && idx.y < outV && idx.z < outV)
                 tri = idx;
         }
-        tris[tid] = tri;
+        tris[p] = tri;
     }
 
-    // Inactive vertex threads exit immediately
-    if (tid >= outV)
+    // Inactive vertex lanes exit immediately
+    if (lane >= outV)
         return;
 
-    if (tid >= totalVerts || localV >= mVertCount)
-    {
-        MeshVert z = (MeshVert)0;
-        z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        verts[tid] = z;
-        return;
-    }
-
-    // Check per-instance cull bitmask early: culled instances output degenerate (0,0,0,1)
-    // and skip VB decode, skinning, wind simulation, and camera projections completely!
+    // Early cull fast-path when packShift == 0 (single uniform instance per meshlet)
     RawBuf instMetaBuf = open_raw(tabB, FOLIAGE_INST_META_OFF);
-    uint   instMeta    = instMetaBuf.buf.Load(safe_addr(instMetaBuf.base, instSlot * 4u));
-    uint   instId      = instMeta & 65535u;
-
     RawBuf cullMaskBuf = open_raw(tabB, FOLIAGE_CULL_MASK_OFF);
-    uint   cullWord    = cullMaskBuf.buf.Load(cullMaskBuf.base + ((instId >> 5) << 2));
-    if ((cullWord & (1u << (instId & 31u))) != 0u)
+    if (packShift == 0u)
     {
-        MeshVert z = (MeshVert)0;
-        z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        verts[tid] = z;
-        return;
+        uint uInstMeta = instMetaBuf.buf.Load(safe_addr(instMetaBuf.base, uInstSlot * 4u));
+        uint uInstId   = uInstMeta & 65535u;
+        uint uCullWord = cullMaskBuf.buf.Load(cullMaskBuf.base + ((uInstId >> 5) << 2));
+        if ((uCullWord & (1u << (uInstId & 31u))) != 0u)
+        {
+            MeshVert z = (MeshVert)0;
+            z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            [loop]
+            for (uint v = lane; v < outV; v += 32u)
+                verts[v] = z;
+            return;
+        }
     }
 
-    float instAlpha = float((instMeta >> 16) & 255u) * INV_255;
-
-    // Fetch vertex index from meshlet vertex list
-    uint vByteOff  = vertStreamOff + (localV << 1);
-    uint vIdxWord  = meshletBuf.buf.Load(min(meshletBuf.base + (vByteOff & 0x7ffffffcu), RAW_MAX_OFFSET));
-    uint vbIdx     = ((vByteOff & 2u) != 0u) ? (vIdxWord >> 16) : (vIdxWord & 65535u);
-
-    // Decode vertex position (24/24/16 packed with axis swizzle)
+    // Meshlet-uniform VB header, camera matrices, instance buffers, and prop/wind metadata
     uint4  vbDesc0      = vb.Load4(0u);
     uint4  posMinAndSwz = vb.Load4(96u);
     float4 posSclAndUv  = asfloat(vb.Load4(112u));
@@ -1054,381 +981,584 @@ void main(
     uint   posSwz       = posMinAndSwz.w;
     float3 posScale     = posSclAndUv.xyz;
     float  uvScale      = posSclAndUv.w;
-
-    uint2 pRaw = vb.Load2(vb_addr(vbDesc0.x, vbIdx));
-    float p0   = mad(float(pRaw.x >> 8), posScale.x, posMin.x);
-    float p1   = mad(float((pRaw.x & 255u) | ((pRaw.y & 65535u) << 8)), posScale.y, posMin.y);
-    float p2   = mad(float(pRaw.y >> 16), posScale.z, posMin.z);
-
-    float3 rawLocalPos = (posSwz == 0u) ? float3(p2, p1, p0)
-                       : (posSwz == 1u) ? float3(p1, p2, p0)
-                                        : float3(p0, p1, p2);
-
-    // Decode local normal, tangent, and bitangent sign
-    uint ntWord = vb.Load(vb_addr(vbDesc0.z, vbIdx));
-    float3 rawLocalN;
-    float3 rawLocalT;
-    if (asint(ntWord) < 0)
-    {
-        rawLocalN = decode_oct(mad(float2(ntWord & 1023u, (ntWord >> 10) & 1023u), 0.00195503421f, -1.0f));
-        float ang = mad(float((ntWord >> 20) & 1023u), 0.00614192151f, -3.14159274f);
-        float sa, ca;
-        sincos(ang, sa, ca);
-        float s = (rawLocalN.z >= 0.0f) ? 1.0f : -1.0f;
-        float a = rcp(s + rawLocalN.z);
-        float b = rawLocalN.x * rawLocalN.y * a;
-        rawLocalT = float3(
-            mad(s * rawLocalN.x * rawLocalN.x * a - 1.0f, ca, -b * sa),
-            mad(s * b, ca, -(rawLocalN.y * rawLocalN.y * a - s) * sa),
-            mad(s * rawLocalN.x, ca, -rawLocalN.y * sa)
-        );
-    }
-    else
-    {
-        rawLocalN = decode_oct(mad(float2(ntWord & 255u, (ntWord >> 8) & 255u), 0.00784313772f, -1.0f));
-        rawLocalT = decode_oct(mad(float2((ntWord >> 16) & 127u, (ntWord >> 23) & 127u), 0.0157480314f, -1.0f));
-    }
-    float bitanSign = (((ntWord >> 30) & 1u) != 0u) ? -1.0f : 1.0f;
-
-    // Decode vertex color (R=branchIdx, G=leafSeed, B=leafWeight), vertex alpha, and UV
-    uint colAddr = vb_addr(vbDesc0.y, vbIdx);
-    float3 vtxCol;
-    if ((vbDesc0.y & 15u) == 6u)
-    {
-        uint c = vb.Load(colAddr);
-        vtxCol = float3(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u) * INV_255;
-    }
-    else
-    {
-        vtxCol = asfloat(vb.Load3(colAddr));
-    }
-    uint branchIdx = uint(mad(255.0f, vtxCol.x, 0.5f));
-
-    uint  alphaDesc = vb.Load(48u);
-    float vtxAlpha  = float(vb.Load(vb_addr(alphaDesc, vbIdx)) >> 24) * INV_255;
-
-    uint   uvAddr = vb_addr(vbDesc0.w, vbIdx);
-    float2 uv;
-    if ((vbDesc0.w & 15u) == 2u)
-    {
-        uv = asfloat(vb.Load2(uvAddr));
-    }
-    else
-    {
-        uint p = vb.Load(uvAddr);
-        int2 s16 = int2(int(p << 16) >> 16, int(p) >> 16);
-        uv = max(float2(s16) * INV_32767, -1.0f) * uvScale;
-    }
-
-    // 4-bone linear blend skinning (skinned variant only)
-    float3 curLocalPos  = rawLocalPos;
-    float3 prevLocalPos = rawLocalPos;
-    float3 curLocalN    = rawLocalN;
-    float3 curLocalT    = rawLocalT;
+    uint   alphaDesc    = vb.Load(48u);
 
 #if FOLIAGE_SKINNED
-    {
-        uint wDesc = vb.Load(24u);
-        uint iDesc = vb.Load(32u);
-        uint wRaw  = vb.Load(vb_addr(wDesc, vbIdx));
-        float4 bw  = float4(wRaw & 255u, (wRaw >> 8) & 255u, (wRaw >> 16) & 255u, wRaw >> 24) * INV_255;
-
-        uint4 bi;
-        if ((iDesc & 15u) == 5u)
-        {
-            uint iRaw = vb.Load(vb_addr(iDesc, vbIdx));
-            bi = uint4(iRaw & 255u, (iRaw >> 8) & 255u, (iRaw >> 16) & 255u, iRaw >> 24);
-        }
-        else
-        {
-            bi = vb.Load4(vb_addr(iDesc, vbIdx));
-        }
-        bi &= 4095u;
-
-        RawBuf skinDefBuf = open_raw(tabB, 32u);
-        uint2  defBoneOff = skinDefBuf.buf.Load2(skinDefBuf.base + 48u);
-
-        RawBuf curBoneOffBuf  = open_raw(tabB, 256u);
-        int    curOffRaw      = asint(curBoneOffBuf.buf.Load(min(curBoneOffBuf.base + (instId << 2), RAW_MAX_OFFSET)));
-        uint   curBoneBase    = (curOffRaw == -1) ? defBoneOff.x : asuint(curOffRaw);
-
-        RawBuf prevBoneOffBuf = open_raw(tabB, 128u);
-        int    prevOffRaw     = asint(prevBoneOffBuf.buf.Load(min(prevBoneOffBuf.base + (instId << 2), RAW_MAX_OFFSET)));
-        uint   prevBoneBase   = (prevOffRaw == -1) ? defBoneOff.y : asuint(prevOffRaw);
-
-        RawBuf boneBuf = open_raw(tabA, 160u);
-
-        float4 cr0, cr1, cr2;
-        blend_bone_matrix(boneBuf, curBoneBase, bi, bw, cr0, cr1, cr2);
-        curLocalPos = float3(dot(cr0.xyz, rawLocalPos) + cr0.w,
-                             dot(cr1.xyz, rawLocalPos) + cr1.w,
-                             dot(cr2.xyz, rawLocalPos) + cr2.w);
-        curLocalN   = normalize(float3(dot(cr0.xyz, rawLocalN), dot(cr1.xyz, rawLocalN), dot(cr2.xyz, rawLocalN)));
-        curLocalT   = normalize(float3(dot(cr0.xyz, rawLocalT), dot(cr1.xyz, rawLocalT), dot(cr2.xyz, rawLocalT)));
-
-        float4 pr0, pr1, pr2;
-        blend_bone_matrix(boneBuf, prevBoneBase, bi, bw, pr0, pr1, pr2);
-        prevLocalPos = float3(dot(pr0.xyz, rawLocalPos) + pr0.w,
-                              dot(pr1.xyz, rawLocalPos) + pr1.w,
-                              dot(pr2.xyz, rawLocalPos) + pr2.w);
-    }
+    uint   wDesc          = vb.Load(24u);
+    uint   iDesc          = vb.Load(32u);
+    RawBuf skinDefBuf     = open_raw(tabB, 32u);
+    uint2  defBoneOff     = skinDefBuf.buf.Load2(skinDefBuf.base + 48u);
+    RawBuf curBoneOffBuf  = open_raw(tabB, 256u);
+    RawBuf prevBoneOffBuf = open_raw(tabB, 128u);
+    RawBuf boneBuf        = open_raw(tabA, 160u);
 #endif
 
-    // Camera sector origin & instance current/previous transforms (64B stride)
     RawBuf camCb      = open_cbv(tabB, FOLIAGE_CAM_CBV_OFF);
     uint4  camGridRaw = camCb.buf.Load4(camCb.base + 208u);
     float3 camOrigin  = asfloat(camGridRaw.xyz);
     float2 camSector  = float2(float(int(camGridRaw.w << 16) >> 16), float(int(camGridRaw.w) >> 16));
+    float3 vR0        = asfloat(camCb.buf.Load3(camCb.base));
+    float3 vR1        = asfloat(camCb.buf.Load3(camCb.base + 16u));
+    float3 vR2        = asfloat(camCb.buf.Load3(camCb.base + 32u));
+    float3 vR3        = asfloat(camCb.buf.Load3(camCb.base + 48u));
+    float4 vp0        = asfloat(camCb.buf.Load4(camCb.base + 352u));
+    float4 vp1        = asfloat(camCb.buf.Load4(camCb.base + 368u));
+    float4 vp2        = asfloat(camCb.buf.Load4(camCb.base + 384u));
+    float4 vp3        = asfloat(camCb.buf.Load4(camCb.base + 400u));
+    float4 pvp0       = asfloat(camCb.buf.Load4(camCb.base + 416u));
+    float4 pvp1       = asfloat(camCb.buf.Load4(camCb.base + 432u));
+    float4 pvp2       = asfloat(camCb.buf.Load4(camCb.base + 448u));
+    float4 pvp3       = asfloat(camCb.buf.Load4(camCb.base + 464u));
 
-    uint   instByteOff = instId << 6;
     RawBuf curInstBuf  = open_raw(tabB, FOLIAGE_CUR_INST_OFF);
-    float4 cR0  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
-    float4 cR1  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
-    float4 cR2  = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
-    uint4  cR3  = curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 48u, RAW_MAX_OFFSET));
-    uint   cTintRaw = cR3.y;
-    uint   cExtra   = cR3.w;
-
     RawBuf prevInstBuf = open_raw(tabB, 64u);
-    float4 pR0  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
-    float4 pR1  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
-    float4 pR2  = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
+    RawBuf jitterBuf   = open_raw(tabB, FOLIAGE_JITTER_OFF);
+    float2 jitterScale = asfloat(jitterBuf.buf.Load2(jitterBuf.base + 68u));
 
-    float2 curSec = trunc(float2(cR0.w, cR1.w) * 0.03125f);
-    float3 curInstPos = float3(
-        mad(32.0f, curSec.x - camSector.x, mad(-32.0f, curSec.x, cR0.w - camOrigin.x)),
-        mad(32.0f, curSec.y - camSector.y, mad(-32.0f, curSec.y, cR1.w - camOrigin.y)),
-        cR2.w - camOrigin.z
-    );
-
-    float2 prevSec = trunc(float2(pR0.w, pR1.w) * 0.03125f);
-    float3 prevInstPos = float3(
-        mad(32.0f, prevSec.x - camSector.x, mad(-32.0f, prevSec.x, pR0.w - camOrigin.x)),
-        mad(32.0f, prevSec.y - camSector.y, mad(-32.0f, prevSec.y, pR1.w - camOrigin.y)),
-        pR2.w - camOrigin.z
-    );
-
-    float3 instTint = float3(cTintRaw & 255u, (cTintRaw >> 8) & 255u, (cTintRaw >> 16) & 255u) * INV_255;
-    float  tintA    = ((cTintRaw >> 31) != 0u) ? (float((cTintRaw >> 24) & 127u) * INV_127) : 1.0f;
-    float  instWindFactor = float((cExtra >> 16) & 255u) * INV_255;
-
-    // Wind enable gate (computed ONCE, sinking all 18 wind descriptors inside if (!skipWind))
     uint   useInstSeed     = propBuf.buf.Load(propBuf.base + 36u);
     float  propWindFlag    = asfloat(propBuf.buf.Load(propBuf.base));
     bool   propWindNonZero = (propWindFlag != 0.0f);
-    bool   skipWind        = (useInstSeed != 0u) ? (propWindNonZero || (instWindFactor != 0.0f)) : propWindNonZero;
-
-    uint   propId      = propBuf.buf.Load(propBuf.base + 20u);
-    RawBuf propInfoBuf = open_raw(tabA, 2848u);
-    uint   propTypeIdx = propInfoBuf.buf.Load(safe_addr(propInfoBuf.base, propId * 48u + 36u)) & 65535u;
-    RawBuf propTypeBuf = open_raw(tabA, 800u);
-    uint   ptBase      = propTypeIdx * 76u;
-
-    if (!skipWind)
+    uint   propId          = propBuf.buf.Load(propBuf.base + 20u);
+    RawBuf propInfoBuf     = open_raw(tabA, 2848u);
+    uint   propTypeIdx     = propInfoBuf.buf.Load(safe_addr(propInfoBuf.base, propId * 48u + 36u)) & 65535u;
+    RawBuf propTypeBuf     = open_raw(tabA, 800u);
+    uint   ptBase          = propTypeIdx * 76u;
+    bool   propSkipWind    = propWindNonZero;
+    if (!propSkipWind)
     {
-        uint ptFlag = propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 72u));
-        skipWind = ((ptFlag & 1u) != 0u);
+        uint ptFlag  = propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 72u));
+        propSkipWind = ((ptFlag & 1u) != 0u);
     }
 
-    RawBuf jitterBuf = open_raw(tabB, FOLIAGE_JITTER_OFF);
+    // Hoist wind descriptors & constants ONCE per meshlet (only opened when prop wind is enabled)
+    float  windFadeDist     = 0.0f;
+    float  propFadeInvRange = 0.0f;
+    float  cbC_64_z         = 0.0f;
+    float4 cbC_80           = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 cbC_96           = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 cbC_112          = float3(0.0f, 0.0f, 0.0f);
+    float3 camWorldOff      = float3(0.0f, 0.0f, 0.0f);
+    RawBuf canopyBuf        = propBuf;
+    RawBuf propTreeBuf      = propBuf;
+    RawBuf windBuf          = propBuf;
+    RawBuf volBuf           = propBuf;
+    uint   lastNodeIdx      = 0u;
+    uint   lastNodeOff      = 0u;
+    uint   trunkHdr         = 0u;
+    float  trunkLen         = 0.0f;
+    uint   propModeBit      = 0u;
+    uint2  propSeedWords    = uint2(0u, 0u);
+    float2 frameTimesO2Pi   = float2(0.0f, 0.0f);
+    float2 canopyOrig       = float2(0.0f, 0.0f);
+    float3 camDistOrig      = float3(0.0f, 0.0f, 0.0f);
+    uint   windCurveSlot    = 0u;
+    uint   noiseTexSlot     = 0u;
 
-    // Phase 3: Foliage wind simulation (cur + prev frames in a compact 2-iteration loop)
     [branch]
-    if (!skipWind)
+    if (!propSkipWind)
     {
-        uint instSeed;
-        if (useInstSeed != 0u)
+        RawBuf globalCfg = open_raw(tabA, 1600u);
+        float  windDistScale = asfloat(globalCfg.buf.Load(globalCfg.base + 2032u));
+        float  propFadeStart = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 52u)));
+        propFadeInvRange     = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 60u)));
+        windFadeDist         = windDistScale * propFadeStart;
+
+        RawBuf cbC  = open_cbv(tabC, 0u);
+        cbC_64_z    = asfloat(cbC.buf.Load(cbC.base + 72u));
+        cbC_80      = asfloat(cbC.buf.Load4(cbC.base + 80u));
+        cbC_96      = asfloat(cbC.buf.Load4(cbC.base + 96u));
+        cbC_112     = asfloat(cbC.buf.Load3(cbC.base + 112u));
+
+        camWorldOff = asfloat(camCb.buf.Load3(camCb.base + 192u));
+        canopyBuf   = open_raw(tabA, 2368u);
+        propTreeBuf = open_raw(tabB, 0u);
+        windBuf     = open_raw(tabA, 896u);
+        volBuf      = open_raw(tabA, 2656u);
+        RawBuf timeBuf = open_raw(tabA, 1760u);
+        windCurveSlot  = table_slot(tabB, FOLIAGE_WIND_CURVE_OFF);
+        noiseTexSlot   = table_slot(tabA, 3840u);
+
+        uint treeDim;
+        propTreeBuf.buf.GetDimensions(treeDim);
+        lastNodeIdx    = (max(treeDim, propTreeBuf.base) - propTreeBuf.base) / 80u - 1u;
+        lastNodeOff    = lastNodeIdx * 80u;
+        trunkHdr       = propTreeBuf.buf.Load(safe_addr(propTreeBuf.base, lastNodeOff));
+        trunkLen       = f16tof32(trunkHdr >> 16);
+        propSeedWords  = propBuf.buf.Load2(propBuf.base + 40u);
+        propModeBit    = propSeedWords.x & 1u;
+        frameTimesO2Pi = asfloat(timeBuf.buf.Load2(timeBuf.base + 1544u)) * INV_2PI;
+        canopyOrig     = asfloat(canopyBuf.buf.Load2(canopyBuf.base));
+        camDistOrig    = (windFadeDist > 0.0f) ? asfloat(jitterBuf.buf.Load3(jitterBuf.base + 84u)) : float3(0.0f, 0.0f, 0.0f);
+    }
+
+    // Per-sub-meshlet & per-instance caches across the 32-lane vertex loop (100% hit on iters 1..3 when packShift == 0)
+    uint   cachedSubV      = 0xFFFFFFFFu;
+    uint   cVertCount      = uVertCount;
+    uint   cVertStreamOff  = uVertStreamOff;
+    uint   cInstSlotSub    = uInstSlot;
+
+    uint   cachedInstSlot  = 0xFFFFFFFFu;
+    bool   cCulled         = false;
+    uint   cInstId         = 0u;
+    float  cInstAlpha      = 0.0f;
+    float4 cR0             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 cR1             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 cR2             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 pR0             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 pR1             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 pR2             = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float3 curInstPos      = float3(0.0f, 0.0f, 0.0f);
+    float3 prevInstPos     = float3(0.0f, 0.0f, 0.0f);
+    float3 instTint        = float3(0.0f, 0.0f, 0.0f);
+    float  tintA           = 1.0f;
+    bool   cSkipWind       = true;
+    float3 cTreeHash       = float3(0.0f, 0.0f, 0.0f);
+    float2 cTreeVf         = float2(0.0f, 0.0f);
+    float  cShelterCur     = 1.0f;
+    float  cShelterPrev    = 1.0f;
+    float  cWindFadeCur    = 1.0f;
+    float  cWindFadePrev   = 1.0f;
+    float3 cWorldW1Cur     = float3(0.0f, 0.0f, 0.0f);
+    float3 cWorldW2Cur     = float3(0.0f, 0.0f, 0.0f);
+    float3 cWorldW1Prev    = float3(0.0f, 0.0f, 0.0f);
+    float3 cWorldW2Prev    = float3(0.0f, 0.0f, 0.0f);
+#if FOLIAGE_SKINNED
+    uint   cCurBoneBase    = 0u;
+    uint   cPrevBoneBase   = 0u;
+#endif
+
+    [loop]
+    for (uint v = lane; v < outV; v += 32u)
+    {
+        uint localV        = v;
+        uint mVertCount    = uVertCount;
+        uint vertStreamOff = uVertStreamOff;
+        uint instSlot      = uInstSlot;
+
+        if (packShift != 0u)
         {
-            instSeed = asuint(float(cExtra >> 24) * INV_255);
+            uint subV = v / packV;
+            localV    = v - subV * packV;
+            if (subV != cachedSubV)
+            {
+                cachedSubV = subV;
+                uint meshletSlot = baseMeshlet + subV;
+                uint subMeshlet;
+#if !FOLIAGE_SKINNED
+                int indirectEntry = -1;
+                if (validTyped)
+                {
+                    uint clampSlot = (hasTotalPacked && totalPacked != 0u)
+                        ? min(totalPacked - 1u, meshletSlot)
+                        : meshletSlot;
+                    Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
+                    indirectEntry = asint(typedBuf.Load(min(typedBase + clampSlot, 134217727u)).x);
+                }
+                if (indirectEntry >= 0)
+                {
+                    subMeshlet   = asuint(indirectEntry) & 65535u;
+                    cInstSlotSub = asuint(indirectEntry) >> 16;
+                }
+                else
+                {
+                    cInstSlotSub = meshletSlot / meshletCount;
+                    subMeshlet   = meshletSlot % meshletCount;
+                }
+#else
+                cInstSlotSub = meshletSlot / meshletCount;
+                subMeshlet   = meshletSlot % meshletCount;
+#endif
+                uint2 mDesc     = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
+                cVertCount      = (mDesc.x & 127u) + 1u;
+                uint vertListIdx = (mDesc.y & 65535u) | ((mDesc.x << 2) & 65536u);
+                cVertStreamOff  = vertSectionBase + (vertListIdx << 1);
+            }
+            mVertCount    = cVertCount;
+            vertStreamOff = cVertStreamOff;
+            instSlot      = cInstSlotSub;
+        }
+
+        if (localV >= mVertCount)
+        {
+            MeshVert z = (MeshVert)0;
+            z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            verts[v] = z;
+            continue;
+        }
+
+        // Refresh instance-uniform state (transforms, skin bone base, canopy, windFade, world wind field)
+        // ONCE per instance instead of once per vertex!
+        if (instSlot != cachedInstSlot)
+        {
+            cachedInstSlot = instSlot;
+            uint instMeta  = instMetaBuf.buf.Load(safe_addr(instMetaBuf.base, instSlot * 4u));
+            cInstId        = instMeta & 65535u;
+            uint cullWord  = cullMaskBuf.buf.Load(cullMaskBuf.base + ((cInstId >> 5) << 2));
+            cCulled        = ((cullWord & (1u << (cInstId & 31u))) != 0u);
+
+            if (!cCulled)
+            {
+                cInstAlpha = float((instMeta >> 16) & 255u) * INV_255;
+
+#if FOLIAGE_SKINNED
+                int curOffRaw  = asint(curBoneOffBuf.buf.Load(min(curBoneOffBuf.base + (cInstId << 2), RAW_MAX_OFFSET)));
+                cCurBoneBase   = (curOffRaw == -1) ? defBoneOff.x : asuint(curOffRaw);
+                int prevOffRaw = asint(prevBoneOffBuf.buf.Load(min(prevBoneOffBuf.base + (cInstId << 2), RAW_MAX_OFFSET)));
+                cPrevBoneBase  = (prevOffRaw == -1) ? defBoneOff.y : asuint(prevOffRaw);
+#endif
+
+                uint instByteOff = cInstId << 6;
+                cR0 = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
+                cR1 = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
+                cR2 = asfloat(curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
+                uint4 cR3 = curInstBuf.buf.Load4(min(curInstBuf.base + instByteOff + 48u, RAW_MAX_OFFSET));
+                uint  cTintRaw = cR3.y;
+                uint  cExtra   = cR3.w;
+
+                pR0 = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff,       RAW_MAX_OFFSET)));
+                pR1 = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 16u, RAW_MAX_OFFSET)));
+                pR2 = asfloat(prevInstBuf.buf.Load4(min(prevInstBuf.base + instByteOff + 32u, RAW_MAX_OFFSET)));
+
+                float2 curSec = trunc(float2(cR0.w, cR1.w) * 0.03125f);
+                curInstPos = float3(
+                    mad(32.0f, curSec.x - camSector.x, mad(-32.0f, curSec.x, cR0.w - camOrigin.x)),
+                    mad(32.0f, curSec.y - camSector.y, mad(-32.0f, curSec.y, cR1.w - camOrigin.y)),
+                    cR2.w - camOrigin.z
+                );
+
+                float2 prevSec = trunc(float2(pR0.w, pR1.w) * 0.03125f);
+                prevInstPos = float3(
+                    mad(32.0f, prevSec.x - camSector.x, mad(-32.0f, prevSec.x, pR0.w - camOrigin.x)),
+                    mad(32.0f, prevSec.y - camSector.y, mad(-32.0f, prevSec.y, pR1.w - camOrigin.y)),
+                    pR2.w - camOrigin.z
+                );
+
+                instTint = float3(cTintRaw & 255u, (cTintRaw >> 8) & 255u, (cTintRaw >> 16) & 255u) * INV_255;
+                tintA    = ((cTintRaw >> 31) != 0u) ? (float((cTintRaw >> 24) & 127u) * INV_127) : 1.0f;
+                float instWindFactor = float((cExtra >> 16) & 255u) * INV_255;
+
+                cSkipWind = propSkipWind || ((useInstSeed != 0u) && (instWindFactor != 0.0f));
+
+                [branch]
+                if (!cSkipWind)
+                {
+                    uint instSeed;
+                    if (useInstSeed != 0u)
+                    {
+                        instSeed = asuint(float(cExtra >> 24) * INV_255);
+                    }
+                    else if ((propSeedWords.x & 1u) == 1u)
+                    {
+                        instSeed = propSeedWords.y;
+                    }
+                    else
+                    {
+                        uint hx = asuint(int(cR0.w * 10.0f)) * 0x915f77f5u;
+                        uint hy = asuint(int(cR1.w * 10.0f)) * 0x915f77f5u + 1013904223u;
+                        uint hz = asuint(int(cR2.w * 10.0f)) * 0x915f77f5u + 1013904223u;
+                        uint ha = hy * hz + hx + 1013904223u;
+                        uint hb = ha * hz + hy;
+                        uint hc = ha * hb + hz;
+                        instSeed = (ha ^ (ha >> 16)) + (hb ^ (hb >> 16)) * (hc ^ (hc >> 16));
+                    }
+
+                    uint3 treeV = pcg3d_tree_seed(instSeed);
+                    cTreeHash   = float3(treeV) * INV_2_24;
+                    cTreeVf     = float2(treeV.xy);
+
+                    bool sameInstPos   = (prevInstPos.x == curInstPos.x) && (prevInstPos.y == curInstPos.y) && (prevInstPos.z == curInstPos.z);
+                    bool sameTrunkPose = sameInstPos && (pR2.x == cR2.x) && (pR2.y == cR2.y) && (pR2.z == cR2.z);
+
+                    Texture1D<float4> windCurve1D = ResourceDescriptorHeap[windCurveSlot];
+                    SamplerState samp64 = SamplerDescriptorHeap[64];
+                    SamplerState samp65 = SamplerDescriptorHeap[65];
+                    SamplerState samp66 = SamplerDescriptorHeap[66];
+
+                    float  savedShelter  = 1.0f;
+                    float  savedWindFade = 1.0f;
+                    float3 savedWorldW2  = float3(0.0f, 0.0f, 0.0f);
+
+                    [loop]
+                    for (uint frame = 0u; frame < 2u; ++frame)
+                    {
+                        bool   isPrev = (frame != 0u);
+                        float3 fPos   = isPrev ? prevInstPos : curInstPos;
+                        float3 fR2    = isPrev ? pR2.xyz     : cR2.xyz;
+
+                        float shelter  = savedShelter;
+                        float windFade = savedWindFade;
+                        if (!isPrev || !sameInstPos)
+                        {
+                            float2 canopyTile = (fPos.xy - camWorldOff.xy - canopyOrig) * 1.953125e-03f;
+                            float  canopyMask = 0.0f;
+                            if (canopyTile.x >= 0.0f && canopyTile.y >= 0.0f && canopyTile.x < 2.0f && canopyTile.y < 2.0f)
+                            {
+                                uint tx = uint(canopyTile.x);
+                                uint ty = uint(canopyTile.y);
+                                uint tileSlot = canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu;
+                                Texture2D<float4> tileTex = ResourceDescriptorHeap[NonUniformResourceIndex(tileSlot)];
+                                float2 tuv = float2(frac(canopyTile.x), 1.0f - frac(canopyTile.y));
+                                canopyMask = tileTex.SampleLevel(samp65, tuv, 0.0f).y;
+                            }
+                            shelter = 1.0f - canopyMask;
+
+                            windFade = 1.0f;
+                            if (windFadeDist > 0.0f)
+                            {
+                                float camDist = length(fPos - camDistOrig);
+                                float fadeT   = saturate(mad(-(camDist - windFadeDist), propFadeInvRange, 1.0f));
+                                windFade = 1.0f - windCurve1D.SampleLevel(samp65, fadeT, 0.0f).z;
+                            }
+
+                            savedShelter  = shelter;
+                            savedWindFade = windFade;
+                        }
+
+                        // Unified instance-uniform wind field sampling (single copy in DXIL/I-cache!)
+                        float3 samplePos1 = mad(trunkLen * 0.8f, fR2, fPos) - camWorldOff;
+                        float3 samplePos2 = mad(trunkLen,        fR2, fPos) - camWorldOff;
+                        float3 worldW1    = float3(0.0f, 0.0f, 0.0f);
+                        float3 worldW2    = savedWorldW2;
+                        bool   needPass2  = (windFade < 1.0f) && !(isPrev && sameTrunkPose);
+                        uint   windPasses = needPass2 ? 2u : 1u;
+
+                        [loop]
+                        for (uint wp = 0u; wp < windPasses; ++wp)
+                        {
+                            bool   usePrevW = (wp == 0u) && isPrev;
+                            float3 sPos     = (wp == 0u) ? samplePos1 : samplePos2;
+                            float3 wRes     = eval_wind_field(sPos, usePrevW, tabA, windBuf, volBuf, samp64, samp66, cbC_64_z, propModeBit, propWindNonZero);
+                            if (wp == 0u)
+                                worldW1 = wRes;
+                            else
+                                worldW2 = wRes;
+                        }
+                        if (!isPrev)
+                        {
+                            savedWorldW2 = worldW2;
+                            cShelterCur  = shelter;
+                            cWindFadeCur = windFade;
+                            cWorldW1Cur  = worldW1;
+                            cWorldW2Cur  = worldW2;
+                        }
+                        else
+                        {
+                            cShelterPrev  = shelter;
+                            cWindFadePrev = windFade;
+                            cWorldW1Prev  = worldW1;
+                            cWorldW2Prev  = worldW2;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cCulled)
+        {
+            MeshVert z = (MeshVert)0;
+            z.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            verts[v] = z;
+            continue;
+        }
+
+        // Fetch vertex index from meshlet vertex list
+        uint vByteOff = vertStreamOff + (localV << 1);
+        uint vIdxWord = meshletBuf.buf.Load(min(meshletBuf.base + (vByteOff & 0x7ffffffcu), RAW_MAX_OFFSET));
+        uint vbIdx    = ((vByteOff & 2u) != 0u) ? (vIdxWord >> 16) : (vIdxWord & 65535u);
+
+        // Decode vertex position (24/24/16 packed with axis swizzle)
+        uint2 pRaw = vb.Load2(vb_addr(vbDesc0.x, vbIdx));
+        float p0   = mad(float(pRaw.x >> 8), posScale.x, posMin.x);
+        float p1   = mad(float((pRaw.x & 255u) | ((pRaw.y & 65535u) << 8)), posScale.y, posMin.y);
+        float p2   = mad(float(pRaw.y >> 16), posScale.z, posMin.z);
+
+        float3 rawLocalPos = (posSwz == 0u) ? float3(p2, p1, p0)
+                           : (posSwz == 1u) ? float3(p1, p2, p0)
+                                            : float3(p0, p1, p2);
+
+        // Decode local normal, tangent, and bitangent sign
+        uint ntWord = vb.Load(vb_addr(vbDesc0.z, vbIdx));
+        float3 rawLocalN;
+        float3 rawLocalT;
+        if (asint(ntWord) < 0)
+        {
+            rawLocalN = decode_oct(mad(float2(ntWord & 1023u, (ntWord >> 10) & 1023u), 0.00195503421f, -1.0f));
+            float ang = mad(float((ntWord >> 20) & 1023u), 0.00614192151f, -3.14159274f);
+            float sa, ca;
+            sincos(ang, sa, ca);
+            float s = (rawLocalN.z >= 0.0f) ? 1.0f : -1.0f;
+            float a = rcp(s + rawLocalN.z);
+            float b = rawLocalN.x * rawLocalN.y * a;
+            rawLocalT = float3(
+                mad(s * rawLocalN.x * rawLocalN.x * a - 1.0f, ca, -b * sa),
+                mad(s * b, ca, -(rawLocalN.y * rawLocalN.y * a - s) * sa),
+                mad(s * rawLocalN.x, ca, -rawLocalN.y * sa)
+            );
         }
         else
         {
-            uint2 pf = propBuf.buf.Load2(propBuf.base + 40u);
-            if ((pf.x & 1u) == 1u)
-            {
-                instSeed = pf.y;
-            }
-            else
-            {
-                uint hx = asuint(int(cR0.w * 10.0f)) * 0x915f77f5u;
-                uint hy = asuint(int(cR1.w * 10.0f)) * 0x915f77f5u + 1013904223u;
-                uint hz = asuint(int(cR2.w * 10.0f)) * 0x915f77f5u + 1013904223u;
-                uint ha = hy * hz + hx + 1013904223u;
-                uint hb = ha * hz + hy;
-                uint hc = ha * hb + hz;
-                instSeed = (ha ^ (ha >> 16)) + (hb ^ (hb >> 16)) * (hc ^ (hc >> 16));
-            }
+            rawLocalN = decode_oct(mad(float2(ntWord & 255u, (ntWord >> 8) & 255u), 0.00784313772f, -1.0f));
+            rawLocalT = decode_oct(mad(float2((ntWord >> 16) & 127u, (ntWord >> 23) & 127u), 0.0157480314f, -1.0f));
         }
+        float bitanSign = (((ntWord >> 30) & 1u) != 0u) ? -1.0f : 1.0f;
 
-        RawBuf globalCfg        = open_raw(tabA, 1600u);
-        float  windDistScale    = asfloat(globalCfg.buf.Load(globalCfg.base + 2032u));
-        float  propFadeStart    = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 52u)));
-        float  propFadeInvRange = asfloat(propTypeBuf.buf.Load(safe_addr(propTypeBuf.base, ptBase + 60u)));
-        float  windFadeDist     = windDistScale * propFadeStart;
-
-        RawBuf cbC      = open_cbv(tabC, 0u);
-        float  cbC_64_z = asfloat(cbC.buf.Load(cbC.base + 72u));
-        float4 cbC_80   = asfloat(cbC.buf.Load4(cbC.base + 80u));
-        float4 cbC_96   = asfloat(cbC.buf.Load4(cbC.base + 96u));
-        float3 cbC_112  = asfloat(cbC.buf.Load3(cbC.base + 112u));
-
-        float3 camWorldOff = asfloat(camCb.buf.Load3(camCb.base + 192u));
-        RawBuf canopyBuf   = open_raw(tabA, 2368u);
-        RawBuf propTreeBuf = open_raw(tabB, 0u);
-        RawBuf windBuf     = open_raw(tabA, 896u);
-        RawBuf volBuf      = open_raw(tabA, 2656u);
-        RawBuf timeBuf     = open_raw(tabA, 1760u);
-        Texture1D<float4> windCurve1D = ResourceDescriptorHeap[table_slot(tabB, FOLIAGE_WIND_CURVE_OFF)];
-        Texture2D<float4> noiseTex    = ResourceDescriptorHeap[table_slot(tabA, 3840u)];
-        SamplerState samp64 = SamplerDescriptorHeap[64];
-        SamplerState samp65 = SamplerDescriptorHeap[65];
-        SamplerState samp66 = SamplerDescriptorHeap[66];
-        SamplerState samp67 = SamplerDescriptorHeap[67];
-
-        // Hoist frame-invariant tree, branch, PRNG, and time data out of the 2-frame wind loop
-        uint treeDim;
-        propTreeBuf.buf.GetDimensions(treeDim);
-        uint  lastNodeIdx = (max(treeDim, propTreeBuf.base) - propTreeBuf.base) / 80u - 1u;
-        uint  lastNodeOff = lastNodeIdx * 80u;
-        uint  trunkHdr    = propTreeBuf.buf.Load(safe_addr(propTreeBuf.base, lastNodeOff));
-        float trunkLen    = f16tof32(trunkHdr >> 16);
-        uint  propModeBit = propBuf.buf.Load(propBuf.base + 40u) & 1u;
-
-        uint3  treeV    = pcg3d_tree_seed(instSeed);
-        float3 treeHash = float3(treeV) * INV_2_24;
-        float2 treeVf   = float2(treeV.xy);
-
-        uint   bOff  = branchIdx * 80u;
-        uint   bHdr  = propTreeBuf.buf.Load(safe_addr(propTreeBuf.base, bOff));
-        uint4  bP12  = propTreeBuf.buf.Load4(safe_addr(propTreeBuf.base, bOff + 12u));
-        float4 bP28  = asfloat(propTreeBuf.buf.Load4(safe_addr(propTreeBuf.base, bOff + 28u)));
-        float3 bAxV  = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 44u)));
-        float3 bOrig = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 56u)));
-        float3 bAxW  = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 68u)));
-
-        uint3  lfH1     = pcg3d_24(uint3(asuint(treeHash.x), asuint(treeHash.y), asuint(vtxCol.y)));
-        uint3  lfH2     = pcg3d_24(lfH1);
-        float2 lfUvBase = float2(lfH1.xy) * INV_2_24;
-        float2 lfDir    = normalize(mad(float2(lfH2.xy), INV_2_23, -1.0f));
-
-        float2 frameTimesO2Pi = asfloat(timeBuf.buf.Load2(timeBuf.base + 1544u)) * INV_2PI;
-        float2 canopyOrig     = asfloat(canopyBuf.buf.Load2(canopyBuf.base));
-        float3 camDistOrig    = (windFadeDist > 0.0f) ? asfloat(jitterBuf.buf.Load3(jitterBuf.base + 84u)) : float3(0.0f, 0.0f, 0.0f);
-        bool   sameInstPos    = (prevInstPos.x == curInstPos.x) && (prevInstPos.y == curInstPos.y) && (prevInstPos.z == curInstPos.z);
-        bool   sameTrunkPose  = sameInstPos && (pR2.x == cR2.x) && (pR2.y == cR2.y) && (pR2.z == cR2.z);
-
-        float3 localB = cross(curLocalT, curLocalN) * bitanSign;
-
-        float  savedShelter  = 1.0f;
-        float  savedWindFade = 1.0f;
-        float3 savedWorldW2  = float3(0.0f, 0.0f, 0.0f);
-        float3 curDelta      = float3(0.0f, 0.0f, 0.0f);
-        float3 prevDelta     = float3(0.0f, 0.0f, 0.0f);
-
-        [loop]
-        for (uint frame = 0u; frame < 2u; ++frame)
+        // Decode vertex color (R=branchIdx, G=leafSeed, B=leafWeight), vertex alpha, and UV
+        uint colAddr = vb_addr(vbDesc0.y, vbIdx);
+        float3 vtxCol;
+        if ((vbDesc0.y & 15u) == 6u)
         {
-            bool   isPrev = (frame != 0u);
-            float3 fPos   = isPrev ? prevInstPos  : curInstPos;
-            float3 fR0    = isPrev ? pR0.xyz      : cR0.xyz;
-            float3 fR1    = isPrev ? pR1.xyz      : cR1.xyz;
-            float3 fR2    = isPrev ? pR2.xyz      : cR2.xyz;
-            float3 fLoc   = isPrev ? prevLocalPos : curLocalPos;
-            float  fTime  = isPrev ? frameTimesO2Pi.y : frameTimesO2Pi.x;
+            uint c = vb.Load(colAddr);
+            vtxCol = float3(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u) * INV_255;
+        }
+        else
+        {
+            vtxCol = asfloat(vb.Load3(colAddr));
+        }
+        uint branchIdx = uint(mad(255.0f, vtxCol.x, 0.5f));
 
-            float shelter  = savedShelter;
-            float windFade = savedWindFade;
-            if (!isPrev || !sameInstPos)
-            {
-                float2 canopyTile = (fPos.xy - camWorldOff.xy - canopyOrig) * 1.953125e-03f;
-                float  canopyMask = 0.0f;
-                if (canopyTile.x >= 0.0f && canopyTile.y >= 0.0f && canopyTile.x < 2.0f && canopyTile.y < 2.0f)
-                {
-                    uint tx = uint(canopyTile.x);
-                    uint ty = uint(canopyTile.y);
-                    uint tileSlot = canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu;
-                    Texture2D<float4> tileTex = ResourceDescriptorHeap[NonUniformResourceIndex(tileSlot)];
-                    float2 tuv = float2(frac(canopyTile.x), 1.0f - frac(canopyTile.y));
-                    canopyMask = tileTex.SampleLevel(samp65, tuv, 0.0f).y;
-                }
-                shelter = 1.0f - canopyMask;
+        float vtxAlpha = float(vb.Load(vb_addr(alphaDesc, vbIdx)) >> 24) * INV_255;
 
-                windFade = 1.0f;
-                if (windFadeDist > 0.0f)
-                {
-                    float camDist = length(fPos - camDistOrig);
-                    float fadeT   = saturate(mad(-(camDist - windFadeDist), propFadeInvRange, 1.0f));
-                    windFade = 1.0f - windCurve1D.SampleLevel(samp65, fadeT, 0.0f).z;
-                }
-
-                savedShelter  = shelter;
-                savedWindFade = windFade;
-            }
-
-            float3 d = compute_frame_wind_delta(
-                isPrev, sameTrunkPose, savedWorldW2,
-                fPos, fR0, fR1, fR2, fLoc,
-                curLocalN, curLocalT, localB,
-                branchIdx, shelter, windFade,
-                lastNodeIdx, lastNodeOff, trunkHdr, trunkLen, propModeBit,
-                treeHash, treeVf, bHdr, bP12, bP28, bAxV, bOrig, bAxW,
-                lfUvBase, lfDir, vtxCol.z, fTime, frameTimesO2Pi.x,
-                tabA, camWorldOff, propTreeBuf, windBuf, volBuf,
-                windCurve1D, noiseTex, samp64, samp65, samp66, samp67,
-                cbC_64_z, cbC_80, cbC_96, cbC_112, propWindNonZero);
-
-            if (isPrev)
-                prevDelta = d;
-            else
-                curDelta = d;
+        uint   uvAddr = vb_addr(vbDesc0.w, vbIdx);
+        float2 uv;
+        if ((vbDesc0.w & 15u) == 2u)
+        {
+            uv = asfloat(vb.Load2(uvAddr));
+        }
+        else
+        {
+            uint p = vb.Load(uvAddr);
+            int2 s16 = int2(int(p << 16) >> 16, int(p) >> 16);
+            uv = max(float2(s16) * INV_32767, -1.0f) * uvScale;
         }
 
-        curLocalPos  += curDelta;
-        prevLocalPos += prevDelta;
+        // 4-bone linear blend skinning (skinned variant only)
+        float3 curLocalPos  = rawLocalPos;
+        float3 prevLocalPos = rawLocalPos;
+        float3 curLocalN    = rawLocalN;
+        float3 curLocalT    = rawLocalT;
+
+#if FOLIAGE_SKINNED
+        {
+            uint wRaw = vb.Load(vb_addr(wDesc, vbIdx));
+            float4 bw = float4(wRaw & 255u, (wRaw >> 8) & 255u, (wRaw >> 16) & 255u, wRaw >> 24) * INV_255;
+
+            uint4 bi;
+            if ((iDesc & 15u) == 5u)
+            {
+                uint iRaw = vb.Load(vb_addr(iDesc, vbIdx));
+                bi = uint4(iRaw & 255u, (iRaw >> 8) & 255u, (iRaw >> 16) & 255u, iRaw >> 24);
+            }
+            else
+            {
+                bi = vb.Load4(vb_addr(iDesc, vbIdx));
+            }
+            bi &= 4095u;
+
+            float4 cr0, cr1, cr2;
+            blend_bone_matrix(boneBuf, cCurBoneBase, bi, bw, cr0, cr1, cr2);
+            curLocalPos = float3(dot(cr0.xyz, rawLocalPos) + cr0.w,
+                                 dot(cr1.xyz, rawLocalPos) + cr1.w,
+                                 dot(cr2.xyz, rawLocalPos) + cr2.w);
+            curLocalN   = normalize(float3(dot(cr0.xyz, rawLocalN), dot(cr1.xyz, rawLocalN), dot(cr2.xyz, rawLocalN)));
+            curLocalT   = normalize(float3(dot(cr0.xyz, rawLocalT), dot(cr1.xyz, rawLocalT), dot(cr2.xyz, rawLocalT)));
+
+            float4 pr0, pr1, pr2;
+            blend_bone_matrix(boneBuf, cPrevBoneBase, bi, bw, pr0, pr1, pr2);
+            prevLocalPos = float3(dot(pr0.xyz, rawLocalPos) + pr0.w,
+                                  dot(pr1.xyz, rawLocalPos) + pr1.w,
+                                  dot(pr2.xyz, rawLocalPos) + pr2.w);
+        }
+#endif
+
+        // Phase 3: Per-vertex hierarchical branch bend & leaf flutter using instance-cached wind field
+        [branch]
+        if (!cSkipWind)
+        {
+            Texture1D<float4> windCurve1D = ResourceDescriptorHeap[windCurveSlot];
+            Texture2D<float4> noiseTex    = ResourceDescriptorHeap[noiseTexSlot];
+            SamplerState samp65 = SamplerDescriptorHeap[65];
+            SamplerState samp67 = SamplerDescriptorHeap[67];
+
+            uint   bOff  = branchIdx * 80u;
+            uint   bHdr  = propTreeBuf.buf.Load(safe_addr(propTreeBuf.base, bOff));
+            uint4  bP12  = propTreeBuf.buf.Load4(safe_addr(propTreeBuf.base, bOff + 12u));
+            float4 bP28  = asfloat(propTreeBuf.buf.Load4(safe_addr(propTreeBuf.base, bOff + 28u)));
+            float3 bAxV  = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 44u)));
+            float3 bOrig = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 56u)));
+            float3 bAxW  = asfloat(propTreeBuf.buf.Load3(safe_addr(propTreeBuf.base, bOff + 68u)));
+
+            uint3  lfH1     = pcg3d_24(uint3(asuint(cTreeHash.x), asuint(cTreeHash.y), asuint(vtxCol.y)));
+            uint3  lfH2     = pcg3d_24(lfH1);
+            float2 lfUvBase = float2(lfH1.xy) * INV_2_24;
+            float2 lfDir    = normalize(mad(float2(lfH2.xy), INV_2_23, -1.0f));
+
+            float3 localB    = cross(curLocalT, curLocalN) * bitanSign;
+            float3 curDelta  = float3(0.0f, 0.0f, 0.0f);
+            float3 prevDelta = float3(0.0f, 0.0f, 0.0f);
+
+            [loop]
+            for (uint frame = 0u; frame < 2u; ++frame)
+            {
+                bool   isPrev   = (frame != 0u);
+                float3 fR0      = isPrev ? pR0.xyz         : cR0.xyz;
+                float3 fR1      = isPrev ? pR1.xyz         : cR1.xyz;
+                float3 fR2      = isPrev ? pR2.xyz         : cR2.xyz;
+                float3 fLoc     = isPrev ? prevLocalPos    : curLocalPos;
+                float  fTime    = isPrev ? frameTimesO2Pi.y : frameTimesO2Pi.x;
+                float  shelter  = isPrev ? cShelterPrev    : cShelterCur;
+                float  windFade = isPrev ? cWindFadePrev   : cWindFadeCur;
+                float3 worldW1  = isPrev ? cWorldW1Prev    : cWorldW1Cur;
+                float3 worldW2  = isPrev ? cWorldW2Prev    : cWorldW2Cur;
+
+                float3 d = compute_frame_wind_delta(
+                    isPrev, worldW1, worldW2,
+                    fR0, fR1, fR2, fLoc,
+                    curLocalN, curLocalT, localB,
+                    branchIdx, shelter, windFade,
+                    lastNodeIdx, lastNodeOff, trunkHdr, trunkLen,
+                    cTreeHash, cTreeVf, bHdr, bP12, bP28, bAxV, bOrig, bAxW,
+                    lfUvBase, lfDir, vtxCol.z, fTime, frameTimesO2Pi.x,
+                    propTreeBuf, windBuf,
+                    windCurve1D, noiseTex, samp65, samp67,
+                    cbC_80, cbC_96, cbC_112);
+
+                if (isPrev)
+                    prevDelta = d;
+                else
+                    curDelta = d;
+            }
+
+            curLocalPos  += curDelta;
+            prevLocalPos += prevDelta;
+        }
+
+        // Phase 4: Final world, view, current-clip, and previous-clip transforms
+        float3 curWorldPos  = curLocalPos.x * cR0.xyz + curLocalPos.y * cR1.xyz + curLocalPos.z * cR2.xyz + curInstPos;
+        float3 prevWorldPos = prevLocalPos.x * pR0.xyz + prevLocalPos.y * pR1.xyz + prevLocalPos.z * pR2.xyz + prevInstPos;
+
+        float3 worldN = curLocalN.x * cR0.xyz + curLocalN.y * cR1.xyz + curLocalN.z * cR2.xyz;
+        float3 worldT = curLocalT.x * cR0.xyz + curLocalT.y * cR1.xyz + curLocalT.z * cR2.xyz;
+        float3 worldB = cross(worldT, worldN) * bitanSign;
+
+        float3 viewPos  = curWorldPos.x * vR0 + curWorldPos.y * vR1 + curWorldPos.z * vR2 + vR3;
+        float4 curClip  = curWorldPos.x * vp0 + curWorldPos.y * vp1 + curWorldPos.z * vp2 + vp3;
+        float4 prevClip = prevWorldPos.x * pvp0 + prevWorldPos.y * pvp1 + prevWorldPos.z * pvp2 + pvp3;
+
+        MeshVert o;
+        o.pos       = curClip;
+        o.uv        = float4(uv.x, uv.y, 1.0f, 1.0f);
+        o.worldN    = worldN;
+        o.instAlpha = cInstAlpha;
+        o.viewPos   = viewPos;
+        o.worldT    = worldT;
+        o.worldB    = worldB;
+        o.worldPos  = curWorldPos;
+        o.matBranch = cInstId | ((branchIdx << 16) & 0x00ff0000u);
+        o.color1    = float4(instTint, tintA * vtxAlpha);
+        o.prevPos   = float4(prevClip.x * 0.5f * jitterScale.x,
+                             prevClip.y * -0.5f * jitterScale.y,
+                             prevClip.z,
+                             prevClip.w);
+        verts[v] = o;
     }
-
-    // Phase 4: Final world, view, current-clip, and previous-clip transforms
-    float3 curWorldPos  = curLocalPos.x * cR0.xyz + curLocalPos.y * cR1.xyz + curLocalPos.z * cR2.xyz + curInstPos;
-    float3 prevWorldPos = prevLocalPos.x * pR0.xyz + prevLocalPos.y * pR1.xyz + prevLocalPos.z * pR2.xyz + prevInstPos;
-
-    float3 worldN = curLocalN.x * cR0.xyz + curLocalN.y * cR1.xyz + curLocalN.z * cR2.xyz;
-    float3 worldT = curLocalT.x * cR0.xyz + curLocalT.y * cR1.xyz + curLocalT.z * cR2.xyz;
-    float3 worldB = cross(worldT, worldN) * bitanSign;
-
-    float3 vR0 = asfloat(camCb.buf.Load3(camCb.base));
-    float3 vR1 = asfloat(camCb.buf.Load3(camCb.base + 16u));
-    float3 vR2 = asfloat(camCb.buf.Load3(camCb.base + 32u));
-    float3 vR3 = asfloat(camCb.buf.Load3(camCb.base + 48u));
-    float3 viewPos = curWorldPos.x * vR0 + curWorldPos.y * vR1 + curWorldPos.z * vR2 + vR3;
-
-    float4 vp0 = asfloat(camCb.buf.Load4(camCb.base + 352u));
-    float4 vp1 = asfloat(camCb.buf.Load4(camCb.base + 368u));
-    float4 vp2 = asfloat(camCb.buf.Load4(camCb.base + 384u));
-    float4 vp3 = asfloat(camCb.buf.Load4(camCb.base + 400u));
-    float4 curClip = curWorldPos.x * vp0 + curWorldPos.y * vp1 + curWorldPos.z * vp2 + vp3;
-
-    float4 pvp0 = asfloat(camCb.buf.Load4(camCb.base + 416u));
-    float4 pvp1 = asfloat(camCb.buf.Load4(camCb.base + 432u));
-    float4 pvp2 = asfloat(camCb.buf.Load4(camCb.base + 448u));
-    float4 pvp3 = asfloat(camCb.buf.Load4(camCb.base + 464u));
-    float4 prevClip = prevWorldPos.x * pvp0 + prevWorldPos.y * pvp1 + prevWorldPos.z * pvp2 + pvp3;
-
-    float2 jitterScale = asfloat(jitterBuf.buf.Load2(jitterBuf.base + 68u));
-
-    MeshVert o;
-    o.pos       = curClip;
-    o.uv        = float4(uv.x, uv.y, 1.0f, 1.0f);
-    o.worldN    = worldN;
-    o.instAlpha = instAlpha;
-    o.viewPos   = viewPos;
-    o.worldT    = worldT;
-    o.worldB    = worldB;
-    o.worldPos  = curWorldPos;
-    o.matBranch = instId | ((branchIdx << 16) & 0x00ff0000u);
-    o.color1    = float4(instTint, tintA * vtxAlpha);
-    o.prevPos   = float4(prevClip.x * 0.5f * jitterScale.x,
-                         prevClip.y * -0.5f * jitterScale.y,
-                         prevClip.z,
-                         prevClip.w);
-    verts[tid] = o;
 }

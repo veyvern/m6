@@ -11,4 +11,5 @@
 #define FOLIAGE_WIND_CURVE_OFF 352u
 #define FOLIAGE_CAM_CBV_OFF    384u
 
+#include "view_heap_layout.hlsli"
 #include "foliage_mesh_common.hlsli"

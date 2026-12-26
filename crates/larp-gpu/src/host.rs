@@ -1408,7 +1408,15 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let wc_fed = [
+        crate::heapfeed::DIRECT_WC_STATS[0].swap(0, Ordering::Relaxed),
+        crate::heapfeed::DIRECT_WC_STATS[1].swap(0, Ordering::Relaxed),
+    ];
+    let wc_slots = [
+        crate::shadow::WC_DIRECT_UPLOADS[0].swap(0, Ordering::Relaxed),
+        crate::shadow::WC_DIRECT_UPLOADS[1].swap(0, Ordering::Relaxed),
+    ];
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && wc_fed == [0, 0] && wc_slots == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1428,7 +1436,7 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; the fed heap's \
-         copies sent early, before a submission, {:.1} times",
+         copies sent early, before a submission, {:.1} times; rebar_wc direct (MB): fed {:.1} ({:.2}), wcslots {:.1} ({:.2})",
         h.0,
         h.1,
         o.0,
@@ -1442,6 +1450,10 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
         n(EARLY_SENDS.swap(0, Ordering::Relaxed)),
+        n(wc_fed[0]),
+        mb(wc_fed[1]),
+        n(wc_slots[0]),
+        mb(wc_slots[1]),
     );
 }
 
@@ -12153,6 +12165,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            wc_sfence();
             #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
@@ -12190,6 +12203,9 @@ impl Host {
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
+        if !ends.is_empty() {
+            wc_sfence();
+        }
         for &end in ends {
             #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::sending(self, queue);
@@ -20718,6 +20734,71 @@ impl Host {
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
+    /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` heap (`lead + size` bytes) with persistent
+    /// CPU write-combined mapping for the placed buffer (`Sprint 42A` Tier 2).
+    /// Returns `None` if `GPUUploadHeapSupported` is false or D3D12 rejects
+    /// placed UAV / mapping on `GPU_UPLOAD` (caller falls back to `DEFAULT`).
+    #[track_caller]
+    pub(crate) fn gpu_upload_uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: plain feature-support query.
+        let ok = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if ok.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let total = lead.saturating_add(size).max(1);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: total,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on live device.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, lead, "fed graphics heap: GPU_UPLOAD CreateHeap refused, falling back to DEFAULT");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, lead, size) else {
+            tracing::warn!(size, lead, "fed graphics heap: GPU_UPLOAD placed UAV refused, falling back to DEFAULT");
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: persistent CPU write-only map (empty read range) on GPU_UPLOAD buffer.
+        if unsafe { buffer.Map(0, Some(&empty), Some(&mut data)) }.is_err() || data.is_null() {
+            tracing::warn!(size, lead, "fed graphics heap: GPU_UPLOAD Map failed, falling back to DEFAULT");
+            return None;
+        }
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, GPU_UPLOAD placed heap", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
+    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
     /// own in the card's memory, `lead + size` bytes, running to its end,
     /// with the heap: the buffer's bytes are the heap's, so a further buffer
@@ -20786,6 +20867,99 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+/// Flushes the calling core's Write-Combining (WC) store buffers so direct
+/// CPU writes to `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM are globally visible to
+/// the GPU before `ExecuteCommandLists`.
+#[inline]
+pub(crate) fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is guaranteed on x86_64 (SSE2 baseline).
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// Write-only streaming copy from readable host memory `src` into
+/// write-combined (`GPU_UPLOAD`) VRAM `dst` without issuing `_mm_sfence()`
+/// (caller issues [`wc_sfence`] once after a batch of ranges).
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for
+/// writes of `len` bytes, and the ranges must not overlap.
+pub(crate) unsafe fn wc_stream_copy_nofence(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { wc_stream_copy_avx2(dst, src, len) };
+            return;
+        }
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
+/// Write-only streaming copy from readable host memory `src` into
+/// write-combined (`GPU_UPLOAD`) VRAM `dst`, using non-temporal AVX2 stores
+/// when available and finishing with [`wc_sfence`]. Never reads from `dst`.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for
+/// writes of `len` bytes, and the ranges must not overlap.
+pub(crate) unsafe fn wc_stream_copy(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    unsafe { wc_stream_copy_nofence(dst, src, len) };
+    wc_sfence();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn wc_stream_copy_avx2(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let mis = (dst as usize) & 31;
+    if mis != 0 {
+        let head = (32 - mis).min(len);
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        dst = unsafe { dst.add(head) };
+        src = unsafe { src.add(head) };
+        len -= head;
+    }
+    while len >= 128 {
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        unsafe {
+            let v = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
     }
 }
 
@@ -22249,6 +22423,167 @@ mod fault_address_tests {
         assert_eq!(ends, vec![3, 5]);
         ends.retain(|&end| end < lists.len());
         assert_eq!(ends, vec![3]);
+    }
+
+    #[test]
+    fn sprint42a_gpu_upload_placed_uav_and_wc_visibility_on_rtx4050() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            .expect("CreateDXGIFactory2");
+        let mut dev: Option<ID3D12Device> = None;
+        for idx in 0..8u32 {
+            let Ok(ad) = (unsafe { factory.EnumAdapters1(idx) }) else { break };
+            let desc = unsafe { ad.GetDesc1() }.unwrap();
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            if unsafe { D3D12CreateDevice(&ad, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_ok() {
+                break;
+            }
+        }
+        let dev = dev.expect("hardware D3D12 device");
+        let mut opt16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        unsafe {
+            dev.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut opt16).cast(),
+                size_of_val(&opt16) as u32,
+            )
+            .expect("CheckFeatureSupport OPTIONS16");
+        }
+        assert!(opt16.GPUUploadHeapSupported.as_bool(), "GPUUploadHeapSupported must be true on RTX 4050");
+
+        const LEAD: u64 = 128 << 10;
+        const SIZE: u64 = 512 << 10;
+        let hdesc = D3D12_HEAP_DESC {
+            SizeInBytes: LEAD + SIZE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&hdesc, &mut heap) }.expect("CreateHeap(GPU_UPLOAD, ALLOW_ONLY_BUFFERS)");
+        let heap = heap.unwrap();
+
+        let place_uav = |from: u64, bytes: u64| -> ID3D12Resource {
+            let rdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe { dev.CreatePlacedResource(&heap, from, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }
+                .unwrap_or_else(|e| panic!("CreatePlacedResource(GPU_UPLOAD, UAV, from={from:#x}) failed: {e}"));
+            res.unwrap()
+        };
+        let main_buf = place_uav(LEAD, SIZE);
+        let alias0 = place_uav(0, LEAD + SIZE);
+        let alias64k = place_uav(64 << 10, (64 << 10) + SIZE);
+
+        // Persistent write-only Map() on placed GPU_UPLOAD UAV buffer.
+        let mut wc_ptr = std::ptr::null_mut();
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        unsafe { main_buf.Map(0, Some(&empty), Some(&mut wc_ptr)) }.expect("Map(main_buf GPU_UPLOAD)");
+        assert!(!wc_ptr.is_null());
+
+        // Stream an unaligned + large pattern via wc_stream_copy + wc_sfence.
+        let pattern: Vec<u8> = (0..4096usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        const TEST_OFF: usize = 37;
+        unsafe { wc_stream_copy(wc_ptr.cast::<u8>().add(TEST_OFF), pattern.as_ptr(), pattern.len()) };
+
+        // Also test committed GPU_UPLOAD wcslots-style UAV buffer + unaligned direct WC write.
+        let wc_rdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64 << 10,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut slot_buf: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &wc_rdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut slot_buf,
+            )
+            .expect("CreateCommittedResource(GPU_UPLOAD, UAV)");
+        }
+        let slot_buf = slot_buf.unwrap();
+        let mut slot_ptr = std::ptr::null_mut();
+        unsafe { slot_buf.Map(0, Some(&empty), Some(&mut slot_ptr)) }.expect("Map(slot_buf)");
+        unsafe { wc_stream_copy(slot_ptr.cast::<u8>().add(768), pattern.as_ptr(), pattern.len()) };
+
+        // Readback buffer (4 slices of 4096 B: main, alias0, alias64k, slot_buf).
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4 * 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .expect("CreateCommittedResource(READBACK)");
+        }
+        let rb = rb.unwrap();
+
+        let qdesc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+        let queue: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&qdesc) }.expect("CreateCommandQueue");
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.expect("CreateCommandAllocator");
+        let list: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.expect("CreateCommandList");
+        unsafe {
+            list.CopyBufferRegion(&rb, 0, &main_buf, TEST_OFF as u64, 4096);
+            list.CopyBufferRegion(&rb, 4096, &alias0, LEAD + TEST_OFF as u64, 4096);
+            list.CopyBufferRegion(&rb, 8192, &alias64k, (64 << 10) + TEST_OFF as u64, 4096);
+            list.CopyBufferRegion(&rb, 12288, &slot_buf, 768, 4096);
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let ev = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, ev).expect("SetEventOnCompletion");
+            WaitForSingleObject(ev, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+        }
+
+        let mut rb_ptr = std::ptr::null_mut();
+        let rr = D3D12_RANGE { Begin: 0, End: 4 * 4096 };
+        unsafe { rb.Map(0, Some(&rr), Some(&mut rb_ptr)) }.expect("Map(rb)");
+        let got = unsafe { std::slice::from_raw_parts(rb_ptr.cast::<u8>(), 4 * 4096) };
+        assert_eq!(&got[0..4096], &pattern[..], "main placed GPU_UPLOAD UAV mismatch");
+        assert_eq!(&got[4096..8192], &pattern[..], "alias0 (offset 0) placed GPU_UPLOAD UAV mismatch");
+        assert_eq!(&got[8192..12288], &pattern[..], "alias64k (offset 64K) placed GPU_UPLOAD UAV mismatch");
+        assert_eq!(&got[12288..16384], &pattern[..], "committed GPU_UPLOAD wcslots UAV mismatch");
+        eprintln!("SPRINT42A RTX4050 HARDWARE PROOF PASS: GPU_UPLOAD placed UAV (LEAD + alias0 + alias64k) + committed wcslots UAV + wc_stream_copy/sfence 100% byte-exact!");
     }
 }
 

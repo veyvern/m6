@@ -59,6 +59,11 @@ pub(crate) struct Shadow {
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
+    /// Persistent write-only CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` pointer for
+    /// direct ReBAR WC uploads (`wcslots` Tier 1 and `Shadow::fed` Tier 2).
+    /// Kept strictly separate from `data` so legacy CPU-read/snapshot paths
+    /// never read back from write-combined VRAM.
+    wc_data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -2187,6 +2192,7 @@ impl Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
             data,
+            wc_data: std::ptr::null_mut(),
             gpu,
             start,
             len,
@@ -2277,17 +2283,21 @@ impl Shadow {
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
         let mut slot = None;
+        let mut wc_data = std::ptr::null_mut();
         let pooled = pooled.or_else(|| {
             if !taken || readback.is_some() || len > crate::wcslots::MOST {
                 return None;
             }
-            let (s, buffer, _data) = crate::wcslots::take(len, |bytes| {
+            let (s, buffer, data) = crate::wcslots::take(len, |bytes| {
                 if crate::cardmem::figures().is_some_and(|f| f.used > f.budget + (128 << 20)) {
                     return None;
                 }
                 host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)
             })?;
             slot = Some(s);
+            if crate::perf_flags::opt_gpu_upload_wcslots() {
+                wc_data = data;
+            }
             Some(buffer)
         });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
@@ -2313,6 +2323,7 @@ impl Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.wc_data = wc_data;
         shadow.slot = slot;
         shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -2359,16 +2370,32 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let h = host()?;
+        let (buffer, heap, wc_data) = if crate::perf_flags::opt_gpu_upload_heapfeed()
+            && let Some((b, hp, ptr)) = h.gpu_upload_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (b, hp, ptr)
+        } else {
+            let (b, hp) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (b, hp, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.wc_data = wc_data;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Persistent write-only `GPU_UPLOAD` CPU mapping for direct ReBAR WC
+    /// writes, if active on this copy (`wcslots` Tier 1 or `Shadow::fed` Tier 2).
+    #[inline]
+    pub(crate) fn wc_ptr(&self) -> Option<*mut u8> {
+        (!self.wc_data.is_null()).then_some(self.wc_data)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2483,13 +2510,17 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, slot) = match slotted {
-            Some((slot, buffer, _data)) => (buffer, Some(slot)),
+        let (buffer, slot, wc_data) = match slotted {
+            Some((slot, buffer, data)) => (
+                buffer,
+                Some(slot),
+                if crate::perf_flags::opt_gpu_upload_wcslots() { data } else { std::ptr::null_mut() },
+            ),
             None => {
                 let size = len.next_multiple_of(1 << 16);
                 let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-                (buffer, None)
+                (buffer, None, std::ptr::null_mut())
             }
         };
         let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
@@ -2497,6 +2528,7 @@ impl Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.wc_data = wc_data;
         shadow.slot = slot;
         shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -4151,6 +4183,61 @@ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Direct ReBAR `GPU_UPLOAD` `wcslots` uploads bypassing staging + `copy_queue`:
+/// `[count, bytes]` (`LARP_OPT_GPU_UPLOAD_WCSLOTS`).
+pub(crate) static WC_DIRECT_UPLOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Per-shadow striped locks serializing concurrent direct WC writes to the same
+/// `wcslots` buffer without taking the global `OWNED_SENDS` lock.
+static WC_DIRECT_LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+/// Streams `shadow`'s title bytes directly into its persistent ReBAR
+/// `GPU_UPLOAD` `wcslots` mapping via L1-hot TLS buffer + AVX2 non-temporal
+/// WC stores + `_mm_sfence()`, bypassing staging RAM and `copy_queue`.
+fn wc_direct_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let Some(wc_dst) = shadow.wc_ptr() else {
+        return;
+    };
+    debug_assert!(shadow.readback.is_none());
+    let len = shadow.len as usize;
+    let stripe = ((Arc::as_ptr(shadow) as usize) >> 6) & (WC_DIRECT_LOCKS.len() - 1);
+    let _guard = WC_DIRECT_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        let slice = &mut buf[..len];
+        if !crate::host::read_title(shadow.start as *const u8, slice) {
+            slice.fill(0);
+        }
+        // SAFETY: `wc_dst` is mapped `GPU_UPLOAD` VRAM of at least `len` bytes,
+        // disjoint from `slice`; finishes with `_mm_sfence()`.
+        unsafe { crate::host::wc_stream_copy(wc_dst, slice.as_ptr(), len) };
+        match &shadow.uploaded {
+            Some(object) => {
+                let sent_why = match why {
+                    Upload::First => crate::bufobj::Sent::First,
+                    Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                };
+                crate::bufobj::sent(object, sent_why, slice);
+            }
+            None => {
+                if !matches!(why, Upload::Readback) {
+                    let i = why as usize * 2;
+                    OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                    OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    WC_DIRECT_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+    WC_DIRECT_UPLOADS[1].fetch_add(shadow.len, Ordering::Relaxed);
+}
+
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
 /// write lock, before the copy is stored in the table and before that lock
@@ -4200,6 +4287,10 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.wc_ptr().is_some() && shadow.readback.is_none() {
+        wc_direct_upload(shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4968,7 +5059,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_wc = first && copy.wc_ptr().is_some() && copy.readback.is_none();
+            let sends = if first && !direct_wc && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4999,11 +5091,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            if direct_wc {
+                // Flush initial bytes into ReBAR GPU_UPLOAD VRAM before publishing
+                // `entry.shadow` so any subsequent reader/writer observes them first.
+                wc_direct_upload(&copy, Upload::First);
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
+                None if first && !direct_wc => no_upload(&copy),
                 None => {}
             }
             if let Some(old) = old {

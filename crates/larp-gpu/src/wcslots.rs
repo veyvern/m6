@@ -107,6 +107,7 @@ pub(crate) fn take(
         // any more (its last copy went after them).
         let data = unsafe { c.data.add(at as usize) };
         unsafe { std::ptr::write_bytes(data, 0, width as usize) };
+        crate::host::wc_sfence();
         return Some((Slot { chunk, at, width }, c.buffer.clone(), data));
     }
     let fits = slots.chunks.last().is_some_and(|c| c.next + width <= CHUNK);

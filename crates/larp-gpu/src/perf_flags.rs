@@ -83,6 +83,26 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_gpu_upload_wcslots() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_GPU_UPLOAD_WCSLOTS",
+        "ReBAR GPU_UPLOAD direct WC writes for wcslots taken/uploaded buffers",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_gpu_upload_heapfeed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_GPU_UPLOAD_HEAPFEED",
+        "ReBAR GPU_UPLOAD direct WC writes for Shadow::fed graphics heap",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -104,5 +124,13 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn sprint42a_gpu_upload_kill_switches_default_on_and_respect_zero() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(!flag_on(Some(OsStr::new("0"))));
+        assert!(!flag_on(Some(OsStr::new("off"))));
     }
 }

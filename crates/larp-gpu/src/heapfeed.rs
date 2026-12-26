@@ -218,7 +218,14 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Persistent `GPU_UPLOAD` CPU write-combined base pointer (`0` when using
+    /// `DEFAULT` heap + `copy_queue` staging).
+    wc_data: usize,
 }
+
+/// Direct ReBAR `GPU_UPLOAD` fed-heap writes bypassing staging + `copy_queue`:
+/// `[pieces, bytes]` (`LARP_OPT_GPU_UPLOAD_HEAPFEED`).
+pub(crate) static DIRECT_WC_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
@@ -351,6 +358,82 @@ fn uploads_made(arena: bool, bytes: u64) {
     let i = usize::from(!arena);
     MADE[i].fetch_add(1, Ordering::Relaxed);
     MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Streams `[src, src + len)` of title memory into write-combined VRAM `dst_wc`
+/// via an L2-hot 64 KiB thread-local bounce buffer and AVX2 non-temporal WC
+/// stores, never reading back from `dst_wc`.
+fn take_wc(src: usize, dst_wc: *mut u8, len: usize) {
+    const CHUNK: usize = 64 << 10;
+    thread_local! {
+        static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BOUNCE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let cap = len.min(CHUNK);
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        let mut off = 0usize;
+        while off < len {
+            let n = (len - off).min(CHUNK);
+            take(src + off, buf.as_mut_ptr(), n);
+            // SAFETY: `dst_wc + off` is mapped `GPU_UPLOAD` VRAM of at least `n` bytes,
+            // disjoint from `buf`.
+            unsafe { crate::host::wc_stream_copy_nofence(dst_wc.add(off), buf.as_ptr(), n) };
+            off += n;
+        }
+    });
+}
+
+/// Pure helper writing `[from, to)` (relative to `start`) directly to `dst_wc`
+/// and optionally updating `model`, skipping `cards_own` ranges.
+#[cfg(test)]
+fn direct_wc_write_range(
+    start: usize,
+    from: usize,
+    to: usize,
+    dst_wc: *mut u8,
+    cards_own: &[(usize, usize)],
+    mut model: Option<&mut [u8]>,
+    mut read_fn: impl FnMut(usize, *mut u8, usize),
+) -> usize {
+    let mut written = 0usize;
+    for (a, b) in outside(from, to, cards_own) {
+        let n = b - a;
+        let rel = a - start;
+        if let Some(m) = model.as_deref_mut() {
+            let slot = &mut m[rel..rel + n];
+            read_fn(a, slot.as_mut_ptr(), n);
+            // SAFETY: `dst_wc + rel` has at least `n` bytes, disjoint from `slot`.
+            unsafe { crate::host::wc_stream_copy_nofence(dst_wc.add(rel), slot.as_ptr(), n) };
+        } else {
+            const CHUNK: usize = 64 << 10;
+            thread_local! {
+                static BOUNCE_TEST: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            BOUNCE_TEST.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let cap = n.min(CHUNK);
+                if buf.len() < cap {
+                    buf.resize(cap, 0);
+                }
+                let mut off = 0usize;
+                while off < n {
+                    let k = (n - off).min(CHUNK);
+                    read_fn(a + off, buf.as_mut_ptr(), k);
+                    // SAFETY: `dst_wc + rel + off` has at least `k` bytes, disjoint from `buf`.
+                    unsafe { crate::host::wc_stream_copy_nofence(dst_wc.add(rel + off), buf.as_ptr(), k) };
+                    off += k;
+                }
+            });
+        }
+        written += n;
+    }
+    if written > 0 {
+        crate::host::wc_sfence();
+    }
+    written
 }
 
 /// Copies `len` bytes of title memory at `src` into `dst` (upload memory
@@ -698,6 +781,40 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(wc_ptr) = shadow.wc_ptr() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            let mut model = vec![0u8; end - start];
+            take(start, model.as_mut_ptr(), end - start);
+            // SAFETY: `wc_ptr` maps the full `end - start` GPU_UPLOAD buffer.
+            unsafe { crate::host::wc_stream_copy(wc_ptr, model.as_ptr(), end - start) };
+            feed.model = Some(model);
+        } else {
+            take_wc(start, wc_ptr, end - start);
+            crate::host::wc_sfence();
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            take_wc(start, wc_ptr, end - start);
+            crate::host::wc_sfence();
+        }
+        DIRECT_WC_STATS[0].fetch_add(1, Ordering::Relaxed);
+        DIRECT_WC_STATS[1].fetch_add((end - start) as u64, Ordering::Relaxed);
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), wc_data: wc_ptr as usize });
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD buffer in the card's memory, fed directly via \
+             ReBAR WC writes (zero copy queue); nothing compared, nothing fetched back, no guards"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -735,7 +852,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), wc_data: 0 });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -972,7 +1089,60 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let heap_end = heap.end;
+        let wc_data = heap.wc_data;
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap_end));
+        if wc_data != 0 {
+            if from < to {
+                let dst_wc = wc_data as *mut u8;
+                let mut kept = 0usize;
+                let mut piece_count = 0u64;
+                let pieces = outside(from, to, &feed.cards_own);
+                for (a, b) in pieces {
+                    let n = b - a;
+                    let rel = a - start;
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        let slot = &mut model[rel..rel + n];
+                        take(a, slot.as_mut_ptr(), n);
+                        // SAFETY: `dst_wc + rel` is mapped GPU_UPLOAD VRAM of at least `n` bytes.
+                        unsafe { crate::host::wc_stream_copy_nofence(dst_wc.add(rel), slot.as_ptr(), n) };
+                        follow.stated(a, b, event, model, start);
+                    } else {
+                        // SAFETY: `dst_wc + rel` is mapped GPU_UPLOAD VRAM of at least `n` bytes.
+                        take_wc(a, unsafe { dst_wc.add(rel) }, n);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    {
+                        // SAFETY: `dst_wc + rel` is mapped GPU_UPLOAD VRAM of at least `n` bytes.
+                        take_wc(a, unsafe { dst_wc.add(rel) }, n);
+                    }
+                    kept += n;
+                    piece_count += 1;
+                    #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                    {
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, n as u64);
+                    }
+                }
+                if kept > 0 {
+                    crate::host::wc_sfence();
+                    DIRECT_WC_STATS[0].fetch_add(piece_count, Ordering::Relaxed);
+                    DIRECT_WC_STATS[1].fetch_add(kept as u64, Ordering::Relaxed);
+                }
+                #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+                {
+                    let passed = to - from;
+                    if kept < passed {
+                        count(REFUSED, 1);
+                        count(REFUSED + 1, (passed - kept) as u64);
+                    }
+                }
+            }
+            drop(feed);
+            #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
+            count(HELD_US, held.elapsed().as_micros() as u64);
+            return;
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -2821,5 +2991,55 @@ mod tests {
         assert_eq!(staged_offset(100, 23, true, 99, 8), None);
         assert_eq!(staged_offset(100, 23, false, 123, 1), None);
         assert_eq!(staged_offset(100, 23, false, 120, 3), Some(20));
+    }
+
+    #[test]
+    fn sprint42a_direct_wc_write_matches_model_and_skips_cards_own() {
+        let start = 0x10_0000usize;
+        let len = 0x4000usize;
+        let src_mem: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8).collect();
+        let mut wc_buf = vec![0xAAu8; len];
+        let mut model = vec![0xAAu8; len];
+        let own = [(start + 0x1000, start + 0x1800), (start + 0x2400, start + 0x2500)];
+
+        let wrote = direct_wc_write_range(
+            start,
+            start + 37,
+            start + 0x3123,
+            wc_buf.as_mut_ptr(),
+            &own,
+            Some(&mut model),
+            |addr, dst, n| {
+                let off = addr - start;
+                // SAFETY: test-local disjoint vectors.
+                unsafe { std::ptr::copy_nonoverlapping(src_mem.as_ptr().add(off), dst, n) };
+            },
+        );
+        assert_eq!(wrote, (0x3123 - 37) - 0x800 - 0x100);
+        assert_eq!(wc_buf, model, "direct WC VRAM buffer must match diagnostics model byte-for-byte");
+        // Verify cards_own ranges were never touched.
+        assert!(wc_buf[0x1000..0x1800].iter().all(|&b| b == 0xAA));
+        assert!(wc_buf[0x2400..0x2500].iter().all(|&b| b == 0xAA));
+        // Verify announced non-cards_own bytes match source exactly.
+        assert_eq!(&wc_buf[37..0x1000], &src_mem[37..0x1000]);
+        assert_eq!(&wc_buf[0x1800..0x2400], &src_mem[0x1800..0x2400]);
+        assert_eq!(&wc_buf[0x2500..0x3123], &src_mem[0x2500..0x3123]);
+
+        // Also test no-model (non-diagnostics) path matches byte-for-byte.
+        let mut wc_buf2 = vec![0xAAu8; len];
+        let wrote2 = direct_wc_write_range(
+            start,
+            start + 37,
+            start + 0x3123,
+            wc_buf2.as_mut_ptr(),
+            &own,
+            None,
+            |addr, dst, n| {
+                let off = addr - start;
+                unsafe { std::ptr::copy_nonoverlapping(src_mem.as_ptr().add(off), dst, n) };
+            },
+        );
+        assert_eq!(wrote2, wrote);
+        assert_eq!(wc_buf2, wc_buf);
     }
 }

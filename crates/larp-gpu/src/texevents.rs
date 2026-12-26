@@ -2334,17 +2334,17 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
-/// submission finished), with the texture each showed: the drain makes
-/// each null if it still shows it and its linger is still over then
-/// ([`linger_over`]). One held on its released texture stays
-/// until its hold ends (the flip makes it), and so does one the title freed
-/// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
-/// made from a record since is not among them.
-pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+/// submission finished), with the texture each showed, draining at most `limit`
+/// ready slots per call so a streaming-turn burst spreads smoothly across
+/// submissions without dropping any pending lingered entries.
+pub(crate) fn lingered_capped(finished: u64, limit: usize) -> Vec<(u64, Arc<Hosted>)> {
+    lingered_capped_at(finished, crate::frame::current(), limit)
+}
+
+fn lingered_capped_at(finished: u64, frame: u64, limit: usize) -> Vec<(u64, Arc<Hosted>)> {
+    if limit == 0 || LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
-    let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2353,7 +2353,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
-        while i < all.len() {
+        while i < all.len() && over.len() < limit {
             let (number, since, handle, _) = &all[i];
             if *number <= finished
                 && since + LINGER_FRAMES <= frame
@@ -5393,5 +5393,38 @@ mod slots_showing_batch_tests {
             q.unbind.retain(|(h, _)| *h != slot_a && *h != slot_b);
         });
         assert_eq!(h_a.sent.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn lingered_capped_respects_budget_and_carries_remainder() {
+        let h1 = test_hosted();
+        let h2 = test_hosted();
+        let h3 = test_hosted();
+        let (s1, s2, s3) = (0x8000_0001u64, 0x8000_0002u64, 0x8000_0003u64);
+        let ready_frame = super::LINGER_FRAMES.saturating_add(10);
+        {
+            let mut all = super::LINGER.lock().unwrap_or_else(|e| e.into_inner());
+            all.push((1, 0, s1, h1.clone()));
+            all.push((1, 0, s2, h2.clone()));
+            all.push((1, 0, s3, h3.clone()));
+            super::LINGERING.fetch_add(3, Relaxed);
+        }
+
+        // Limit=0 drains nothing.
+        assert!(super::lingered_capped_at(10, ready_frame, 0).is_empty());
+
+        // Limit=2 drains exactly 2 and leaves 1 carried over for the next call.
+        let batch1 = super::lingered_capped_at(10, ready_frame, 2);
+        assert_eq!(batch1.len(), 2);
+
+        let batch2 = super::lingered_capped_at(10, ready_frame, 2);
+        let mut all_handles: Vec<u64> = batch1
+            .iter()
+            .chain(batch2.iter())
+            .map(|(h, _)| *h)
+            .filter(|h| matches!(*h, 0x8000_0001..=0x8000_0003))
+            .collect();
+        all_handles.sort_unstable();
+        assert_eq!(all_handles, vec![s1, s2, s3]);
     }
 }

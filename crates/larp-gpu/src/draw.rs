@@ -4082,7 +4082,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_inner(list, p, compute, p.tier1.is_some())
+        self.bind_inner(list, p, compute, p.tier1().is_some())
     }
 
     fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool, use_tier1: bool) -> bool {
@@ -4131,7 +4131,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let active_t1 = if use_tier1 { p.tier1.as_deref() } else { None };
+        let active_t1 = if use_tier1 { p.tier1() } else { None };
         let (active_root, active_pso) = match active_t1 {
             Some(t1) => (&t1.root, &t1.pso),
             None => (&p.root, &p.pso),

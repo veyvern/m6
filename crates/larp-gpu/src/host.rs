@@ -10167,7 +10167,7 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>) {
+    fn texture_send(&self, number: u64, pre_lists: &mut Vec<Option<ID3D12CommandList>>, defer_lingered: bool) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
@@ -10188,9 +10188,18 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
-        // Last, so that a slot held on a released texture is flipped
-        // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
+        if !defer_lingered {
+            Self::drain_lingered(usize::MAX);
+        }
+    }
+
+    /// Nulls host descriptor slots whose released textures finished lingering.
+    /// Safe to run after `ExecuteCommandLists` with a per-submission cap:
+    /// live reused slots were already overwritten by `due()`/`mirror_now()`,
+    /// and `unmake_shown` is a CPU-only descriptor overwrite guarded by exact
+    /// texture identity.
+    fn drain_lingered(limit: usize) {
+        for (handle, hosted) in crate::texevents::lingered_capped(finished(), limit) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
                 && crate::descriptor::unmake_shown(handle, texture)
@@ -13374,18 +13383,20 @@ impl Host {
             #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             let pending_copy = self.begin_async_copy_encode(this_submission);
+            let defer_lingered = late && crate::perf_flags::opt_submit_housekeeping();
             #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::TextureSend);
-            self.texture_send(this_submission, &mut pre_lists);
+            self.texture_send(this_submission, &mut pre_lists, defer_lingered);
             #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.finish_async_copy_encode(this_submission, pending_copy, &mut pre_lists);
         } else {
+            let defer_lingered = late && crate::perf_flags::opt_submit_housekeeping();
             // Textures of the title's events (`crate::texevents`): their copies
             // ahead of this submission's lists, then the slots the events wrote.
             #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::TextureSend);
-            self.texture_send(this_submission, &mut pre_lists);
+            self.texture_send(this_submission, &mut pre_lists, defer_lingered);
             #[cfg(feature = "perf-instrumentation")]
             crate::submitzones::to(crate::submitzones::Place::OpenUses);
             let mut sent_objects = std::collections::HashSet::new();
@@ -13611,6 +13622,12 @@ impl Host {
             #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::lifecycle::delivered(&sent.sent_at, this_submission);
             sendprep::sent(&sent, runs.len());
+            if crate::perf_flags::opt_submit_housekeeping() {
+                // Submit-first housekeeping: GPU queue is already fed; drain at
+                // most 64 lingered descriptor slots per submission (~512/frame).
+                const LINGER_BUDGET_PER_SUBMISSION: usize = 64;
+                Self::drain_lingered(LINGER_BUDGET_PER_SUBMISSION);
+            }
             #[cfg(any(feature = "perf-instrumentation", feature = "diagnostics"))]
             working(was_working);
             return Some((submitted, sent));

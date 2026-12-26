@@ -600,8 +600,11 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    /// Optional isolated Tier-1 Mode B variant (extra 4-DWORD `b0` row).
-    pub(crate) tier1: Option<Arc<super::tier1::Tier1Variant>>,
+    /// Optional isolated Tier-1 variant (Mode-B / ISBE-pack / mesh-reloc),
+    /// populated either synchronously (warm disk cache / menu warmup) or
+    /// asynchronously on a background pipeline worker for cold mid-gameplay
+    /// misses (`LARP_OPT_ASYNC_TIER1_PSO`).
+    pub(crate) tier1: Arc<std::sync::OnceLock<Arc<super::tier1::Tier1Variant>>>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -683,11 +686,24 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Wrapper allowing free-threaded D3D12 COM objects (`ID3D12Device`,
+/// `ID3D12RootSignature`) to move into background Tier-1 compile jobs.
+struct SendCom<T>(T);
+// SAFETY: D3D12 device and root-signature interfaces are free-threaded.
+unsafe impl<T> Send for SendCom<T> {}
+
 impl HostPipeline {
+    /// Lock-free read of the active Tier-1 variant, if built and published.
+    #[inline]
+    pub(crate) fn tier1(&self) -> Option<&super::tier1::Tier1Variant> {
+        self.tier1.get().map(Arc::as_ref)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    pub(crate) fn new(shaders: &[Arc<Shader>], g_arc: Option<&Arc<GraphicsState>>, quad: bool) -> Option<HostPipeline> {
+        let g = g_arc.map(Arc::as_ref);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -957,7 +973,9 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+            let tier1: Arc<std::sync::OnceLock<Arc<super::tier1::Tier1Variant>>> =
+                Arc::new(std::sync::OnceLock::new());
+            (|| -> Option<()> {
                 if !super::tier1::enabled() {
                     return None;
                 }
@@ -972,20 +990,20 @@ impl HostPipeline {
                     return None;
                 }
                 let ud = &bound[0].translated().host.user_data;
-            let user_table_slot = ud
-                .iter()
-                .find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table)
-                .map(|u| u.slot);
-            user_table_slot?;
-            let mut cbv_table_slots = [None; 2];
-            for (ci, &(cbv_ud, _, _, _)) in spec.cbvs.iter().enumerate().take(2) {
-                cbv_table_slots[ci] = ud
+                let user_table_slot = ud
                     .iter()
-                    .find(|u| u.index == cbv_ud && u.root == larp_shader::RootType::Table)
+                    .find(|u| u.index == spec.user_dword && u.root == larp_shader::RootType::Table)
                     .map(|u| u.slot);
-                cbv_table_slots[ci]?;
-            }
-            if !super::tier1::reserve_pso_slot() {
+                user_table_slot?;
+                let mut cbv_table_slots = [None; 2];
+                for (ci, &(cbv_ud, _, _, _)) in spec.cbvs.iter().enumerate().take(2) {
+                    cbv_table_slots[ci] = ud
+                        .iter()
+                        .find(|u| u.index == cbv_ud && u.root == larp_shader::RootType::Table)
+                        .map(|u| u.slot);
+                    cbv_table_slots[ci]?;
+                }
+                if !super::tier1::reserve_pso_slot() {
                     return None;
                 }
                 let mut t1_params = params.clone();
@@ -1002,42 +1020,59 @@ impl HostPipeline {
                     })
                     .collect();
                 let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, true).ok()?;
-                let t1_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    // SAFETY: borrowed pointer the description never releases.
-                    pRootSignature: unsafe { std::mem::transmute_copy(&t1_root) },
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: spec.dxil.as_ptr().cast(),
-                        BytecodeLength: spec.dxil.len(),
-                    },
-                    ..Default::default()
-                };
-                let t1_pso = super::tier1::cached_create_pso(
-                    "compute",
-                    &t1_root_blob,
-                    &[&spec.dxil],
-                    "",
-                    |cached| unsafe {
-                        host.device.CreateComputePipelineState(&*with_cached(&t1_desc, cached, |d, c| d.CachedPSO = c))
-                    },
-                )
-                .ok()?;
-                crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
-                #[cfg(feature = "perf-instrumentation")]
-                super::tier1::record_created(tidx);
-                tracing::info!(shader = stages[0].0.hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
-                Some(Arc::new(super::tier1::Tier1Variant {
-                    root: t1_root,
-                    pso: t1_pso,
-                    stage_idx: 0,
+                let warm = super::tier1::cached_pso_exists("compute", &t1_root_blob, &[&spec.dxil], "");
+                let dev = SendCom(host.device.clone());
+                let t1_root_send = SendCom(t1_root);
+                let slot = Arc::clone(&tier1);
+                let shader_hash = stages[0].0.hash.clone();
+                let pso_label = format!("tier1 {shaders:?}");
+                let build = move || {
+                    let dev = dev;
+                    let t1_root_send = t1_root_send;
+                    let t1_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&t1_root_send.0) },
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: spec.dxil.as_ptr().cast(),
+                            BytecodeLength: spec.dxil.len(),
+                        },
+                        ..Default::default()
+                    };
+                    let Ok(t1_pso) = super::tier1::cached_create_pso(
+                        "compute",
+                        &t1_root_blob,
+                        &[&spec.dxil],
+                        "",
+                        |cached| unsafe {
+                            dev.0.CreateComputePipelineState(&*with_cached(&t1_desc, cached, |d, c| d.CachedPSO = c))
+                        },
+                    ) else {
+                        return;
+                    };
+                    crate::host::name(&t1_pso, || pso_label.clone());
                     #[cfg(feature = "perf-instrumentation")]
-                    target_idx: tidx,
-                    user_dword: spec.user_dword,
-                    user_table_slot,
-                    entries: spec.entries,
-                    guards: spec.guards.clone(),
-                    cbvs,
-                    cbv_table_slots,
-                }))
+                    super::tier1::record_created(tidx);
+                    tracing::info!(shader = shader_hash, cbvs = ?cbvs, "tier1 mode-b: compute PSO created");
+                    let _ = slot.set(Arc::new(super::tier1::Tier1Variant {
+                        root: t1_root_send.0,
+                        pso: t1_pso,
+                        stage_idx: 0,
+                        #[cfg(feature = "perf-instrumentation")]
+                        target_idx: tidx,
+                        user_dword: spec.user_dword,
+                        user_table_slot,
+                        entries: spec.entries,
+                        guards: spec.guards.clone(),
+                        cbvs,
+                        cbv_table_slots,
+                    }));
+                };
+                if super::tier1::should_defer_cold(warm) {
+                    let _ = super::make::enqueue_tier1_job(Box::new(build));
+                } else {
+                    build();
+                }
+                Some(())
             })();
             return Some(HostPipeline {
                 compute: true,
@@ -1098,10 +1133,13 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+            let tier1: Arc<std::sync::OnceLock<Arc<super::tier1::Tier1Variant>>> =
+                Arc::new(std::sync::OnceLock::new());
+            (|| -> Option<()> {
                 if !super::tier1::enabled() || quad || stages.is_empty() || stages.len() > 2 {
                     return None;
                 }
+                let g_owned = Arc::clone(g_arc?);
                 let relocated_ms = super::tier1::relocated_mesh_dxil(&stages[0].0.hash, dxil(0))
                     .or_else(|| {
                         let ms_ud = &bound[0].translated().host.user_data;
@@ -1132,125 +1170,195 @@ impl HostPipeline {
                     // Standalone paired ISBE packing and/or mesh vertex-export relocation
                     // (zero root-signature change).
                     let base_ms = relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice);
-                    let packed_pair = (stages.len() == 2)
-                        .then(|| {
-                            super::tier1::packed_isbe_pair(
-                                &stages[0].0.hash,
-                                &stages[1].0.hash,
-                                base_ms,
-                                dxil(1),
-                            )
-                        })
-                        .flatten();
-                    if packed_pair.is_none() && relocated_ms.is_none() {
+                    let isbe_warm = stages.len() != 2
+                        || super::tier1::isbe_pair_warm(
+                            &stages[0].0.hash,
+                            &stages[1].0.hash,
+                            base_ms,
+                            dxil(1),
+                        );
+                    let warm_packed = if isbe_warm && stages.len() == 2 {
+                        super::tier1::packed_isbe_pair(
+                            &stages[0].0.hash,
+                            &stages[1].0.hash,
+                            base_ms,
+                            dxil(1),
+                        )
+                    } else {
+                        None
+                    };
+                    if isbe_warm && warm_packed.is_none() && relocated_ms.is_none() {
                         return None;
                     }
-                    if !super::tier1::reserve_pso_slot() {
-                        return None;
-                    }
-                    let mut pso_made = None;
-                    let mut isbe_packed = false;
-                    if let Some(packed) = &packed_pair {
-                        let p_ms = D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
-                            BytecodeLength: packed.ms_dxil.len(),
-                        };
-                        let p_ps = D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
-                            BytecodeLength: packed.ps_dxil.len(),
-                        };
-                        let pack_state = format!("{state} isbe-pack-v1");
-                        match super::tier1::cached_create_pso(
+                    let pack_state = format!("{state} isbe-pack-v1");
+                    let pso_warm = if !isbe_warm {
+                        false
+                    } else if let Some(packed) = &warm_packed {
+                        super::tier1::cached_pso_exists(
                             "mesh",
                             &root_blob,
                             &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
                             &pack_state,
-                            |cached| {
-                                tier1_mesh_pipeline(
-                                    &host.device,
-                                    &root,
-                                    p_ms,
-                                    p_ps,
-                                    g,
-                                    sample_mask,
-                                    depth_bounds,
-                                    cached,
-                                )
-                            },
-                        ) {
-                            Ok(p) => {
-                                pso_made = Some(p);
-                                isbe_packed = true;
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    ms = stages[0].0.hash,
-                                    ps = stages[1].0.hash,
-                                    error = %e,
-                                    "tier1 isbe-pack: standalone PSO creation failed, falling back"
-                                );
-                            }
-                        }
+                        )
+                    } else if let Some(rms) = &relocated_ms {
+                        let cache_dxils: Vec<&[u8]> = if stages.len() == 2 {
+                            vec![rms.as_slice(), dxil(1)]
+                        } else {
+                            vec![rms.as_slice()]
+                        };
+                        super::tier1::cached_pso_exists("mesh", &root_blob, &cache_dxils, &state)
+                    } else {
+                        true
+                    };
+                    let defer = super::tier1::should_defer_cold(isbe_warm && pso_warm);
+                    if !defer && !super::tier1::reserve_pso_slot() {
+                        return None;
                     }
-                    let t1_pso = match pso_made {
-                        Some(p) => p,
-                        None => {
-                            let rms = relocated_ms?;
-                            let ms_code = D3D12_SHADER_BYTECODE {
-                                pShaderBytecode: rms.as_ptr().cast(),
-                                BytecodeLength: rms.len(),
+                    let dev = SendCom(host.device.clone());
+                    let root_send = SendCom(root.clone());
+                    let root_blob_owned = root_blob.clone();
+                    let ms_hash = stages[0].0.hash.clone();
+                    let ps_hash = stages.get(1).map(|s| s.0.hash.clone());
+                    let ms_dxil_owned = dxil(0).to_vec();
+                    let ps_dxil_owned = stages.get(1).map(|_| dxil(1).to_vec());
+                    let state_owned = state.clone();
+                    let shaders_label = format!("{shaders:?}");
+                    let slot = Arc::clone(&tier1);
+                    let build = move || {
+                        let dev = dev;
+                        let root_send = root_send;
+                        let base_ms_slice = relocated_ms.as_deref().map_or(ms_dxil_owned.as_slice(), Vec::as_slice);
+                        let packed_pair = match (&warm_packed, &ps_hash, &ps_dxil_owned) {
+                            (Some(p), _, _) => Some(Arc::clone(p)),
+                            (None, Some(psh), Some(ps_bytes)) if !isbe_warm => {
+                                super::tier1::packed_isbe_pair(&ms_hash, psh, base_ms_slice, ps_bytes)
+                            }
+                            _ => None,
+                        };
+                        if packed_pair.is_none() && relocated_ms.is_none() {
+                            return;
+                        }
+                        if defer && !super::tier1::reserve_pso_slot() {
+                            return;
+                        }
+                        let ps_bc = match &ps_dxil_owned {
+                            Some(b) => D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: b.as_ptr().cast(),
+                                BytecodeLength: b.len(),
+                            },
+                            None => D3D12_SHADER_BYTECODE::default(),
+                        };
+                        let mut pso_made = None;
+                        let mut isbe_packed = false;
+                        if let Some(packed) = &packed_pair {
+                            let p_ms = D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
+                                BytecodeLength: packed.ms_dxil.len(),
                             };
-                            let cache_dxils: Vec<&[u8]> = if stages.len() == 2 {
-                                vec![rms.as_slice(), dxil(1)]
-                            } else {
-                                vec![rms.as_slice()]
+                            let p_ps = D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
+                                BytecodeLength: packed.ps_dxil.len(),
                             };
-                            super::tier1::cached_create_pso(
+                            match super::tier1::cached_create_pso(
                                 "mesh",
-                                &root_blob,
-                                &cache_dxils,
-                                &state,
+                                &root_blob_owned,
+                                &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
+                                &pack_state,
                                 |cached| {
                                     tier1_mesh_pipeline(
-                                        &host.device,
-                                        &root,
-                                        ms_code,
-                                        code(1),
-                                        g,
+                                        &dev.0,
+                                        &root_send.0,
+                                        p_ms,
+                                        p_ps,
+                                        &g_owned,
                                         sample_mask,
                                         depth_bounds,
                                         cached,
                                     )
                                 },
-                            )
-                            .ok()?
+                            ) {
+                                Ok(p) => {
+                                    pso_made = Some(p);
+                                    isbe_packed = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        ms = ms_hash,
+                                        ps = ps_hash.as_deref().unwrap_or(""),
+                                        error = %e,
+                                        "tier1 isbe-pack: standalone PSO creation failed, falling back"
+                                    );
+                                }
+                            }
                         }
+                        let t1_pso = match pso_made {
+                            Some(p) => p,
+                            None => {
+                                let Some(rms) = relocated_ms else { return };
+                                let ms_code = D3D12_SHADER_BYTECODE {
+                                    pShaderBytecode: rms.as_ptr().cast(),
+                                    BytecodeLength: rms.len(),
+                                };
+                                let cache_dxils: Vec<&[u8]> = match &ps_dxil_owned {
+                                    Some(psb) => vec![rms.as_slice(), psb.as_slice()],
+                                    None => vec![rms.as_slice()],
+                                };
+                                let Ok(p) = super::tier1::cached_create_pso(
+                                    "mesh",
+                                    &root_blob_owned,
+                                    &cache_dxils,
+                                    &state_owned,
+                                    |cached| {
+                                        tier1_mesh_pipeline(
+                                            &dev.0,
+                                            &root_send.0,
+                                            ms_code,
+                                            ps_bc,
+                                            &g_owned,
+                                            sample_mask,
+                                            depth_bounds,
+                                            cached,
+                                        )
+                                    },
+                                ) else {
+                                    return;
+                                };
+                                p
+                            }
+                        };
+                        crate::host::name(&t1_pso, || {
+                            if isbe_packed {
+                                format!("tier1-isbe {shaders_label}")
+                            } else {
+                                format!("tier1-reloc {shaders_label}")
+                            }
+                        });
+                        tracing::info!(
+                            shader = ms_hash,
+                            isbe_packed,
+                            async_deferred = defer,
+                            "tier1 standalone mesh PSO created"
+                        );
+                        let _ = slot.set(Arc::new(super::tier1::Tier1Variant {
+                            root: root_send.0,
+                            pso: t1_pso,
+                            stage_idx: usize::MAX,
+                            #[cfg(feature = "perf-instrumentation")]
+                            target_idx: 0,
+                            user_dword: 0,
+                            user_table_slot: None,
+                            entries: [0; 4],
+                            guards: Vec::new(),
+                            cbvs: Vec::new(),
+                            cbv_table_slots: [None; 2],
+                        }));
                     };
-                    crate::host::name(&t1_pso, || {
-                        if isbe_packed {
-                            format!("tier1-isbe {shaders:?}")
-                        } else {
-                            format!("tier1-reloc {shaders:?}")
-                        }
-                    });
-                    tracing::info!(
-                        shader = stages[0].0.hash,
-                        isbe_packed,
-                        "tier1 standalone mesh PSO created"
-                    );
-                    return Some(Arc::new(super::tier1::Tier1Variant {
-                        root: root.clone(),
-                        pso: t1_pso,
-                        stage_idx: usize::MAX,
-                        #[cfg(feature = "perf-instrumentation")]
-                        target_idx: 0,
-                        user_dword: 0,
-                        user_table_slot: None,
-                        entries: [0; 4],
-                        guards: Vec::new(),
-                        cbvs: Vec::new(),
-                        cbv_table_slots: [None; 2],
-                    }));
+                    if defer {
+                        let _ = super::make::enqueue_tier1_job(Box::new(build));
+                    } else {
+                        build();
+                    }
+                    return Some(());
                 };
                 let ud = &bound[stage_idx].translated().host.user_data;
                 let user_table_slot = ud
@@ -1283,10 +1391,6 @@ impl HostPipeline {
                     })
                     .collect();
                 let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
-                let t1_code = D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: spec.dxil.as_ptr().cast(),
-                    BytecodeLength: spec.dxil.len(),
-                };
                 let ms_reloc_active = stage_idx == 1 && relocated_ms.is_some();
                 let base_ms_bytes = if stage_idx == 1 {
                     relocated_ms.as_deref().map_or(dxil(0), Vec::as_slice)
@@ -1294,147 +1398,224 @@ impl HostPipeline {
                     &spec.dxil
                 };
                 let base_ps_bytes = if stage_idx == 1 { &spec.dxil } else { dxil(1) };
-                let packed_pair = (stages.len() == 2)
-                    .then(|| {
-                        super::tier1::packed_isbe_pair(
-                            &stages[0].0.hash,
-                            &stages[1].0.hash,
-                            base_ms_bytes,
-                            base_ps_bytes,
-                        )
-                    })
-                    .flatten();
-                let (ms_code, ps_code) = if stage_idx == 1 {
-                    let mc = match &relocated_ms {
-                        Some(rms) => D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: rms.as_ptr().cast(),
-                            BytecodeLength: rms.len(),
-                        },
-                        None => code(0),
-                    };
-                    (mc, t1_code)
+                let isbe_warm = stages.len() != 2
+                    || super::tier1::isbe_pair_warm(
+                        &stages[0].0.hash,
+                        &stages[1].0.hash,
+                        base_ms_bytes,
+                        base_ps_bytes,
+                    );
+                let warm_packed = if isbe_warm && stages.len() == 2 {
+                    super::tier1::packed_isbe_pair(
+                        &stages[0].0.hash,
+                        &stages[1].0.hash,
+                        base_ms_bytes,
+                        base_ps_bytes,
+                    )
                 } else {
-                    (t1_code, code(1))
+                    None
                 };
-                let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
-                    vec![base_ms_bytes, &spec.dxil]
-                } else if stages.len() == 2 {
-                    vec![&spec.dxil, dxil(1)]
-                } else {
-                    vec![&spec.dxil]
-                };
-                let mut isbe_packed = false;
-                let t1_pso = if let Some(packed) = &packed_pair {
-                    let p_ms = D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
-                        BytecodeLength: packed.ms_dxil.len(),
-                    };
-                    let p_ps = D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
-                        BytecodeLength: packed.ps_dxil.len(),
-                    };
-                    let pack_state = format!("{state} isbe-pack-v1");
-                    match super::tier1::cached_create_pso(
+                let pack_state = format!("{state} isbe-pack-v1");
+                let pso_warm = if !isbe_warm {
+                    false
+                } else if let Some(packed) = &warm_packed {
+                    super::tier1::cached_pso_exists(
                         "mesh",
                         &t1_root_blob,
                         &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
                         &pack_state,
-                        |cached| {
-                            tier1_mesh_pipeline(
-                                &host.device,
-                                &t1_root,
-                                p_ms,
-                                p_ps,
-                                g,
-                                sample_mask,
-                                depth_bounds,
-                                cached,
-                            )
-                        },
-                    ) {
-                        Ok(p) => {
-                            isbe_packed = true;
-                            p
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                ms = stages[0].0.hash,
-                                ps = stages[1].0.hash,
-                                error = %e,
-                                "tier1 isbe-pack: Mode-B PSO creation failed, falling back to baseline Mode-B"
-                            );
-                            super::tier1::cached_create_pso(
-                                "mesh",
-                                &t1_root_blob,
-                                &cache_dxils,
-                                &state,
-                                |cached| {
-                                    tier1_mesh_pipeline(
-                                        &host.device,
-                                        &t1_root,
-                                        ms_code,
-                                        ps_code,
-                                        g,
-                                        sample_mask,
-                                        depth_bounds,
-                                        cached,
-                                    )
-                                },
-                            )
-                            .ok()?
-                        }
-                    }
-                } else {
-                    super::tier1::cached_create_pso(
-                        "mesh",
-                        &t1_root_blob,
-                        &cache_dxils,
-                        &state,
-                        |cached| {
-                            tier1_mesh_pipeline(
-                                &host.device,
-                                &t1_root,
-                                ms_code,
-                                ps_code,
-                                g,
-                                sample_mask,
-                                depth_bounds,
-                                cached,
-                            )
-                        },
                     )
-                    .ok()?
-                };
-                crate::host::name(&t1_pso, || {
-                    if isbe_packed {
-                        format!("tier1-isbe {shaders:?}")
+                } else {
+                    let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
+                        vec![base_ms_bytes, &spec.dxil]
+                    } else if stages.len() == 2 {
+                        vec![&spec.dxil, dxil(1)]
                     } else {
-                        format!("tier1 {shaders:?}")
-                    }
-                });
-                #[cfg(feature = "perf-instrumentation")]
-                super::tier1::record_created(_tidx);
-                tracing::info!(
-                    shader = stages[stage_idx].0.hash,
-                    stage = stage_idx,
-                    ms_reloc = ms_reloc_active,
-                    isbe_packed,
-                    cbvs = ?cbvs,
-                    "tier1 mode-b: mesh PSO created"
-                );
-                Some(Arc::new(super::tier1::Tier1Variant {
-                    root: t1_root,
-                    pso: t1_pso,
-                    stage_idx,
+                        vec![&spec.dxil]
+                    };
+                    super::tier1::cached_pso_exists("mesh", &t1_root_blob, &cache_dxils, &state)
+                };
+                let defer = super::tier1::should_defer_cold(isbe_warm && pso_warm);
+                let dev = SendCom(host.device.clone());
+                let t1_root_send = SendCom(t1_root);
+                let ms_hash = stages[0].0.hash.clone();
+                let ps_hash = stages.get(1).map(|s| s.0.hash.clone());
+                let stage_hash = stages[stage_idx].0.hash.clone();
+                let ms_dxil_owned = dxil(0).to_vec();
+                let ps_dxil_owned = stages.get(1).map(|_| dxil(1).to_vec());
+                let state_owned = state.clone();
+                let shaders_label = format!("{shaders:?}");
+                let slot = Arc::clone(&tier1);
+                let build = move || {
+                    let dev = dev;
+                    let t1_root_send = t1_root_send;
+                    let base_ms_slice: &[u8] = if stage_idx == 1 {
+                        relocated_ms.as_deref().map_or(ms_dxil_owned.as_slice(), Vec::as_slice)
+                    } else {
+                        &spec.dxil
+                    };
+                    let base_ps_slice: &[u8] = if stage_idx == 1 {
+                        &spec.dxil
+                    } else {
+                        ps_dxil_owned.as_deref().unwrap_or(&[])
+                    };
+                    let packed_pair = match (&warm_packed, &ps_hash) {
+                        (Some(p), _) => Some(Arc::clone(p)),
+                        (None, Some(psh)) if !isbe_warm => {
+                            super::tier1::packed_isbe_pair(&ms_hash, psh, base_ms_slice, base_ps_slice)
+                        }
+                        _ => None,
+                    };
+                    let t1_code = D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: spec.dxil.as_ptr().cast(),
+                        BytecodeLength: spec.dxil.len(),
+                    };
+                    let (ms_code, ps_code) = if stage_idx == 1 {
+                        let mc = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: base_ms_slice.as_ptr().cast(),
+                            BytecodeLength: base_ms_slice.len(),
+                        };
+                        (mc, t1_code)
+                    } else {
+                        let pc = match &ps_dxil_owned {
+                            Some(b) => D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: b.as_ptr().cast(),
+                                BytecodeLength: b.len(),
+                            },
+                            None => D3D12_SHADER_BYTECODE::default(),
+                        };
+                        (t1_code, pc)
+                    };
+                    let cache_dxils: Vec<&[u8]> = if stage_idx == 1 {
+                        vec![base_ms_slice, &spec.dxil]
+                    } else if let Some(psb) = &ps_dxil_owned {
+                        vec![&spec.dxil, psb.as_slice()]
+                    } else {
+                        vec![&spec.dxil]
+                    };
+                    let mut isbe_packed = false;
+                    let t1_pso = if let Some(packed) = &packed_pair {
+                        let p_ms = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: packed.ms_dxil.as_ptr().cast(),
+                            BytecodeLength: packed.ms_dxil.len(),
+                        };
+                        let p_ps = D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: packed.ps_dxil.as_ptr().cast(),
+                            BytecodeLength: packed.ps_dxil.len(),
+                        };
+                        match super::tier1::cached_create_pso(
+                            "mesh",
+                            &t1_root_blob,
+                            &[packed.ms_dxil.as_slice(), packed.ps_dxil.as_slice()],
+                            &pack_state,
+                            |cached| {
+                                tier1_mesh_pipeline(
+                                    &dev.0,
+                                    &t1_root_send.0,
+                                    p_ms,
+                                    p_ps,
+                                    &g_owned,
+                                    sample_mask,
+                                    depth_bounds,
+                                    cached,
+                                )
+                            },
+                        ) {
+                            Ok(p) => {
+                                isbe_packed = true;
+                                p
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    ms = ms_hash,
+                                    ps = ps_hash.as_deref().unwrap_or(""),
+                                    error = %e,
+                                    "tier1 isbe-pack: Mode-B PSO creation failed, falling back to baseline Mode-B"
+                                );
+                                let Ok(p) = super::tier1::cached_create_pso(
+                                    "mesh",
+                                    &t1_root_blob,
+                                    &cache_dxils,
+                                    &state_owned,
+                                    |cached| {
+                                        tier1_mesh_pipeline(
+                                            &dev.0,
+                                            &t1_root_send.0,
+                                            ms_code,
+                                            ps_code,
+                                            &g_owned,
+                                            sample_mask,
+                                            depth_bounds,
+                                            cached,
+                                        )
+                                    },
+                                ) else {
+                                    return;
+                                };
+                                p
+                            }
+                        }
+                    } else {
+                        let Ok(p) = super::tier1::cached_create_pso(
+                            "mesh",
+                            &t1_root_blob,
+                            &cache_dxils,
+                            &state_owned,
+                            |cached| {
+                                tier1_mesh_pipeline(
+                                    &dev.0,
+                                    &t1_root_send.0,
+                                    ms_code,
+                                    ps_code,
+                                    &g_owned,
+                                    sample_mask,
+                                    depth_bounds,
+                                    cached,
+                                )
+                            },
+                        ) else {
+                            return;
+                        };
+                        p
+                    };
+                    crate::host::name(&t1_pso, || {
+                        if isbe_packed {
+                            format!("tier1-isbe {shaders_label}")
+                        } else {
+                            format!("tier1 {shaders_label}")
+                        }
+                    });
                     #[cfg(feature = "perf-instrumentation")]
-                    target_idx: _tidx,
-                    user_dword: spec.user_dword,
-                    user_table_slot,
-                    entries: spec.entries,
-                    guards: spec.guards.clone(),
-                    cbvs,
-                    cbv_table_slots,
-                }))
+                    super::tier1::record_created(_tidx);
+                    tracing::info!(
+                        shader = stage_hash,
+                        stage = stage_idx,
+                        ms_reloc = ms_reloc_active,
+                        isbe_packed,
+                        async_deferred = defer,
+                        cbvs = ?cbvs,
+                        "tier1 mode-b: mesh PSO created"
+                    );
+                    let _ = slot.set(Arc::new(super::tier1::Tier1Variant {
+                        root: t1_root_send.0,
+                        pso: t1_pso,
+                        stage_idx,
+                        #[cfg(feature = "perf-instrumentation")]
+                        target_idx: _tidx,
+                        user_dword: spec.user_dword,
+                        user_table_slot,
+                        entries: spec.entries,
+                        guards: spec.guards.clone(),
+                        cbvs,
+                        cbv_table_slots,
+                    }));
+                };
+                if defer {
+                    let _ = super::make::enqueue_tier1_job(Box::new(build));
+                } else {
+                    build();
+                }
+                Some(())
             })();
             return Some(HostPipeline {
                 compute: false,
@@ -1565,7 +1746,9 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let tier1 = (|| -> Option<Arc<super::tier1::Tier1Variant>> {
+        let tier1: Arc<std::sync::OnceLock<Arc<super::tier1::Tier1Variant>>> =
+            Arc::new(std::sync::OnceLock::new());
+        (|| -> Option<()> {
             if !super::tier1::enabled()
                 || quad
                 || depth_bounds
@@ -1612,40 +1795,67 @@ impl HostPipeline {
                 })
                 .collect();
             let (t1_root, t1_root_blob) = root_signature(&host.device, &t1_params, &samplers, false).ok()?;
-            // SAFETY: plain description; `ManuallyDrop` matches `with_cached` (no refcount churn).
-            let mut t1_desc = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) });
-            t1_desc.pRootSignature = unsafe { std::mem::transmute_copy(&t1_root) };
-            t1_desc.PS = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: spec.dxil.as_ptr().cast(),
-                BytecodeLength: spec.dxil.len(),
-            };
-            let t1_pso = super::tier1::cached_create_pso(
-                "graphics",
-                &t1_root_blob,
-                &[dxil(0), &spec.dxil],
-                &state,
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(&*t1_desc, cached, |d, c| d.CachedPSO = c))
-                },
-            )
-            .ok()?;
-            crate::host::name(&t1_pso, || format!("tier1 {shaders:?}"));
-            #[cfg(feature = "perf-instrumentation")]
-            super::tier1::record_created(tidx);
-            tracing::info!(shader = stages[1].0.hash, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
-            Some(Arc::new(super::tier1::Tier1Variant {
-                root: t1_root,
-                pso: t1_pso,
-                stage_idx: 1,
+            let warm = super::tier1::cached_pso_exists("graphics", &t1_root_blob, &[dxil(0), &spec.dxil], &state);
+            let defer = super::tier1::should_defer_cold(warm);
+            let g_owned = Arc::clone(g_arc?);
+            let dev = SendCom(host.device.clone());
+            let t1_root_send = SendCom(t1_root);
+            let vs_dxil_owned = dxil(0).to_vec();
+            let state_owned = state.clone();
+            let shader_hash = stages[1].0.hash.clone();
+            let pso_label = format!("tier1 {shaders:?}");
+            let slot = Arc::clone(&tier1);
+            let desc_base = SendCom(std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&desc) }));
+            let build = move || {
+                let dev = dev;
+                let t1_root_send = t1_root_send;
+                let desc_base = desc_base;
+                let _keep_g = g_owned; // keeps `InputLayout.pInputElementDescs` pointers alive!
+                let mut t1_desc = desc_base.0;
+                t1_desc.pRootSignature = unsafe { std::mem::transmute_copy(&t1_root_send.0) };
+                t1_desc.VS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs_dxil_owned.as_ptr().cast(),
+                    BytecodeLength: vs_dxil_owned.len(),
+                };
+                t1_desc.PS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: spec.dxil.as_ptr().cast(),
+                    BytecodeLength: spec.dxil.len(),
+                };
+                let Ok(t1_pso) = super::tier1::cached_create_pso(
+                    "graphics",
+                    &t1_root_blob,
+                    &[&vs_dxil_owned, &spec.dxil],
+                    &state_owned,
+                    |cached| unsafe {
+                        dev.0.CreateGraphicsPipelineState(&*with_cached(&*t1_desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                ) else {
+                    return;
+                };
+                crate::host::name(&t1_pso, || pso_label.clone());
                 #[cfg(feature = "perf-instrumentation")]
-                target_idx: tidx,
-                user_dword: spec.user_dword,
-                user_table_slot,
-                entries: spec.entries,
-                guards: spec.guards.clone(),
-                cbvs,
-                cbv_table_slots,
-            }))
+                super::tier1::record_created(tidx);
+                tracing::info!(shader = shader_hash, async_deferred = defer, cbvs = ?cbvs, "tier1 mode-b: graphics+pixel PSO created");
+                let _ = slot.set(Arc::new(super::tier1::Tier1Variant {
+                    root: t1_root_send.0,
+                    pso: t1_pso,
+                    stage_idx: 1,
+                    #[cfg(feature = "perf-instrumentation")]
+                    target_idx: tidx,
+                    user_dword: spec.user_dword,
+                    user_table_slot,
+                    entries: spec.entries,
+                    guards: spec.guards.clone(),
+                    cbvs,
+                    cbv_table_slots,
+                }));
+            };
+            if defer {
+                let _ = super::make::enqueue_tier1_job(Box::new(build));
+            } else {
+                build();
+            }
+            Some(())
         })();
         Some(HostPipeline {
             compute: false,

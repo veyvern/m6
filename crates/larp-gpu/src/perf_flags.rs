@@ -103,6 +103,26 @@ pub(crate) fn opt_gpu_upload_heapfeed() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_submit_housekeeping() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SUBMIT_HOUSEKEEPING",
+        "submit-first deferred lingered unmakes & budgeted dead sparse unmaps",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_async_tier1_pso() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_ASYNC_TIER1_PSO",
+        "zero-stall async Tier-1 PSO promotion on cold mid-gameplay misses",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -132,5 +152,17 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(!flag_on(Some(OsStr::new("0"))));
         assert!(!flag_on(Some(OsStr::new("off"))));
+    }
+
+    #[test]
+    fn sprint45a_kill_switches_default_on_and_respect_zero() {
+        // Exercises flag parsing semantics for LARP_OPT_SUBMIT_HOUSEKEEPING
+        // and LARP_OPT_ASYNC_TIER1_PSO.
+        for v in [None, Some(OsStr::new("1")), Some(OsStr::new("on"))] {
+            assert!(flag_on(v));
+        }
+        for v in ["0", "off", "OFF", " 0 "] {
+            assert!(!flag_on(Some(OsStr::new(v))));
+        }
     }
 }

@@ -497,11 +497,12 @@ pub(crate) fn send(host: &crate::host::Host) {
     // Read VRAM pressure outside `registry()` lock to preserve lock ordering.
     // Only shorten the idle unmap timeout when strictly over target so normal
     // streaming doesn't churn UpdateTileMappings.
-    let (idle_us, max_idle_unmaps) = match crate::cardmem::figures() {
-        Some(f) if f.used > f.budget => (150_000, 48usize),
-        Some(f) if f.used + f.reserve() > f.target() => (idle_us_for(true), 24usize),
-        _ => (idle_us_for(false), 24usize),
+    let (idle_us, max_idle_unmaps, over_budget) = match crate::cardmem::figures() {
+        Some(f) if f.used > f.budget => (150_000, 48usize, true),
+        Some(f) if f.used + f.reserve() > f.target() => (idle_us_for(true), 24usize, false),
+        _ => (idle_us_for(false), 24usize, false),
     };
+    let cap_dead = !over_budget && crate::perf_flags::opt_submit_housekeeping();
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -544,7 +545,16 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
+        // Under normal VRAM headroom, also cap dead-buffer unmaps per submission
+        // (always processing at least one dead buffer so progress is guaranteed)
+        // to avoid multi-millisecond UpdateTileMappings bursts; when over budget,
+        // drain all dead buffers immediately to reclaim VRAM.
+        let mut remaining_dead = Vec::new();
         for id in std::mem::take(dead) {
+            if cap_dead && unmaps.len() >= max_idle_unmaps && !ended.is_empty() {
+                remaining_dead.push(id);
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
@@ -558,6 +568,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
+        *dead = remaining_dead;
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {

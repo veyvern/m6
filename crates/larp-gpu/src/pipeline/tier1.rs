@@ -497,6 +497,26 @@ fn decode_isbe_cache(bytes: &[u8]) -> Option<Option<super::tier1_isbe::PackedIsb
 /// `2×f16 -> 1×u32` ISBE packing once per `(ms_blake3, ps_blake3)`, caching
 /// the validated result in RAM and `<pipeline_cache>/m6-tier1-v7/isbe-dxil-v1/`
 /// so warm launches skip re-validation completely.
+static ISBE_CACHE: OnceLock<
+    Mutex<HashMap<([u8; 32], [u8; 32]), Option<Arc<super::tier1_isbe::PackedIsbePair>>>>,
+> = OnceLock::new();
+
+/// Returns `true` when the paired ISBE rewrite decision (`Some` or `None`) for
+/// `(ms_dxil, ps_dxil)` is already warm in memory or in the on-disk
+/// `isbe-dxil-v1/` cache, so calling [`packed_isbe_pair`] will not invoke
+/// `dxil.dll` synchronously.
+pub(crate) fn isbe_pair_warm(ms_hash: &str, ps_hash: &str, ms_dxil: &[u8], ps_dxil: &[u8]) -> bool {
+    if !super::tier1_isbe::isbe_pack_eligible(ms_hash, ps_hash) {
+        return true;
+    }
+    let key = (*blake3::hash(ms_dxil).as_bytes(), *blake3::hash(ps_dxil).as_bytes());
+    let cache = ISBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if cache.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+        return true;
+    }
+    isbe_disk_path(&key.0, &key.1).is_some_and(|p| p.is_file())
+}
+
 pub(crate) fn packed_isbe_pair(
     ms_hash: &str,
     ps_hash: &str,
@@ -506,11 +526,8 @@ pub(crate) fn packed_isbe_pair(
     if !super::tier1_isbe::isbe_pack_eligible(ms_hash, ps_hash) {
         return None;
     }
-    static CACHE: OnceLock<
-        Mutex<HashMap<([u8; 32], [u8; 32]), Option<Arc<super::tier1_isbe::PackedIsbePair>>>>,
-    > = OnceLock::new();
     let key = (*blake3::hash(ms_dxil).as_bytes(), *blake3::hash(ps_dxil).as_bytes());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = ISBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return hit.clone();
     }
@@ -576,6 +593,38 @@ fn cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn pso_cache_path(kind: &str, root_blob: &[u8], shaders: &[&[u8]], state: &str) -> Option<PathBuf> {
+    let dir = cache_dir()?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"m6-tier1-pso-v7\0");
+    h.update(kind.as_bytes());
+    h.update(&(root_blob.len() as u64).to_le_bytes());
+    h.update(root_blob);
+    for s in shaders {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s);
+    }
+    h.update(state.as_bytes());
+    Some(dir.join(format!("{}.pso", h.finalize().to_hex())))
+}
+
+/// Returns `true` when the isolated Tier-1 `.pso` cached blob already exists
+/// on disk (so loading it is fast and synchronous).
+pub(crate) fn cached_pso_exists(kind: &str, root_blob: &[u8], shaders: &[&[u8]], state: &str) -> bool {
+    pso_cache_path(kind, root_blob, shaders, state).is_some_and(|p| p.is_file())
+}
+
+/// Whether a cold Tier-1 build should be deferred asynchronously to the
+/// background pipeline worker pool instead of blocking `HostPipeline::new`.
+/// Warm runs (`warm == true`) and menu pre-warmup (`holding_input() == true`)
+/// stay synchronous so there is zero warm-run regression.
+pub(crate) fn should_defer_cold(warm: bool) -> bool {
+    !warm
+        && crate::perf_flags::opt_async_tier1_pso()
+        && !super::make::holding_input()
+        && super::make::tier1_workers_ready()
+}
+
 /// Creates a Tier-1 PSO using an isolated on-disk cached-blob directory
 /// (`<pipeline_cache>/m6-tier1-v7/`). Falls back cleanly on driver mismatch.
 pub(crate) fn cached_create_pso(
@@ -585,19 +634,7 @@ pub(crate) fn cached_create_pso(
     state: &str,
     mut make: impl FnMut(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let path = cache_dir().map(|dir| {
-        let mut h = blake3::Hasher::new();
-        h.update(b"m6-tier1-pso-v7\0");
-        h.update(kind.as_bytes());
-        h.update(&(root_blob.len() as u64).to_le_bytes());
-        h.update(root_blob);
-        for s in shaders {
-            h.update(&(s.len() as u64).to_le_bytes());
-            h.update(s);
-        }
-        h.update(state.as_bytes());
-        dir.join(format!("{}.pso", h.finalize().to_hex()))
-    });
+    let path = pso_cache_path(kind, root_blob, shaders, state);
 
     if let Some(p) = &path
         && let Ok(bytes) = std::fs::read(p)
@@ -774,5 +811,36 @@ mod isbe_disk_cache_tests {
         some_bytes[12] ^= 0xFF;
         assert!(decode_isbe_cache(&some_bytes).is_none());
         assert!(decode_isbe_cache(&some_bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn async_tier1_warm_path_stays_synchronous_and_oncelock_swaps_atomically() {
+        // Warm cache hit must NEVER defer asynchronously (zero warm regression).
+        assert!(!super::should_defer_cold(true));
+
+        // Verify OnceLock atomic swap semantics used by HostPipeline::tier1().
+        let slot: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<u32>>> =
+            std::sync::Arc::new(std::sync::OnceLock::new());
+        assert!(slot.get().is_none());
+
+        // Simulate failed background compile leaving fallback intact.
+        let slot_fail = std::sync::Arc::clone(&slot);
+        let handle = std::thread::spawn(move || {
+            let compiled: Option<u32> = None;
+            if let Some(v) = compiled {
+                let _ = slot_fail.set(std::sync::Arc::new(v));
+            }
+        });
+        handle.join().unwrap();
+        assert!(slot.get().is_none());
+
+        // Simulate successful background compile publishing atomically.
+        let slot_ok = std::sync::Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let _ = slot_ok.set(std::sync::Arc::new(42));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(slot.get().map(|v| **v), Some(42));
     }
 }

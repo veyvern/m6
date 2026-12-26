@@ -155,9 +155,9 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_ref(), false),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_ref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -1955,6 +1955,56 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+const MAX_TIER1_ASYNC_JOBS: usize = 64;
+static TIER1_JOBS: Mutex<VecDeque<Box<dyn FnOnce() + Send>>> = Mutex::new(VecDeque::new());
+static TIER1_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TIER1_WORKERS_READY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn tier1_workers_ready() -> bool {
+    TIER1_WORKERS_READY.load(Ordering::Acquire) && WORKERS.load(Ordering::Relaxed) > 0
+}
+
+/// Enqueues a low-priority background Tier-1 PSO build on the existing
+/// `larp-pipelines-*` worker pool (0 extra OS threads, bounded at 64 jobs,
+/// strictly 1-at-a-time execution). Returns `false` if workers are unavailable
+/// or the queue is full.
+pub(super) fn enqueue_tier1_job(job: Box<dyn FnOnce() + Send>) -> bool {
+    if !tier1_workers_ready() {
+        return false;
+    }
+    let accepted = {
+        let _queue_guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = TIER1_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() >= MAX_TIER1_ASYNC_JOBS {
+            false
+        } else {
+            jobs.push_back(job);
+            true
+        }
+    };
+    if accepted {
+        AVAILABLE.notify_one();
+    }
+    accepted
+}
+
+enum WorkerJob {
+    Pipeline(Arc<Pending>),
+    Tier1(Box<dyn FnOnce() + Send>),
+}
+
+struct Tier1FlightGuard;
+impl Drop for Tier1FlightGuard {
+    fn drop(&mut self) {
+        TIER1_IN_FLIGHT.store(false, Ordering::Release);
+        let _q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let has_more = !TIER1_JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if has_more {
+            AVAILABLE.notify_one();
+        }
+    }
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
@@ -1980,11 +2030,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> WorkerJob {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(worker) {
-            return p;
+            return WorkerJob::Pipeline(p);
+        }
+        if !TIER1_IN_FLIGHT.load(Ordering::Acquire) {
+            let mut jobs = TIER1_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = jobs.pop_front() {
+                TIER1_IN_FLIGHT.store(true, Ordering::Release);
+                return WorkerJob::Tier1(job);
+            }
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2131,7 +2188,17 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = match next(i) {
+                            WorkerJob::Pipeline(p) => p,
+                            WorkerJob::Tier1(job) => {
+                                let _flight = Tier1FlightGuard;
+                                raised = set_own_priority(lock, mark, raised, false, |normal| {
+                                    set_own_thread_priority(normal);
+                                });
+                                job();
+                                continue;
+                            }
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2171,6 +2238,7 @@ fn workers() -> bool {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
+                TIER1_WORKERS_READY.store(true, Ordering::Release);
                 running = true;
             }
         }

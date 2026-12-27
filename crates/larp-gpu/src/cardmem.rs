@@ -179,6 +179,11 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// Whether the system's count of card memory in use has passed the budget.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. Tight cards
@@ -230,30 +235,31 @@ fn reserve_for_budget(budget: u64, override_bytes: Option<u64>) -> u64 {
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps and owned-copy slabs then.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    slabs: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, slabs: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Figures>, u64, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, 0);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return (l.figures, l.heaps, l.slabs);
     }
     let asked = ASKED.load(Relaxed);
     let vram_limit = VRAM_LIMIT.load(Relaxed);
@@ -263,19 +269,25 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.slabs = crate::ownedslab::stats().1;
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.slabs)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Whether the card's effective VRAM budget is tight (`<= 6 GiB`).
+pub(crate) fn tight_budget() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.budget <= TIGHT_BUDGET)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -326,8 +338,9 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    let (Some(f), at_look, slabs_at_look) = look() else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look))
+        + crate::ownedslab::reserved().saturating_sub(slabs_at_look);
     f.used + grown + bytes <= f.target()
 }
 

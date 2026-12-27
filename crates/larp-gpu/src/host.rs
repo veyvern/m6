@@ -812,6 +812,10 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Reused owned-copy slab clears were sent on the copy queue and the
+/// graphics queue has not waited behind them yet.
+static SLAB_ZEROS_UNWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -1664,6 +1668,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle_card_spare();
     crate::card_pool::trim(2);
+    crate::ownedslab::sweep();
     trim_idle_bind_spares();
 }
 
@@ -3460,6 +3465,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            crate::ownedslab::log_mode();
             Some(host)
         }
         Err(e) => {
@@ -9796,6 +9802,11 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // A producer can publish a newly reused slab buffer between the
+        // prelude check and owned_sends. Flush clears before any upload.
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
@@ -10114,10 +10125,74 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
+    /// Flushes queued GPU zero-fills for reused owned-copy slab slots on the
+    /// copy queue ahead of uploads and shader access.
+    fn flush_slab_zeros(&self, number: u64) {
+        let zeros = crate::ownedslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        let source = crate::ownedslab::zero_source().expect("reused slots require a zero source");
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for copy slab clears"));
+        };
+        // SAFETY: `source` is permanent; every destination is retired below so
+        // it stays live until `number` finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for (dst, len) in &zeros {
+                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                }
+                list.Close()?;
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copy slab clears could not be sent on the copy queue ({e})"));
+        }
+        keep_copy(number, (lease, list));
+        for (dst, _) in zeros {
+            retire(dst);
+        }
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_test_copy(&self, from: &ID3D12Resource, to: &ID3D12Resource, len: u64) {
+        let _guard = self.submitted.lock().unwrap();
+        assert_eq!(started(), finished(), "run this test alone");
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        retire((from.clone(), to.clone()));
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
+        self.copy_send(number, &[CopyUp { class: CopyClass::Object, from: from.clone(), to: to.clone(), offset: 0, at: 0, len }]);
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // SAFETY: this queue signalled its own fence after the copy.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            assert_ne!(done, u64::MAX, "device removed");
+            if done >= value {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copy timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        FINISHED.store(number, Ordering::Release);
+        bury(number);
+    }
+
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if queue == crate::queues::GRAPHICS {
+            SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
+        }
         if value <= waited[queue] {
             return;
         }
@@ -13449,6 +13524,9 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(this_submission);
+        }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
@@ -13485,6 +13563,9 @@ impl Host {
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
             if !pre_lists.is_empty() {
+                if SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+                    self.behind_copies(crate::queues::GRAPHICS);
+                }
                 crate::submitzones::host(|| {
                     #[cfg(feature = "perf-instrumentation")]
                     crate::cardzones::layers_sent_now(self, crate::queues::GRAPHICS);
@@ -19636,6 +19717,7 @@ impl Host {
             settle_now(WHY_SYNC);
             self.wait_present_queue_idle();
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -19657,6 +19739,7 @@ impl Host {
             settle_now(WHY_SYNC);
             self.wait_present_queue_idle();
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -19733,6 +19816,27 @@ impl Host {
             #[cfg(feature = "perf-instrumentation")]
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            // Opt-in Reflex 2 Frame Warp on HUDless scene before backbuffer copy & HUD planes.
+            // Strict no-op when `frame_warp` is off/default (`framewarp::active()` is false).
+            let direct_warped = if whole && !read_now && crate::framewarp::active() {
+                crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+                    let mut work = crate::framewarp::WarpWork::default();
+                    let target = crate::framewarp::record_warp(
+                        self,
+                        list,
+                        shown,
+                        [width, height],
+                        format,
+                        &fw_in,
+                        &mut work,
+                    );
+                    let res = target.and_then(|_| work.output.clone());
+                    copy.hold(Box::new((fw_in.depth, work)));
+                    res
+                })
+            } else {
+                None
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -19750,7 +19854,8 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                let copy_src = direct_warped.as_ref().unwrap_or(texture);
+                list.CopyResource(&back, copy_src);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);

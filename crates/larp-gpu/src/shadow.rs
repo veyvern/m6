@@ -2304,10 +2304,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2510,17 +2507,21 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, slot, wc_data) = match slotted {
+        let (buffer, slot, wc_data, slab) = match slotted {
             Some((slot, buffer, data)) => (
                 buffer,
                 Some(slot),
                 if crate::perf_flags::opt_gpu_upload_wcslots() { data } else { std::ptr::null_mut() },
+                None,
             ),
             None => {
                 let size = len.next_multiple_of(1 << 16);
-                let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                let (buffer, slab) = match crate::ownedslab::shadow_buffer(size, false) {
+                    Some((buffer, placed)) => (buffer, Some(placed)),
+                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+                };
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-                (buffer, None, std::ptr::null_mut())
+                (buffer, None, std::ptr::null_mut(), slab)
             }
         };
         let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
@@ -2531,6 +2532,7 @@ impl Shadow {
         shadow.wc_data = wc_data;
         shadow.slot = slot;
         shadow.base = base;
+        shadow.slab = slab;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -5168,7 +5170,19 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let mut slab = None;
+    let (buffer, data) = crate::ownedslab::shadow_buffer(size, true)
+        .and_then(|(buffer, place)| {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: fresh resource placed in the CPU-visible WRITE_BACK pool.
+            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+            if data.is_null() {
+                return None;
+            }
+            slab = Some(place);
+            Some((buffer, data.cast::<u8>()))
+        })
+        .or_else(|| host()?.shared_buffer(crate::hostmem::Pool::Copies, size))?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -5195,6 +5209,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.slab = slab;
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);

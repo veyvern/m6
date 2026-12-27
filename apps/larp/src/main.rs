@@ -18,9 +18,11 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod queue_put;
 mod run;
 mod shader;
 mod subrender;
+mod title_cpu;
 mod translate;
 mod ziplogs;
 

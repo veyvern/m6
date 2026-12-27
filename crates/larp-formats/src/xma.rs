@@ -1166,6 +1166,16 @@ impl Channel {
     }
 }
 
+/// State carried across an overlap buffer when a stream pauses or resumes
+/// in another decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// Each channel's last block length (unused channels as new).
+    pub block_len: [u16; 2],
+    /// Half a frame per channel, interleaved.
+    pub samples: Vec<i16>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -1282,6 +1292,38 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// What another decoder of the same channels needs to continue this
+    /// stream from its overlap buffer (`Decoder::resume`).
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        self.append_pcm(&mut samples, FRAME_SAMPLES / 2);
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what another decoder of the same channels carried
+    /// (`Decoder::carry`); one of other channels is not taken.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || (0..self.channels).any(|c| {
+                let len = usize::from(carry.block_len[c]);
+                !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
+            })
+        {
+            return false;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// The overlap left after the last frame, then silence: half a frame of

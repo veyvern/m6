@@ -280,6 +280,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Sprint 48A (ported from ka1qux/clancy-larp@1409975): WaitOnAddress queue_put
+    // wakeups and bit-exact title CPU patches (CAS_ADD, AVX2 FAST_SCAN, PSO_CACHE, JOB_RING).
+    crate::queue_put::install(&hash, image.base());
+    crate::title_cpu::install(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

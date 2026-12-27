@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 struct Switches {
     memo: bool,
@@ -263,6 +262,7 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
 
 // ---- KEPT_PLACE ----
 
+#[allow(dead_code)]
 pub(super) fn kept_place(dest: u64, need: u64) -> Option<(ID3D12Resource, Option<Arc<super::Span>>)> {
     if !switches().kept {
         return None;
@@ -270,65 +270,17 @@ pub(super) fn kept_place(dest: u64, need: u64) -> Option<(ID3D12Resource, Option
     super::map_read()
         .as_ref()
         .and_then(|m| m.get(&dest))
+        .and_then(|v| v.standing())
         .filter(|r| r.lease.is_none() && r.size == need)
         .map(|r| (r.resource.clone(), r.span.clone()))
 }
 
 // ---- LIVE_LEAN ----
 
+#[allow(dead_code)]
 pub(super) fn live_lean() -> Option<Arc<super::Live>> {
-    if !switches().lean {
-        return None;
-    }
-    let mut kept = super::LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let m = super::map_read();
-    let at = super::BOTTOMS.load(Ordering::Acquire);
-    if let Some((made_at, live)) = kept.as_ref()
-        && *made_at == at
-    {
-        return Some(live.clone());
-    }
-    let n = kept.as_ref().map_or(0, |k| k.1.offsets.len() + 64);
-    let mut table = Vec::with_capacity(2 * n);
-    let mut offsets = Vec::with_capacity(n);
-    let mut ranges = Vec::with_capacity(n);
-    let mut leases = Vec::new();
-    let mut spans = Vec::with_capacity(n);
-    let mut buffers: Vec<ID3D12Resource> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut last = 0usize;
-    for (&name, r) in m.iter().flat_map(|m| m.iter()).filter(|(_, r)| !r.top) {
-        table.push(name);
-        table.push(r.gpu);
-        offsets.push(r.range.as_ref().map_or(super::NONE, |x| x.at as u32));
-        if let Some(x) = &r.range {
-            ranges.push(x.clone());
-        }
-        if let Some(x) = &r.lease {
-            leases.push(x.clone());
-        }
-        if let Some(x) = &r.span {
-            spans.push(x.clone());
-        }
-        let raw = r.resource.as_raw() as usize;
-        if raw != last && seen.insert(raw) {
-            buffers.push(r.resource.clone());
-        }
-        last = raw;
-    }
-    drop(m);
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    let live = Arc::new(super::Live {
-        table,
-        offsets,
-        holds: Arc::new(super::Holds { buffers, leases, spans }),
-        ranges: Arc::new(ranges),
-    });
-    super::TABLES.fetch_add(1, Ordering::Relaxed);
-    let old = kept.replace((at, live.clone()));
-    drop(kept);
-    drop(old);
-    Some(live)
+    let _ = switches().lean;
+    None
 }
 
 // ---- ONE_READ ----

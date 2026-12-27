@@ -1669,6 +1669,7 @@ fn sweep() {
     crate::heaps::trim_idle_card_spare();
     crate::card_pool::trim(2);
     crate::ownedslab::sweep();
+    crate::rt::trim_live_tables();
     trim_idle_bind_spares();
 }
 

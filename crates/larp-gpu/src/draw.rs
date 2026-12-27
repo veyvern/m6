@@ -4151,9 +4151,11 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != active_pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(active_pso) };
-            self.host_pipeline = active_pso.as_raw() as usize;
+            // SAFETY: an open list and a live pipeline. Serialize the first bind
+            // per address stripe (`pipeline::first_bind`) to prevent NVIDIA driver races.
+            let key = active_pso.as_raw() as usize;
+            p.first_bind.run(key, || unsafe { l.SetPipelineState(active_pso) });
+            self.host_pipeline = key;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(active_pso);
@@ -5162,16 +5164,18 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
+            Some((param, dword)) if [x, y, z].iter().any(|&d| d > crate::indirect::PART) => {
+                // Split any dimension exceeding D3D12's 65,535 group limit (`larp-rtx@fc6d006`).
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                    for (_, nz) in dispatch_parts(z) {
+                        for (_, ny) in dispatch_parts(y) {
+                            for (base, nx) in dispatch_parts(x) {
+                                list.list.SetComputeRoot32BitConstant(param, base, dword);
+                                list.list.Dispatch(nx, ny, nz);
+                            }
+                        }
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
@@ -8428,6 +8432,12 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
+fn dispatch_parts(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..groups)
+        .step_by(crate::indirect::PART as usize)
+        .map(move |first| (first, (groups - first).min(crate::indirect::PART)))
+}
+
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;

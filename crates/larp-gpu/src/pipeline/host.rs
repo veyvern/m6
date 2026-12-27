@@ -599,6 +599,7 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    pub(crate) first_bind: super::first_bind::FirstBind,
     pub(crate) root: ID3D12RootSignature,
     /// Optional isolated Tier-1 variant (Mode-B / ISBE-pack / mesh-reloc),
     /// populated either synchronously (warm disk cache / menu warmup) or
@@ -1078,6 +1079,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                first_bind: super::first_bind::FirstBind::default(),
                 root,
                 tier1,
                 stages: bound,
@@ -1621,6 +1623,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                first_bind: super::first_bind::FirstBind::default(),
                 root,
                 tier1,
                 stages: bound,
@@ -1861,6 +1864,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            first_bind: super::first_bind::FirstBind::default(),
             root,
             tier1,
             stages: bound,

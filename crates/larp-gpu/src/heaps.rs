@@ -542,11 +542,12 @@ pub(crate) fn buffer(
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
+        // Attach failed: drop the unreturned buffer first, then release `unknown`
+        // so the heap slot is returned instead of leaked permanently.
+        drop(buffer);
+        drop(unknown);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);

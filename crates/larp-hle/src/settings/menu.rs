@@ -885,7 +885,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+        w @ (When::Now | When::Reset)
+            if !def.target.in_block() && def.target != Target::DrawScale =>
+        {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now {

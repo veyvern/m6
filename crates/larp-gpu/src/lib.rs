@@ -125,7 +125,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-mod sampler;
+pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -151,6 +151,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+pub mod vrs;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
@@ -159,8 +160,8 @@ mod wcslots;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, ask_display_mode, dispatch_presenter_message, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

@@ -91,6 +91,65 @@ pub(crate) fn class(pool: Pool) -> Class {
 
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Explicit video memory limit from `vram_limit` (`settings.ini` / `LARP_VRAM_LIMIT` / `M6_VRAM_LIMIT`),
+/// in bytes; 0: auto (unclamped by `vram_limit`).
+static VRAM_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Clamping bounds for explicit `vram_limit` (MiB).
+pub const MIN_VRAM_LIMIT_MB: u64 = 1024;
+pub const MAX_VRAM_LIMIT_MB: u64 = 65536;
+
+/// Clamps a requested `vram_limit` in MiB: `0` stays `0` (auto), positive values clamp to
+/// `MIN_VRAM_LIMIT_MB..=MAX_VRAM_LIMIT_MB`.
+pub const fn clamp_vram_limit_mb(mb: u64) -> u64 {
+    if mb == 0 {
+        0
+    } else if mb < MIN_VRAM_LIMIT_MB {
+        MIN_VRAM_LIMIT_MB
+    } else if mb > MAX_VRAM_LIMIT_MB {
+        MAX_VRAM_LIMIT_MB
+    } else {
+        mb
+    }
+}
+
+/// Sets the explicit host VRAM budget cap in MiB (`None` or `Some(0)` = auto).
+pub fn ask_vram_limit_mb(mb: Option<u64>) {
+    let clamped_mb = mb.map_or(0, clamp_vram_limit_mb);
+    let bytes = clamped_mb << 20;
+    if VRAM_LIMIT.swap(bytes, Relaxed) != bytes {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.at = None;
+        drop(l);
+        if clamped_mb == 0 {
+            tracing::info!("card memory: video memory limit set to auto (system DXGI budget)");
+        } else {
+            tracing::info!(
+                mb = clamped_mb,
+                "card memory: video memory limit {clamped_mb} MiB (vram_limit); the lower of it and the system's holds"
+            );
+        }
+    }
+}
+
+/// Returns the active clamped `vram_limit` in MiB, or `None` when auto.
+pub fn vram_limit_mb() -> Option<u64> {
+    let bytes = VRAM_LIMIT.load(Relaxed);
+    (bytes > 0).then_some(bytes >> 20)
+}
+
+/// Resolves the effective VRAM budget from system DXGI budget, `--card-budget`, and `vram_limit`.
+/// When both overrides are `0`, returns `system` unchanged.
+pub const fn effective_budget(system: u64, asked: u64, vram_limit: u64) -> u64 {
+    let mut budget = system;
+    if asked > 0 && asked < budget {
+        budget = asked;
+    }
+    if vram_limit > 0 && vram_limit < budget {
+        budget = vram_limit;
+    }
+    budget
+}
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
@@ -197,8 +256,9 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let vram_limit = VRAM_LIMIT.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system, asked, vram_limit),
         system,
         used,
     });
@@ -393,7 +453,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESERVE_LEAST, RESERVE_TIGHT, parse_reserve_mb, reserve_for_budget};
+    use super::{
+        MAX_VRAM_LIMIT_MB, MIN_VRAM_LIMIT_MB, RESERVE_LEAST, RESERVE_TIGHT, clamp_vram_limit_mb,
+        effective_budget, parse_reserve_mb, reserve_for_budget,
+    };
 
     #[test]
     fn tight_budget_uses_80m_reserve_and_honors_override() {
@@ -402,5 +465,28 @@ mod tests {
         assert_eq!(reserve_for_budget(0, None), RESERVE_LEAST);
         assert_eq!(reserve_for_budget(4777 << 20, parse_reserve_mb(Some("297"))), 297 << 20);
         assert_eq!(parse_reserve_mb(Some("0")), None);
+    }
+
+    #[test]
+    fn vram_limit_clamps_and_caps_effective_budget() {
+        assert_eq!(clamp_vram_limit_mb(0), 0);
+        assert_eq!(clamp_vram_limit_mb(256), MIN_VRAM_LIMIT_MB);
+        assert_eq!(clamp_vram_limit_mb(4096), 4096);
+        assert_eq!(clamp_vram_limit_mb(4608), 4608);
+        assert_eq!(clamp_vram_limit_mb(5120), 5120);
+        assert_eq!(clamp_vram_limit_mb(5632), 5632);
+        assert_eq!(clamp_vram_limit_mb(131072), MAX_VRAM_LIMIT_MB);
+
+        let sys = 5800u64 << 20;
+        let lim = 4608u64 << 20;
+        let cli = 5120u64 << 20;
+        // Auto (0) leaves system budget untouched.
+        assert_eq!(effective_budget(sys, 0, 0), sys);
+        assert_eq!(effective_budget(sys, cli, 0), cli);
+        // Explicit vram_limit caps below system and CLI when smaller.
+        assert_eq!(effective_budget(sys, 0, lim), lim);
+        assert_eq!(effective_budget(sys, cli, lim), lim);
+        // Never raises above system DXGI budget.
+        assert_eq!(effective_budget(4096u64 << 20, 0, 5632u64 << 20), 4096u64 << 20);
     }
 }

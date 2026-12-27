@@ -3917,6 +3917,7 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        crate::vrs::apply(list);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};

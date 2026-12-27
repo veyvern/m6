@@ -57,6 +57,45 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// First-person base horizontal FOV at 16:9 (`apps/larp` `first_person_fov`),
+    /// opt-in only.
+    FirstPersonFov,
+    /// Presentation window mode (`larp_gpu::ask_display_mode`): 0 windowed,
+    /// 1 borderless, 2 fullscreen (borderless flip-model).
+    DisplayMode,
+    /// DLSS render preset override (`larp_gpu::dlss::ask_preset`): NGX preset
+    /// number (`E`=5, `J`=10, `K`=11).
+    DlssPreset,
+    /// Dynamic sampler mip LOD bias offset (`larp_gpu::sampler::ask_texture_bias`):
+    /// `-2.0..=+2.0`, default untouched.
+    TextureBias,
+    /// Dynamic sampler anisotropic filtering override (`larp_gpu::sampler::ask_anisotropic_filtering`):
+    /// 4, 8, or 16; dynamic sampler heap only (never static root signatures).
+    AnisotropicFiltering,
+    /// Variable Rate Shading mode on graphics draw lists (`larp_gpu::vrs`):
+    /// 0 off, 1 2x1, 2 2x2.
+    VrsMode,
+    /// Composite draw-distance scale (`larp_hle::settings`): scales
+    /// `object_detail_distance`, `grass_lod`, and inverse `small_cull_threshold`.
+    DrawScale,
+    /// Ambient pedestrian and scenario spawn density scale (`larp_hle::population`).
+    CrowdDensity,
+    /// Road and parked vehicle spawn density scale (`larp_hle::population`).
+    TrafficDensity,
+    /// Explicit host VRAM budget cap in MiB (`larp_gpu::cardmem::ask_vram_limit_mb`):
+    /// 0 auto, else clamped MiB.
+    VramLimit,
+    /// Opt-in ray-tracing denoiser preset (`larp_hle::rtultra`):
+    /// 0 off, 1 crisp, 2 max, 3 raw, 4 auto, 5 rr.
+    RtPreset,
+    /// Opt-in HDR10 presentation (`larp_gpu::hdr`): 0 off, 1 on.
+    Hdr,
+    /// HDR10 peak luminance override in nits (`larp_gpu::hdr::ask_peak_nits`, 400..=1000).
+    HdrPeakNits,
+    /// HDR10 SDR UI paper-white luminance in nits (`larp_gpu::hdr::ask_paper_white`, 80..=400).
+    HdrPaperWhite,
+    /// HDR10 black floor luminance in nits (`larp_gpu::hdr::ask_black_floor`, 0.000..=0.010).
+    HdrBlackFloor,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -86,6 +125,21 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("title"),
+            Target::DisplayMode => Some("windowed"),
+            Target::DlssPreset => Some("M"),
+            Target::TextureBias => Some("0.0"),
+            Target::AnisotropicFiltering => Some("title"),
+            Target::VrsMode => Some("off"),
+            Target::DrawScale => Some("100%"),
+            Target::CrowdDensity => Some("100%"),
+            Target::TrafficDensity => Some("100%"),
+            Target::VramLimit => Some("auto"),
+            Target::RtPreset => Some("off"),
+            Target::Hdr => Some("off"),
+            Target::HdrPeakNits => Some("display"),
+            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrBlackFloor => Some("display"),
         }
     }
 
@@ -106,6 +160,21 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::DisplayMode
+            | Target::DlssPreset
+            | Target::TextureBias
+            | Target::AnisotropicFiltering
+            | Target::VrsMode
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::VramLimit
+            | Target::RtPreset
+            | Target::Hdr
+            | Target::HdrPeakNits
+            | Target::HdrPaperWhite
+            | Target::HdrBlackFloor
             | Target::Language => false,
         }
     }
@@ -459,6 +528,251 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Opt-in base horizontal field of view at 16:9 in first-person view (default leaves the title untouched). Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("55", 55.0),
+            c("65", 65.0),
+            c("75", 75.0),
+            c("85", 85.0),
+            c("95", 95.0),
+            c("100", 100.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "display_mode",
+        page: Page::Picture,
+        label: "Display mode",
+        about: "Window presentation mode: default leaves startup windowed, borderless/fullscreen fills the monitor with flip-model borderless, windowed keeps a framed window.",
+        target: Target::DisplayMode,
+        choices: &[c("borderless", 1.0), c("fullscreen", 2.0), c("windowed", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "NVIDIA NGX DLSS render preset override (E, J, or K). Default uses the layer's standard preset (M).",
+        target: Target::DlssPreset,
+        choices: &[c("E", 5.0), c("J", 10.0), c("K", 11.0)],
+        when: When::Reset,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
+        key: "texture_bias",
+        page: Page::Picture,
+        label: "Texture sharpness bias",
+        about: "Dynamic sampler mip LOD bias offset (-2.0 sharper to +2.0 softer). Default leaves every sampler untouched.",
+        target: Target::TextureBias,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.5", -0.5),
+            c("0.0", 0.0),
+            c("+0.5", 0.5),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TEXTURE_BIAS"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Dynamic sampler-heap anisotropic filtering level (4, 8, or 16; accepts 4x/8x/16x). Static root-signature samplers stay untouched.",
+        target: Target::AnisotropicFiltering,
+        choices: &[c("4", 4.0), c("8", 8.0), c("16", 16.0)],
+        when: When::Reset,
+        env: Some("LARP_ANISOTROPIC_FILTERING"),
+    },
+    Setting {
+        key: "vrs_mode",
+        page: Page::Picture,
+        label: "Variable Rate Shading",
+        about: "Per-draw Variable Rate Shading rate (off, 2x1, or 2x2) when the GPU supports D3D12 VRS Tier 1+.",
+        target: Target::VrsMode,
+        choices: &[c("off", 0.0), c("2x1", 1.0), c("2x2", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VRS_MODE"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances and raises small-object culling below 100%. 100% / default leaves title values untouched.",
+        target: Target::DrawScale,
+        choices: &[
+            c("20%", 0.20),
+            c("40%", 0.40),
+            c("60%", 0.60),
+            c("80%", 0.80),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Opt-in ambient pedestrian and scenario spawn density scale (0% to 150%). 100% / default leaves hooks uninstalled. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: &[
+            c("0%", 0.0),
+            c("25%", 0.25),
+            c("50%", 0.50),
+            c("65%", 0.65),
+            c("80%", 0.80),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Opt-in road and parked vehicle spawn density scale (0% to 150%). 100% / default leaves hooks uninstalled. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: &[
+            c("0%", 0.0),
+            c("25%", 0.25),
+            c("50%", 0.50),
+            c("65%", 0.65),
+            c("80%", 0.80),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "vram_limit",
+        page: Page::Picture,
+        label: "Video memory limit",
+        about: "Caps the layer's host VRAM budget in MiB (auto uses the system DXGI budget).",
+        target: Target::VramLimit,
+        choices: &[
+            c("auto", 0.0),
+            c("4096", 4096.0),
+            c("4608", 4608.0),
+            c("5120", 5120.0),
+            c("5632", 5632.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_VRAM_LIMIT"),
+    },
+    Setting {
+        key: "rt_preset",
+        page: Page::Picture,
+        label: "RT quality & denoiser",
+        about: "Opt-in ray-tracing denoiser preset (auto, crisp, max, raw, rr, or off). Default/off leaves all RT hooks uninstalled. Game build 1.0.2.1 only.",
+        target: Target::RtPreset,
+        choices: &[
+            c("auto", 4.0),
+            c("crisp", 1.0),
+            c("max", 2.0),
+            c("raw", 3.0),
+            c("rr", 5.0),
+            c("off", 0.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RT_ULTRA"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10",
+        about: "HDR10 (PQ / BT.2020) presentation when Windows HDR is active. Takes effect on next start.",
+        target: Target::Hdr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("HDR10 swap chain is configured at startup"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "HDR10 peak luminance override in nits (400 to 1000; default uses DXGI display peak).",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
+            c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
+            c("800", 800.0),
+            c("850", 850.0),
+            c("900", 900.0),
+            c("950", 950.0),
+            c("1000", 1000.0),
+        ],
+        when: When::Start("HDR10 luminance metadata is queried at startup"),
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white",
+        about: "SDR UI paper-white brightness in nits on HDR10 output (80 to 400; default 150).",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("180", 180.0),
+            c("200", 200.0),
+            c("220", 220.0),
+            c("250", 250.0),
+            c("280", 280.0),
+            c("300", 300.0),
+            c("350", 350.0),
+            c("400", 400.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Picture,
+        label: "HDR black floor",
+        about: "HDR10 minimum luminance floor in nits (0.000 to 0.010; default uses DXGI display minimum).",
+        target: Target::HdrBlackFloor,
+        choices: &[
+            c("0.000", 0.000),
+            c("0.001", 0.001),
+            c("0.002", 0.002),
+            c("0.003", 0.003),
+            c("0.004", 0.004),
+            c("0.005", 0.005),
+            c("0.006", 0.006),
+            c("0.007", 0.007),
+            c("0.008", 0.008),
+            c("0.009", 0.009),
+            c("0.010", 0.010),
+        ],
+        when: When::Start("HDR10 luminance metadata is queried at startup"),
+        env: Some("LARP_HDR_BLACK_FLOOR"),
     },
     Setting {
         key: "scaling_mode",

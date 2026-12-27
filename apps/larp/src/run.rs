@@ -258,6 +258,11 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    // Opt-in RT denoiser preset (`rt_preset` / `LARP_RT_ULTRA` / `M6_RT_ULTRA`):
+    // strict no-op when unset / `default` / `off`.
+    // SAFETY: mapped idle title image identified by `hash`, before title execution.
+    unsafe { larp_hle::rtultra::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

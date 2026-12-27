@@ -906,16 +906,51 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
-    let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
+/// Requested DLSS preset from `settings.ini` (`dlss_preset`): `u32::MAX` = default/unset.
+static PRESET_ASKED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Sets the requested DLSS NGX render preset (`None` = default, else `0..=15`, e.g. E=5, J=10, K=11).
+pub fn ask_preset(preset: Option<u32>) {
+    let next = preset.filter(|&p| p <= 15).unwrap_or(u32::MAX);
+    if PRESET_ASKED.swap(next, Relaxed) != next {
+        if next == u32::MAX {
+            tracing::info!("DLSS: render preset set to default (M)");
+        } else {
+            tracing::info!(preset = preset_name(next), "DLSS: render preset set");
+        }
+    }
+}
+
+/// Resolves the effective DLSS preset number given `env` (`LARP_DLSS_PRESET`/`M6_DLSS_PRESET`)
+/// and `asked` (`PRESET_ASKED`, `u32::MAX` for default). Env wins over `settings.ini`;
+/// when both are unset, returns `PRESET_M` (13), matching default behavior.
+fn resolve_preset(env: Option<&str>, asked: u32) -> u32 {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_preset(Some(raw)).unwrap_or_else(|v| {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            );
+            PRESET_M
+        });
+    }
+    if asked <= 15 {
+        asked
+    } else {
         PRESET_M
-    })
+    }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET` / `M6_DLSS_PRESET` or `settings.ini` `dlss_preset`), else M.
+fn preset() -> u32 {
+    let value = std::env::var("LARP_DLSS_PRESET")
+        .or_else(|_| std::env::var("M6_DLSS_PRESET"))
+        .ok();
+    resolve_preset(value.as_deref(), PRESET_ASKED.load(Relaxed))
+}
+
+fn active_preset_num(default_preset: u32) -> u32 {
+    let asked = PRESET_ASKED.load(Relaxed);
+    if asked <= 15 { asked } else { default_preset }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
@@ -1094,6 +1129,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// NGX render preset this feature was created with.
+    preset: u32,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1148,9 +1185,9 @@ struct Context {
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
+    /// and output size, auto exposure, preset): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1446,6 +1483,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    preset: u32,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1491,7 +1529,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1516,7 +1554,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1527,6 +1565,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        preset,
     })
 }
 
@@ -1695,13 +1734,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let wanted_preset = active_preset_num(ngx.preset);
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && f.preset == wanted_preset
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, wanted_preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -1713,7 +1754,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, wanted_preset)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1909,6 +1950,17 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn resolve_preset_honors_env_then_settings_then_default_m() {
+        assert_eq!(super::resolve_preset(None, u32::MAX), super::PRESET_M);
+        assert_eq!(super::resolve_preset(None, 5), 5); // E from settings.ini
+        assert_eq!(super::resolve_preset(None, 10), 10); // J from settings.ini
+        assert_eq!(super::resolve_preset(None, 11), 11); // K from settings.ini
+        assert_eq!(super::resolve_preset(Some("K"), 5), 11); // env wins over settings.ini
+        assert_eq!(super::resolve_preset(Some("E"), u32::MAX), 5);
+        assert_eq!(super::resolve_preset(Some("J"), u32::MAX), 10);
     }
 }
 

@@ -4154,6 +4154,21 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        {
+            let mut options6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: inside `Host::new`'s unsafe block; plain D3D12 feature query into an initialized struct of its size.
+            let vrs_tier = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS6,
+                    (&raw mut options6).cast(),
+                    size_of_val(&options6) as u32,
+                )
+                .ok()
+                .map_or(D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED.0, |_| {
+                    options6.VariableShadingRateTier.0
+                });
+            crate::vrs::set_hardware_tier(vrs_tier);
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4466,6 +4481,9 @@ pub(crate) struct HostList {
     /// open so the submitter can append trailing copyback/compare commands
     /// before closing it once.
     pending_close: std::sync::atomic::AtomicBool,
+    /// Last Variable Rate Shading rate recorded onto this open graphics list
+    /// (`0` = unset / 1x1 default; reset on list open/clear).
+    vrs_rate: std::sync::atomic::AtomicI32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -9199,6 +9217,7 @@ impl Host {
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
+                vrs_rate: std::sync::atomic::AtomicI32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -14293,8 +14312,19 @@ impl HostList {
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
+            self.vrs_rate.store(0, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn vrs_rate_raw(&self) -> i32 {
+        self.vrs_rate.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_vrs_rate_raw(&self, rate: i32) {
+        self.vrs_rate.store(rate, Ordering::Relaxed);
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).
@@ -14328,6 +14358,7 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.ops.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.vrs_rate.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -19953,28 +19984,28 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
+            // Apply startup display mode (`settings.ini` `display_mode` or
+            // `LARP_DISPLAY_MODE` / `M6_DISPLAY_MODE`) asynchronously via PostMessageW
+            // to the window thread so we never deadlock the Win32 message loop from
+            // the render thread (Issue #31 & Wine PR #23). Default/unset leaves the
+            // window untouched (bit-exact with Series S Canonical).
+            let env_mode = std::env::var("LARP_DISPLAY_MODE")
+                .or_else(|_| std::env::var("M6_DISPLAY_MODE"))
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+                .ok();
+            let asked = DISPLAY_ASKED.load(Ordering::Acquire);
+            if startup_borderless(asked, env_mode.as_deref()) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    asked,
+                    env = ?env_mode,
+                    "display mode: borderless fullscreen queued on window thread"
+                );
             }
             let copy = self.new_list()?;
             copy.close();
@@ -21233,6 +21264,43 @@ pub fn on_alt_enter(switched: fn(bool)) {
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 
+/// Requested display mode from `settings.ini` (`display_mode`):
+/// `0` = default (leave startup untouched), `1` = windowed, `2` = borderless/fullscreen.
+static DISPLAY_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const DISPLAY_DEFAULT: u8 = 0;
+const DISPLAY_WINDOWED: u8 = 1;
+const DISPLAY_BORDERLESS: u8 = 2;
+
+fn startup_borderless(asked: u8, env_mode: Option<&str>) -> bool {
+    match asked {
+        DISPLAY_WINDOWED => false,
+        DISPLAY_BORDERLESS => true,
+        _ => match env_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some(
+                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen"
+                | "exclusive" | "1" | "2",
+            ) => true,
+            _ => false,
+        },
+    }
+}
+
+/// Applies the requested `display_mode` setting (`None` = default/untouched,
+/// `Some(0)` = windowed, `Some(1)` = borderless, `Some(2)` = fullscreen/borderless).
+/// When `None`, performs zero window messages so startup stays bit-exact with default.
+pub fn ask_display_mode(mode: Option<u8>) {
+    let asked = match mode {
+        None => DISPLAY_DEFAULT,
+        Some(0) => DISPLAY_WINDOWED,
+        Some(_) => DISPLAY_BORDERLESS,
+    };
+    DISPLAY_ASKED.store(asked, Ordering::Release);
+    if asked == DISPLAY_DEFAULT {
+        return;
+    }
+    let _ = set_borderless(asked == DISPLAY_BORDERLESS);
+}
+
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
 /// no window is shown yet.
@@ -22285,6 +22353,7 @@ pub(crate) mod pix_test_support {
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             pending_close: std::sync::atomic::AtomicBool::new(false),
+            vrs_rate: std::sync::atomic::AtomicI32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]

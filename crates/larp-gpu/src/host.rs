@@ -1681,6 +1681,7 @@ fn sweep() {
     crate::card_pool::trim(2);
     crate::ownedslab::sweep();
     crate::rt::trim_live_tables();
+    crate::drivercache::start();
     if available_physical_ram().is_some_and(|a| a < (2 << 30)) {
         crate::pager::reclaim_kept();
     }

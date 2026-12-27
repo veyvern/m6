@@ -4506,9 +4506,10 @@ mod tests {
 
     #[test]
     fn mode_b_auto_validates_all_48_mf_dump_dxils() {
-        let dump_dir = std::path::Path::new(
-            r"<M6_TEST_MF_DUMP>",
-        );
+        let Some(dump_dir) = std::env::var_os("M6_TEST_MF_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dump_dir = dump_dir.as_path();
         if !dump_dir.exists() {
             return;
         }
@@ -4577,9 +4578,10 @@ mod tests {
 
     #[test]
     fn mode_b_rewrites_and_validates_four_target_dxils() {
-        let dump_dir = std::path::Path::new(
-            r"<M6_TEST_MF_DUMP>",
-        );
+        let Some(dump_dir) = std::env::var_os("M6_TEST_MF_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dump_dir = dump_dir.as_path();
         if !dump_dir.exists() {
             return;
         }
@@ -4608,9 +4610,10 @@ mod tests {
 
     #[test]
     fn mesh_export_relocation_validates_all_seven_candidates() {
-        let dump_dir = std::path::Path::new(
-            r"<M6_TEST_MF_DUMP>",
-        );
+        let Some(dump_dir) = std::env::var_os("M6_TEST_MF_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let dump_dir = dump_dir.as_path();
         if !dump_dir.exists() {
             return;
         }
@@ -4656,9 +4659,9 @@ mod tests {
 
     #[test]
     fn mode_b_auto_validates_installed_dxc_replacements() {
-        let rep_dir = std::path::Path::new(
-            r"<M6_TEST_SHADER_REPLACE>",
-        );
+        let Some(rep_dir) = std::env::var_os("M6_TEST_SHADER_REPLACE").map(std::path::PathBuf::from) else {
+            return;
+        };
         if !rep_dir.exists() {
             return;
         }
@@ -4697,9 +4700,9 @@ mod tests {
 
     #[test]
     fn nv_dynamic_b0_rows_validates_all_seven_foliage_dxils() {
-        let rep_dir = std::path::Path::new(
-            r"<M6_TEST_SHADER_REPLACE>",
-        );
+        let Some(rep_dir) = std::env::var_os("M6_TEST_SHADER_REPLACE").map(std::path::PathBuf::from) else {
+            return;
+        };
         if !rep_dir.exists() {
             return;
         }

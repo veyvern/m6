@@ -2898,9 +2898,10 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::*;
         use windows::core::Interface;
 
-        let mf_dir = std::path::Path::new(
-            r"<M6_TEST_MF_DUMP>",
+        let mf_dir = std::path::PathBuf::from(
+            std::env::var_os("M6_TEST_MF_DUMP").expect("set M6_TEST_MF_DUMP to staged mf-dump directory"),
         );
+        let mf_dir = mf_dir.as_path();
         let load_hash = |hash: &str| -> Vec<u8> {
             for entry in std::fs::read_dir(mf_dir).expect("read mf-dump").flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -3013,10 +3014,10 @@ mod tests {
 
         // Verify BOTH translated `0a2ea81ca59d6510` AND the real DXC shader-replace
         // `0a2ea81ca59d6510.mesh.dxil` (which carries a function-local CONSTANTS_BLOCK)!
-        let dxc_0a2e_path = std::path::Path::new(
-            r"<M6_TEST_DXC_0A2E>",
-        );
-        if dxc_0a2e_path.exists() {
+        if let Some(dxc_0a2e_path) = std::env::var_os("M6_TEST_DXC_0A2E")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        {
             let ms_dxc = std::fs::read(dxc_0a2e_path).expect("read dxc 0a2ea81c.mesh.dxil");
             let ps_raw = load_hash("19acd330dacc8f32");
             let ps_in = super::super::tier1_dxil::specialize_mode_b_auto(&ps_raw)

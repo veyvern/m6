@@ -2534,12 +2534,12 @@ mod quad_mask_tests {
         );
         std::fs::create_dir_all(&out_dir).expect("create out_dir");
 
-        let scratch = PathBuf::from(
-            r"<M6_TEST_SCRATCH_DIR>",
-        );
-        let pso_dir = PathBuf::from(
-            r"<M6_TEST_TIER1_PSO_DIR>",
-        );
+        let Some(scratch) = std::env::var_os("M6_TEST_SCRATCH_DIR").map(PathBuf::from) else {
+            return;
+        };
+        let Some(pso_dir) = std::env::var_os("M6_TEST_TIER1_PSO_DIR").map(PathBuf::from) else {
+            return;
+        };
 
         // Production translation setup (no D3D12 device, no probe_view_limit, no cache writes).
         crate::descriptor::translate_as_host(999_999);

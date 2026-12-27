@@ -262,19 +262,67 @@ fn taken() -> u64 {
     }
 }
 
+/// How long an upscaler mode change must stay unchanged before requesting the
+/// title's frame reset (`LARP_UPSCALER_SETTLE_MS` / `M6_UPSCALER_SETTLE_MS`),
+/// preventing back-to-back VRAM-spiking resets while stepping through F10 choices.
+const SETTLE_DEFAULT_MS: u64 = 1200;
+
+static SETTLING: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+fn settle_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(SETTLE_DEFAULT_MS, |ms| ms.min(10_000))
+}
+
+fn settle_time() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let v = std::env::var("LARP_UPSCALER_SETTLE_MS")
+            .or_else(|_| std::env::var("M6_UPSCALER_SETTLE_MS"))
+            .ok();
+        settle_ms(v.as_deref())
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+fn settled(
+    since: &mut Option<(u64, std::time::Instant)>,
+    asked: u64,
+    now: std::time::Instant,
+    settle: std::time::Duration,
+) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= settle,
+        _ => {
+            *since = Some((asked, now));
+            settle.is_zero()
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
-/// raised, here and on this thread so that the frame's end finds it at its
-/// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// raised once the selection settles, here and on this thread so that the
+/// frame's end finds it at its first test (module comment), and at every
+/// frame until the reset has taken it.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
-        // SAFETY: the title's global in its mapped image, a byte its own
-        // code sets to 1 (`frame_reset_request`) and reads on its update
-        // and render threads.
-        unsafe { (request as *mut u8).write_volatile(1) };
+    let asked = asked_for();
+    if request != 0 && taken != NOT_TAKEN && taken != asked {
+        let ready = {
+            let mut since = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+            settled(&mut since, asked, std::time::Instant::now(), settle_time())
+        };
+        if ready {
+            // SAFETY: the title's global in its mapped image, a byte its own
+            // code sets to 1 (`frame_reset_request`) and reads on its update
+            // and render threads.
+            unsafe { (request as *mut u8).write_volatile(1) };
+        }
+    } else if let Ok(mut since) = SETTLING.try_lock() {
+        *since = None;
     }
 }
 
@@ -2000,4 +2048,30 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{SETTLE_DEFAULT_MS, settle_ms, settled};
+
+    #[test]
+    fn upscaler_settle_debounces_mode_steps_and_allows_zero_override() {
+        assert_eq!(settle_ms(None), SETTLE_DEFAULT_MS);
+        assert_eq!(settle_ms(Some("0")), 0);
+        assert_eq!(settle_ms(Some("99999")), 10_000);
+
+        let t0 = Instant::now();
+        let d = Duration::from_millis(1200);
+        let mut since = None;
+        assert!(!settled(&mut since, 1, t0, d));
+        assert!(!settled(&mut since, 1, t0 + Duration::from_millis(1199), d));
+        assert!(settled(&mut since, 1, t0 + d, d));
+        // Stepping to a new mode restarts the settle timer.
+        assert!(!settled(&mut since, 2, t0 + d + Duration::from_millis(10), d));
+        // Zero settle fires immediately.
+        let mut zero = None;
+        assert!(settled(&mut zero, 3, t0, Duration::ZERO));
+    }
 }

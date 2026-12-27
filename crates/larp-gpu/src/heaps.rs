@@ -134,22 +134,77 @@ impl Heap {
     }
 }
 
+/// How long an empty heap must sit before a `make` counts as churn (ms).
+const REMADE_WITHIN_MS: u64 = 30_000;
+/// How long a churning kind keeps a second empty heap (ms).
+const KEEP_FOR_MS: u64 = 120_000;
+/// Empty heaps held while a kind is churning and memory headroom allows.
+const KEPT_CHURNING: usize = 2;
+
+fn keeps_remade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_HEAP_KEEP")
+            .or_else(|_| std::env::var("M6_HEAP_KEEP"))
+            .ok();
+        !v.as_deref().is_some_and(|s| {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Churn {
+    made: u64,
+    released: u64,
+    remade: u64,
+    last_release: Option<u64>,
+    keep_until: u64,
+}
+
+impl Churn {
+    const NEW: Churn = Churn { made: 0, released: 0, remade: 0, last_release: None, keep_until: 0 };
+
+    fn made(&mut self, now: u64) {
+        self.made += 1;
+        if self.last_release.is_some_and(|t| now.saturating_sub(t) <= REMADE_WITHIN_MS) {
+            self.remade += 1;
+            self.keep_until = now.saturating_add(KEEP_FOR_MS);
+        }
+    }
+
+    fn released(&mut self, now: u64) {
+        self.released += 1;
+        self.last_release = Some(now);
+    }
+
+    fn keeping(self, now: u64) -> bool {
+        self.keep_until != 0 && now < self.keep_until
+    }
+}
+
+fn empties_held(keeping: bool, under_pressure: bool) -> usize {
+    if keeping && !under_pressure { KEPT_CHURNING } else { 1 }
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Tracks release->recreate churn so hot kinds keep a second empty spare.
+    churn: Churn,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
+    Pool { heaps: Vec::new(), refused: false, churn: Churn::NEW },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -247,8 +302,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, size - len);
     }
     let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
+    let now = crate::host::now_ms();
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.churn.made(now);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -294,11 +351,19 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let is_empty = h.empty();
+        let now = crate::host::now_ms();
         if is_empty && is_card {
-            h.empty_since = Some(crate::host::now_ms());
+            h.empty_since = Some(now);
         }
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if should_release_empty_heap(is_empty, release_empty_card, other_empty) {
+        let held = empties_held(keeps_remade() && pool.churn.keeping(now), release_empty_card);
+        let other_empties = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+            .count();
+        if should_release_empty_heap(is_empty, release_empty_card, || other_empties >= held) {
+            pool.churn.released(now);
             pool.heaps[heap].take()
         } else {
             None
@@ -593,5 +658,21 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn churn_keeps_second_empty_heap_only_without_pressure() {
+        let mut c = super::Churn::NEW;
+        c.made(1_000);
+        assert!(!c.keeping(1_000));
+        c.released(5_000);
+        // Recreated within REMADE_WITHIN_MS -> enters keep window for KEEP_FOR_MS.
+        c.made(20_000);
+        assert_eq!(c.remade, 1);
+        assert!(c.keeping(20_000));
+        assert_eq!(super::empties_held(c.keeping(20_000), false), 2);
+        // Under VRAM pressure, drops back to 1 immediately.
+        assert_eq!(super::empties_held(c.keeping(20_000), true), 1);
+        assert!(!c.keeping(20_000 + super::KEEP_FOR_MS));
     }
 }

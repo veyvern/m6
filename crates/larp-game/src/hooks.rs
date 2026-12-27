@@ -1375,6 +1375,8 @@ pub struct Hooks {
     pub first_person: Option<FirstPerson>,
     /// Ambient pedestrian and vehicle population density getters (`larp_hle::population`).
     pub population: Option<Population>,
+    /// Opt-in free-roam rain fix weather-thread hook and globals (`apps/larp/src/rain.rs`).
+    pub rain_fix: Option<RainFix>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2153,7 +2155,43 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    rain_fix: Some(RainFix {
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function {
+            rva: 0x237_0F50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x50],
+            rip_relative: &[],
+        },
+        globals: RainGlobals {
+            atmos_preset_mgr_ptr: 0x856_E340,
+            on_mission_flag: 0x9E4_0E38,
+            force_type_idx: 0xAB4_61CC,
+            override_type_idx: 0xAB4_6418,
+        },
+    }),
 }];
+
+/// Opt-in free-roam rain fix hook and verified `.data` globals (`apps/larp/src/rain.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RainFix {
+    /// Dynamic weather cycle tick (`update_dynamic`).
+    pub update_dynamic: Function,
+    /// Title `.data` global offsets checked during free-roam rain ticks.
+    pub globals: RainGlobals,
+}
+
+/// Verified `.data` global RVAs used by [`RainFix`].
+#[derive(Debug, Clone, Copy)]
+pub struct RainGlobals {
+    /// Cutscene atmosphere preset manager pointer (`+4` non-zero during cutscenes).
+    pub atmos_preset_mgr_ptr: usize,
+    /// Non-zero while a mission owns weather.
+    pub on_mission_flag: usize,
+    /// Forced weather type index (`-1` when unset).
+    pub force_type_idx: usize,
+    /// Override weather type index (`-1` when unset).
+    pub override_type_idx: usize,
+}
 
 /// Population density getter functions in the title executable (`larp_hle::population`),
 /// returning an `f32` scale factor in `xmm0`.

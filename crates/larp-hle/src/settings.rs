@@ -182,8 +182,47 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Opt-in first-person base horizontal FOV in degrees (`0` = default/disabled).
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+/// Opt-in free-roam rain fix (`0` = unset/default off, `1` = off, `2` = on).
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+/// Set once `apps/larp/src/rain.rs` verifies and installs the weather hook.
+static RAIN_HOOK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Returns explicit `rain_fix` setting (`Some(true)` = on, `Some(false)` = off, `None` = unset).
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Returns `true` ONLY when `rain_fix` is explicitly enabled via `settings.ini` or
+/// `LARP_RAIN_FIX` / `M6_RAIN_FIX`. Unset / `default` / `off` returns `false`.
+pub fn rain_fix_enabled() -> bool {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_var_bridged("LARP_RAIN_FIX")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
+    }
+}
+
+pub fn set_rain_hook_available() {
+    RAIN_HOOK_AVAILABLE.store(true, Ordering::Relaxed);
+}
+
+fn rain_fix_status() -> String {
+    if !rain_fix_enabled() {
+        return String::new();
+    }
+    if RAIN_HOOK_AVAILABLE.load(Ordering::Relaxed) {
+        "Active (free-roam weather-thread rain fix).".to_owned()
+    } else {
+        "Takes effect on next start (hook stays uninstalled when off at launch).".to_owned()
+    }
+}
 
 /// Returns the opted-in first-person horizontal FOV in degrees (`55..=100`), or `None` when default.
 pub fn first_person_fov() -> Option<f32> {
@@ -315,6 +354,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         [var, "LARP_HDR_PEAK_NITS"]
             .into_iter()
             .find_map(env_var_bridged)?
+    } else if s.target == Target::RayReconstruction {
+        [var, "LARP_RAY_RECONSTRUCTION"]
+            .into_iter()
+            .find_map(env_var_bridged)?
     } else {
         env_var_bridged(var)?
     };
@@ -338,6 +381,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 | Target::HdrPeakNits
                 | Target::HdrPaperWhite
                 | Target::HdrBlackFloor
+                | Target::RainFix
+                | Target::RayReconstruction
+                | Target::FrameWarp
         )
     {
         return None;
@@ -468,6 +514,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && (0.0..=0.010).contains(v)),
+        Target::RainFix | Target::RayReconstruction => match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(trimmed).map(|m| f64::from(m as u8)),
         Target::NvapiCvv => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -537,6 +589,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPeakNits => larp_gpu::hdr::ask_peak_nits(value.map(|v| v as f32)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrBlackFloor => larp_gpu::hdr::ask_black_floor(value.map(|v| v as f32)),
+        Target::RainFix => {
+            let code = match value {
+                None => 0,
+                Some(v) if v >= 0.5 => 2,
+                Some(_) => 1,
+            };
+            RAIN_FIX.store(code, Ordering::Relaxed);
+        }
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v >= 0.5)),
+        Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
+            value.map_or(0, |v| u8::from(v >= 0.5)),
+        )),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -596,6 +660,9 @@ fn ours_status(target: Target) -> String {
         Target::RtPreset => crate::rtultra::status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::HdrPeakNits | Target::HdrPaperWhite | Target::HdrBlackFloor => String::new(),
+        Target::RainFix => rain_fix_status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
@@ -1194,6 +1261,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPeakNits
             | Target::HdrPaperWhite
             | Target::HdrBlackFloor
+            | Target::RainFix
+            | Target::RayReconstruction
+            | Target::FrameWarp
             | Target::Language => None,
         }
     }
@@ -1255,6 +1325,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPeakNits
             | Target::HdrPaperWhite
             | Target::HdrBlackFloor
+            | Target::RainFix
+            | Target::RayReconstruction
+            | Target::FrameWarp
             | Target::Language => {}
         }
     }
@@ -1822,5 +1895,81 @@ mod tests {
         assert_eq!(larp_gpu::cardmem::vram_limit_mb(), None);
         assert_eq!(crate::rtultra::active_mode(), 0);
         assert!(!crate::rtultra::installed());
+    }
+
+    #[test]
+    fn sprint_46c_settings_parse_env_bridge_and_noop_invariants() {
+        use super::{ours, rain_fix, rain_fix_enabled};
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+
+        // 1. settings.ini choice parsing for all 3 Sprint 46C keys.
+        for key in ["rain_fix", "ray_reconstruction", "frame_warp"] {
+            let s = find(key);
+            assert_eq!(parse(s, "default"), Some(None), "{key} default");
+            assert!(parse(s, "off").unwrap().is_some(), "{key} off");
+            assert!(parse(s, "on").unwrap().is_some(), "{key} on");
+            assert_eq!(parse(s, "bogus"), None, "{key} rejects invalid");
+        }
+
+        // 2. Bridged LARP_* and M6_* env parsing (including M6_RAY_RECONSTRUCTION alias).
+        let rain_s = Setting {
+            env: Some("LARP_TEST_46C_RAIN_FIX"),
+            ..*find("rain_fix")
+        };
+        let rr_s = Setting {
+            env: Some("LARP_TEST_46C_RR"),
+            ..*find("ray_reconstruction")
+        };
+        let fw_s = Setting {
+            env: Some("LARP_TEST_46C_FRAME_WARP"),
+            ..*find("frame_warp")
+        };
+        unsafe {
+            std::env::remove_var("LARP_TEST_46C_RAIN_FIX");
+            std::env::set_var("M6_TEST_46C_RAIN_FIX", "on");
+            std::env::remove_var("LARP_TEST_46C_RR");
+            std::env::set_var("M6_TEST_46C_RR", "1");
+            std::env::remove_var("LARP_TEST_46C_FRAME_WARP");
+            std::env::set_var("M6_TEST_46C_FRAME_WARP", "reflex2");
+        }
+        assert_eq!(env(&rain_s), Some(("on".to_owned(), 1.0)));
+        assert_eq!(env(&rr_s), Some(("1".to_owned(), 1.0)));
+        assert_eq!(env(&fw_s), Some(("reflex2".to_owned(), 1.0)));
+
+        // Explicit `default` produces None (zero override).
+        unsafe {
+            std::env::set_var("LARP_TEST_46C_RAIN_FIX", "default");
+            std::env::set_var("LARP_TEST_46C_RR", "default");
+            std::env::set_var("LARP_TEST_46C_FRAME_WARP", "default");
+        }
+        assert_eq!(env(&rain_s), None);
+        assert_eq!(env(&rr_s), None);
+        assert_eq!(env(&fw_s), None);
+        unsafe {
+            std::env::remove_var("LARP_TEST_46C_RAIN_FIX");
+            std::env::remove_var("M6_TEST_46C_RAIN_FIX");
+            std::env::remove_var("LARP_TEST_46C_RR");
+            std::env::remove_var("M6_TEST_46C_RR");
+            std::env::remove_var("LARP_TEST_46C_FRAME_WARP");
+            std::env::remove_var("M6_TEST_46C_FRAME_WARP");
+        }
+
+        // 3. Off/default no-op invariants: all 3 features stay completely inactive.
+        ours(Target::RainFix, Some(0.0));
+        ours(Target::RayReconstruction, Some(0.0));
+        ours(Target::FrameWarp, Some(0.0));
+        assert_eq!(rain_fix(), Some(false));
+        assert!(!rain_fix_enabled());
+        assert!(!larp_gpu::rr::asked());
+        assert!(!larp_gpu::framewarp::active());
+
+        // Reset back to unset (None) so subsequent tests see clean defaults.
+        ours(Target::RainFix, None);
+        ours(Target::RayReconstruction, None);
+        ours(Target::FrameWarp, None);
+        assert_eq!(rain_fix(), None);
+        assert!(!rain_fix_enabled());
+        assert!(!larp_gpu::rr::asked());
+        assert!(!larp_gpu::framewarp::active());
     }
 }

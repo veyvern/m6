@@ -96,6 +96,12 @@ pub enum Target {
     HdrPaperWhite,
     /// HDR10 black floor luminance in nits (`larp_gpu::hdr::ask_black_floor`, 0.000..=0.010).
     HdrBlackFloor,
+    /// Free-roam rain fix (`apps/larp/src/rain.rs`): 0 off, 1 on.
+    RainFix,
+    /// NVIDIA DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
+    /// NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`): 0 off, 1 on.
+    FrameWarp,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -140,6 +146,9 @@ impl Target {
             Target::HdrPeakNits => Some("display"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrBlackFloor => Some("display"),
+            Target::RainFix => Some("off"),
+            Target::RayReconstruction => Some("off"),
+            Target::FrameWarp => Some("off"),
         }
     }
 
@@ -175,6 +184,9 @@ impl Target {
             | Target::HdrPeakNits
             | Target::HdrPaperWhite
             | Target::HdrBlackFloor
+            | Target::RainFix
+            | Target::RayReconstruction
+            | Target::FrameWarp
             | Target::Language => false,
         }
     }
@@ -773,6 +785,36 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("HDR10 luminance metadata is queried at startup"),
         env: Some("LARP_HDR_BLACK_FLOOR"),
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Free-roam rain fix",
+        about: "Opt-in weather-thread fix for missing regional free-roam rain (off/default leaves the hook uninstalled). Game build 1.0.2.1 only.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RAIN_FIX"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "Opt-in NVIDIA DLSS Ray Reconstruction (NGX SuperSamplingDenoising, nvngx_dlssd.dll). Falls back cleanly to DLSS SR if unavailable; off/default runs zero RR passes.",
+        target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp",
+        about: "Opt-in NVIDIA Reflex 2 Frame Warp (nvngx_latewarp.dll, NGX Feature 15) on HUDless scene presentation. Falls back cleanly when unavailable; off/default runs zero warp hooks.",
+        target: Target::FrameWarp,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP"),
     },
     Setting {
         key: "scaling_mode",

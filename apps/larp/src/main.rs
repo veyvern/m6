@@ -19,6 +19,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod queue_put;
+mod rain;
 mod run;
 mod shader;
 mod subrender;

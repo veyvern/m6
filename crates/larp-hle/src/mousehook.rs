@@ -146,6 +146,9 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
+    if larp_gpu::framewarp::active() {
+        larp_gpu::framewarp::record_mouse_counts(dx, dy);
+    }
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
@@ -154,6 +157,9 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
+    if larp_gpu::framewarp::active() {
+        larp_gpu::framewarp::discard_mouse();
+    }
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
 }
@@ -244,6 +250,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
+            if larp_gpu::framewarp::active() {
+                let sy_signed = if invert_y { sens * sy } else { -(sens * sy) };
+                larp_gpu::framewarp::mark_input_consumed([sens * sx, sy_signed]);
+            }
         }
     });
 }

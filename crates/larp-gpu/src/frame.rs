@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -25,8 +25,64 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+/// Displayed FPS cap when frame generation is active (`0` = off / untouched).
+static FG_FPS_CAP: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the displayed FPS cap used while frame generation is active (`0` = off).
+/// Paces native title frames to `multiplier / cap_fps` so the FG pacer spaces
+/// real + generated frames evenly without dropping generated pictures.
+pub fn ask_fg_fps_cap(fps: u32) {
+    let clamped = if fps == 0 { 0 } else { fps.clamp(10, 1000) };
+    let prev = FG_FPS_CAP.swap(clamped, Ordering::Relaxed);
+    if prev != clamped {
+        if clamped == 0 {
+            tracing::info!("fg_fps_cap: off");
+        } else {
+            tracing::info!(fps = clamped, "fg_fps_cap: displayed FPS cap set");
+        }
+    }
+}
+
+/// Active displayed FPS cap for frame generation (`0` = off).
+pub fn fg_fps_cap() -> u32 {
+    FG_FPS_CAP.load(Ordering::Relaxed)
+}
+
+/// Effective displayed multiplier from either NGX/FSR/MVFG/Ditto FG or Streamline DLSS-G.
+fn active_fg_multiplier() -> u32 {
+    let dlssfg_mult = crate::dlssfg::generated_each().saturating_add(1);
+    let slfg_mult = crate::slfg::shown_per_frame().max(1);
+    dlssfg_mult.max(slfg_mult)
+}
+
+/// Computes the paced native frame interval from the title's requested interval,
+/// the optional FG displayed-FPS cap (`0` = off), and the active FG multiplier (`1` = FG off).
+fn effective_interval(title_interval: Duration, cap_fps: u32, multiplier: u32) -> Duration {
+    if cap_fps == 0 || multiplier <= 1 {
+        return title_interval;
+    }
+    let fg_ns = (1_000_000_000u128 * u128::from(multiplier)) / u128::from(cap_fps);
+    title_interval.max(Duration::from_nanos(fg_ns as u64))
+}
+
+/// Status line for the F10 menu.
+pub fn fg_fps_cap_status() -> String {
+    let cap = fg_fps_cap();
+    if cap == 0 {
+        return String::new();
+    }
+    let mult = active_fg_multiplier();
+    if mult <= 1 {
+        format!("{cap} FPS (inactive while frame generation is off)")
+    } else {
+        let native = f64::from(cap) / f64::from(mult);
+        format!("capped at {cap} FPS ({native:.1} native x {mult}x)")
+    }
+}
+
 struct Clock {
     start: Instant,
+    title_interval: Duration,
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
@@ -54,6 +110,7 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     tracing::info!(?interval, "frame interval: asked by the title");
+    let effective = effective_interval(interval, fg_fps_cap(), active_fg_multiplier());
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -62,7 +119,8 @@ pub(crate) extern "system" fn set_interval(
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        title_interval: interval,
+        interval: effective,
         first,
     });
     S_OK
@@ -99,9 +157,20 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        title_interval: SIXTIETH,
+        interval: effective_interval(SIXTIETH, fg_fps_cap(), active_fg_multiplier()),
         first: 0,
     });
+    let wanted = effective_interval(c.title_interval, fg_fps_cap(), active_fg_multiplier());
+    if wanted != c.interval {
+        c.first = LAST
+            .iter()
+            .map(|t| t.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        c.start = Instant::now();
+        c.interval = wanted;
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
@@ -205,4 +274,43 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fg_fps_cap_preserves_title_interval_when_off_or_fg_disabled() {
+        let sixty = Duration::from_micros(16_667);
+        assert_eq!(effective_interval(sixty, 0, 1), sixty);
+        assert_eq!(effective_interval(sixty, 0, 2), sixty);
+        assert_eq!(effective_interval(sixty, 0, 4), sixty);
+        assert_eq!(effective_interval(sixty, 60, 1), sixty);
+        assert_eq!(effective_interval(sixty, 40, 0), sixty);
+    }
+
+    #[test]
+    fn fg_fps_cap_scales_native_interval_by_fg_multiplier() {
+        let sixty = Duration::from_micros(16_667);
+        // 60 displayed at 2x => 30 native (33.333 ms)
+        assert_eq!(
+            effective_interval(sixty, 60, 2),
+            Duration::from_nanos(33_333_333)
+        );
+        // 60 displayed at 3x => 20 native (50.0 ms)
+        assert_eq!(effective_interval(sixty, 60, 3), Duration::from_millis(50));
+        // 90 displayed at 2x => 45 native (22.222 ms)
+        assert_eq!(
+            effective_interval(sixty, 90, 2),
+            Duration::from_nanos(22_222_222)
+        );
+        // 120 displayed at 3x => 40 native (25.0 ms)
+        assert_eq!(effective_interval(sixty, 120, 3), Duration::from_millis(25));
+        // 144 displayed at 2x => 72 native (13.888 ms) -> never faster than title's 60 Hz cap
+        assert_eq!(effective_interval(sixty, 144, 2), sixty);
+        // 120 displayed at 2x => 60 native (16.666 ms) -> clamped to title's 30 Hz cap when title asks 30
+        let thirty = Duration::from_micros(33_333);
+        assert_eq!(effective_interval(thirty, 120, 2), thirty);
+    }
 }

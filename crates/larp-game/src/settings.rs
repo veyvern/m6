@@ -102,6 +102,8 @@ pub enum Target {
     RayReconstruction,
     /// NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
+    /// Displayed FPS cap while frame generation is active (`larp_gpu::frame::ask_fg_fps_cap`, 0 = off).
+    FgFpsCap,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -149,6 +151,7 @@ impl Target {
             Target::RainFix => Some("off"),
             Target::RayReconstruction => Some("off"),
             Target::FrameWarp => Some("off"),
+            Target::FgFpsCap => Some("off"),
         }
     }
 
@@ -187,6 +190,7 @@ impl Target {
             | Target::RainFix
             | Target::RayReconstruction
             | Target::FrameWarp
+            | Target::FgFpsCap
             | Target::Language => false,
         }
     }
@@ -490,6 +494,29 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
+    },
+    Setting {
+        key: "fg_fps_cap",
+        page: Page::Picture,
+        label: "FG FPS cap",
+        about: "Displayed FPS ceiling while frame generation is active (paces native title frames to cap / multiplier). Off/default leaves pacing untouched.",
+        target: Target::FgFpsCap,
+        choices: &[
+            c("off", 0.0),
+            c("40", 40.0),
+            c("48", 48.0),
+            c("60", 60.0),
+            c("72", 72.0),
+            c("80", 80.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FG_FPS_CAP"),
     },
     Setting {
         key: "frame_generator",

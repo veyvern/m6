@@ -384,6 +384,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 | Target::RainFix
                 | Target::RayReconstruction
                 | Target::FrameWarp
+                | Target::FgFpsCap
         )
     {
         return None;
@@ -520,6 +521,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(trimmed).map(|m| f64::from(m as u8)),
+        Target::FgFpsCap => match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "off" | "none" => Some(0.0),
+            t => t
+                .trim_end_matches("fps")
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|fps| (10..=1000).contains(fps))
+                .map(f64::from),
+        },
         Target::NvapiCvv => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -601,6 +612,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.map_or(0, |v| u8::from(v >= 0.5)),
         )),
+        Target::FgFpsCap => {
+            larp_gpu::frame::ask_fg_fps_cap(value.map_or(0, |v| v.round().max(0.0) as u32));
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -663,6 +677,7 @@ fn ours_status(target: Target) -> String {
         Target::RainFix => rain_fix_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::FgFpsCap => larp_gpu::frame::fg_fps_cap_status(),
         Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
@@ -1264,6 +1279,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::RayReconstruction
             | Target::FrameWarp
+            | Target::FgFpsCap
             | Target::Language => None,
         }
     }
@@ -1328,6 +1344,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::RayReconstruction
             | Target::FrameWarp
+            | Target::FgFpsCap
             | Target::Language => {}
         }
     }
@@ -1971,5 +1988,49 @@ mod tests {
         assert!(!rain_fix_enabled());
         assert!(!larp_gpu::rr::asked());
         assert!(!larp_gpu::framewarp::active());
+    }
+
+    #[test]
+    fn fg_fps_cap_settings_env_and_default_invariant() {
+        use super::ours;
+        let base = SETTINGS
+            .iter()
+            .find(|s| s.key == "fg_fps_cap")
+            .expect("fg_fps_cap registered");
+        assert_eq!(base.target, Target::FgFpsCap);
+        assert_eq!(base.env, Some("LARP_FG_FPS_CAP"));
+        assert!(!base.target.in_block());
+        assert_eq!(base.target.layer_default(), Some("off"));
+        assert_eq!(parse(base, "default"), Some(None));
+        assert_eq!(base.choices[parse(base, "off").unwrap().unwrap()].value, 0.0);
+        assert_eq!(base.choices[parse(base, "60").unwrap().unwrap()].value, 60.0);
+        assert_eq!(base.choices[parse(base, "120").unwrap().unwrap()].value, 120.0);
+        assert_eq!(parse(base, "bogus"), None);
+
+        let s = Setting {
+            env: Some("LARP_TEST_FG_FPS_CAP"),
+            ..*base
+        };
+        unsafe {
+            std::env::remove_var("LARP_TEST_FG_FPS_CAP");
+            std::env::remove_var("M6_TEST_FG_FPS_CAP");
+            std::env::set_var("M6_TEST_FG_FPS_CAP", "90");
+        }
+        assert_eq!(env(&s), Some(("90".to_owned(), 90.0)));
+        unsafe { std::env::set_var("M6_TEST_FG_FPS_CAP", "off"); }
+        assert_eq!(env(&s), Some(("off".to_owned(), 0.0)));
+        unsafe { std::env::set_var("M6_TEST_FG_FPS_CAP", "default"); }
+        assert_eq!(env(&s), None);
+        unsafe {
+            std::env::remove_var("LARP_TEST_FG_FPS_CAP");
+            std::env::remove_var("M6_TEST_FG_FPS_CAP");
+        }
+
+        ours(Target::FgFpsCap, Some(72.0));
+        assert_eq!(larp_gpu::frame::fg_fps_cap(), 72);
+        ours(Target::FgFpsCap, Some(0.0));
+        assert_eq!(larp_gpu::frame::fg_fps_cap(), 0);
+        ours(Target::FgFpsCap, None);
+        assert_eq!(larp_gpu::frame::fg_fps_cap(), 0);
     }
 }

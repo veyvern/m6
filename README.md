@@ -87,6 +87,20 @@ For cache tiers, `M6_*` runtime switches, and tuning details, see [docs/m6-runti
 
 ---
 
+## M6 Launcher
+
+An optional desktop launcher (`launcher/`) manages profiles, display/graphics/FG settings (`settings.ini`), `controls.ini` bindings, save backups, local DLL/mod toggles, NVIDIA shader-heap preflight, and verified `m6.exe` release downloads.
+
+- **Install:** Download and run `M6-Launcher-Setup.exe` from [GitHub Releases](https://github.com/veyvern/m6/releases).
+- **Build from source:**
+  ```powershell
+  cd launcher
+  cargo build --release
+  ```
+  *(Outputs `launcher\target\release\m6-launcher.exe`. To package the installer with Inno Setup 6, run `iscc launcher\installer\m6-launcher.iss`.)*
+
+---
+
 ## Architecture
 
 ```mermaid

@@ -74,7 +74,7 @@ Copy-Item .\target\release\m6.exe <path-to-runtime>\bin\m6.exe
 
 ## Quick Start
 
-> `m6.exe` is a CLI runtime — double-clicking `m6.exe` directly will not launch a workload. Use **M6 Launcher** (Option A) or run `m6.exe run ...` from PowerShell (Option B).
+> `m6.exe` is a CLI runtime — double-clicking `m6.exe` directly will not launch a workload. Use **M6 Launcher** (Option A), the **`series-s.cmd` / `series-x.cmd` scripts** (Option B), or run `m6.exe run ...` from PowerShell (Option C).
 
 ### Option A: Run with M6 Launcher (Recommended)
 
@@ -97,7 +97,21 @@ cargo build --release
 ```
 *(Outputs `launcher\target\release\m6-launcher.exe`. To package the installer with Inno Setup 6, run `iscc launcher\installer\m6-launcher.iss`.)*
 
-### Option B: Run `m6.exe` Standalone (CLI)
+### Option B: Run with `series-s.cmd` / `series-x.cmd` (Quick Scripts)
+
+1. **Stage `m6.exe` and scripts** into `<runtime>\`:
+   - Place `m6.exe` in `<runtime>\bin\m6.exe`.
+   - Copy `series-s.cmd`, `series-x.cmd`, and `configure.cmd` from [docs/launchers/](docs/launchers/) into `<runtime>\`, and copy `docs\launchers\bin\launch.ps1` and `docs\launchers\bin\configure.ps1` into `<runtime>\bin\`.
+2. **Select the game folder** once by running `configure.cmd` (writes `game-dir.txt`).
+3. **Set the per-app NVIDIA shader heap** once from an Administrator PowerShell:
+   ```powershell
+   .\bin\m6.exe nv-profile --mb 1024
+   ```
+   *(Use `--mb 2048` on 12 GiB+ GPUs.)*
+4. **Configure budget (optional):** In `<runtime>\options.ini`, set `stream_budget = 2400` and `frame_rate = 60` for 6 GiB GPUs.
+5. **Launch** by running `series-s.cmd` (Xbox Series S profile, recommended for 6–8 GiB GPUs) or `series-x.cmd` (Xbox Series X profile). Pass `-Intro` to keep the intro video; logs are written to `logs\play.log`.
+
+### Option C: Run `m6.exe` Standalone (CLI)
 
 1. **Stage `m6.exe`:** Download `m6.exe` from [GitHub Releases](https://github.com/veyvern/m6/releases) (or build from source above) and place it in `<runtime>\bin\m6.exe`.
 2. **Set the per-app NVIDIA shader heap** once from an Administrator PowerShell:

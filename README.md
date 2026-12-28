@@ -74,30 +74,47 @@ Copy-Item .\target\release\m6.exe <path-to-runtime>\bin\m6.exe
 
 ## Quick Start
 
-1. **Stage `m6.exe`** into `<runtime>\bin\m6.exe`.
+> `m6.exe` is a CLI runtime — double-clicking `m6.exe` directly will not launch a workload. Use **M6 Launcher** (Option A) or run `m6.exe run ...` from PowerShell (Option B).
+
+### Option A: Run with M6 Launcher (Recommended)
+
+M6 Launcher (`launcher/`) handles profiles and custom presets, 49 live Display/Graphics/FG/Hardware settings (`settings.ini`), `controls.ini` bindings, save backups, local DLL/mod toggles, NVIDIA shader-heap setup, and verified `m6.exe` release downloads.
+
+1. **Install M6 Launcher:** Download and run `M6-Launcher-Setup.exe` from [GitHub Releases](https://github.com/veyvern/m6/releases) (or build from source below).
+2. **Set `m6.exe` and workload folder:** Open **Files & logs** ->
+   - Click **Download latest m6.exe** (downloads & verifies SHA-256 from Releases automatically), **or** click **Browse…** on **M6 executable** to point at an existing `<runtime>\bin\m6.exe` (existing `data\` and `cache\` folders are detected automatically).
+   - Click **Browse…** on **Game folder** and select your workload directory.
+3. **Set NVIDIA shader heap (once, NVIDIA GPUs):** Open **Hardware** -> **System preflight** -> apply **1024 MiB** (6–8 GiB GPUs) or **2048 MiB** (12 GiB+ GPUs).
+4. **Assign the discrete GPU (laptops):** In Windows Graphics Settings (`Settings > System > Display > Graphics`), set `m6.exe` to **High Performance**.
+5. **Launch:** Pick a preset on **Home** (or customize settings in **Display / Graphics / Interface / Controls / Hardware**), then click **Play** -> **Launch M6**.
+
+*(Optional headless quick-launch via Desktop/Start Menu/Steam shortcut: `m6-launcher.exe --play --profile "<name>"`.)*
+
+**Build launcher from source:**
+```powershell
+cd launcher
+cargo build --release
+```
+*(Outputs `launcher\target\release\m6-launcher.exe`. To package the installer with Inno Setup 6, run `iscc launcher\installer\m6-launcher.iss`.)*
+
+### Option B: Run `m6.exe` Standalone (CLI)
+
+1. **Stage `m6.exe`:** Download `m6.exe` from [GitHub Releases](https://github.com/veyvern/m6/releases) (or build from source above) and place it in `<runtime>\bin\m6.exe`.
 2. **Set the per-app NVIDIA shader heap** once from an Administrator PowerShell:
    ```powershell
    .\bin\m6.exe nv-profile --mb 1024
    ```
    *(Use `--mb 2048` on 12 GiB+ GPUs.)*
-3. **Configure 6 GiB memory budget** in `options.ini` (`stream_budget = 2400`, `frame_rate = 60`) and `settings.ini` (`1920x1080`, `texture_detail = full`, `DLSS`, `frame_generation = off`).
-4. **Assign the discrete GPU** in Windows Graphics Settings (`Settings > System > Display > Graphics` -> `bin\m6.exe` -> High Performance).
+3. **Assign the discrete GPU** in Windows Graphics Settings (`Settings > System > Display > Graphics` -> `bin\m6.exe` -> **High Performance**).
+4. **Launch from PowerShell** (from `<runtime>\`):
+   ```powershell
+   $env:M6_DATA_DIR  = "$PWD\data"
+   $env:M6_CACHE_DIR = "$PWD\cache"
+   .\bin\m6.exe run "<path-to-workload-exe>" --execute --console series-s --stream-budget 2400
+   ```
+   *(Use `--console series-x --stream-budget 3200` on 12 GiB+ GPUs. Press `F10` in-app to adjust `settings.ini` options live.)*
 
 For cache tiers, `M6_*` runtime switches, and tuning details, see [docs/m6-runtime-tuning.md](docs/m6-runtime-tuning.md).
-
----
-
-## M6 Launcher
-
-An optional desktop launcher (`launcher/`) manages profiles, display/graphics/FG settings (`settings.ini`), `controls.ini` bindings, save backups, local DLL/mod toggles, NVIDIA shader-heap preflight, and verified `m6.exe` release downloads.
-
-- **Install:** Download and run `M6-Launcher-Setup.exe` from [GitHub Releases](https://github.com/veyvern/m6/releases).
-- **Build from source:**
-  ```powershell
-  cd launcher
-  cargo build --release
-  ```
-  *(Outputs `launcher\target\release\m6-launcher.exe`. To package the installer with Inno Setup 6, run `iscc launcher\installer\m6-launcher.iss`.)*
 
 ---
 

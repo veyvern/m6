@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
-/// Bytes of one heap.
-const BLOCK: u64 = 4 << 20;
+/// Bytes of one heap (1 MiB -> 16 × 64 KiB slots to minimize VRAM fragmentation on 6 GiB cards).
+const BLOCK: u64 = 1 << 20;
 /// Bytes of one slot: a buffer's placement alignment.
 const SLOT: u64 = 64 << 10;
 /// Slots in a block: one bit each in [`Block::used`].
@@ -331,8 +331,8 @@ mod tests {
         });
         assert_eq!(pool.room(1), Some((0, 2)));
         assert_eq!(pool.room(2), Some((0, 4)));
-        pool.blocks[0].used = u64::MAX >> 1;
-        assert_eq!(pool.room(1), Some((0, 63)));
+        pool.blocks[0].used = ((1u64 << SLOTS) - 1) >> 1;
+        assert_eq!(pool.room(1), Some((0, SLOTS - 1)));
         assert_eq!(pool.room(2), None);
     }
 

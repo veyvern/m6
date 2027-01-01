@@ -40,9 +40,14 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows_sys::Wdk::Graphics::Direct3D::*;
+use windows_sys::Win32::Foundation::LUID;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::hostmem::Pool;
 
@@ -231,6 +236,106 @@ fn reserve_for_budget(budget: u64, override_bytes: Option<u64>) -> u64 {
     }
 }
 
+/// WDDM 3.1 local-segment telemetry for this process and the physical adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct D3dkmtLocal {
+    requested: u64,
+    demoted: u64,
+    all: u64,
+}
+
+impl D3dkmtLocal {
+    fn from_counters(requested: u64, by_priority: [u64; 5], all: u64) -> Option<Self> {
+        let demoted = by_priority.into_iter().try_fold(0u64, u64::checked_add)?;
+        // The two kernel queries are not atomic; reject torn or empty pairs.
+        (requested != 0 && all != 0 && requested.checked_sub(demoted)? <= all).then_some(Self {
+            requested,
+            demoted,
+            all,
+        })
+    }
+
+    #[cfg(test)]
+    fn resident(self) -> u64 {
+        self.requested - self.demoted
+    }
+}
+
+/// Whether WDDM 3.1 `D3DKMTQueryStatistics` local-demotion accounting feeds
+/// [`Figures::used`] (`M6_D3DKMT_GOVERNOR=0` disables).
+fn d3dkmt_governor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("M6_D3DKMT_GOVERNOR").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Queries WDDM 3.1 local-segment requested, demoted, and adapter-wide bytes
+/// for `device` (physical adapter 0, `D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL`).
+fn d3dkmt_local(device: &ID3D12Device) -> Result<Option<D3dkmtLocal>, i32> {
+    // SAFETY: plain query on the renderer's live device.
+    let id = unsafe { device.GetAdapterLuid() };
+    let query = |kind, process, input| {
+        let mut q = D3DKMT_QUERYSTATISTICS {
+            Type: kind,
+            AdapterLuid: LUID { LowPart: id.LowPart, HighPart: id.HighPart },
+            hProcess: process,
+            Anonymous: input,
+            ..Default::default()
+        };
+        // SAFETY: `q` is initialized and writable; WDK fills `QueryResult`.
+        let status = unsafe { D3DKMTQueryStatistics(&raw mut q) };
+        if status < 0 { Err(status) } else { Ok(q.QueryResult) }
+    };
+    const LOCAL: u16 = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL as u16;
+    // SAFETY: pseudo-handle valid for this process; must not be closed.
+    let process = unsafe { GetCurrentProcess() };
+    let ours = query(
+        D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP2,
+        process,
+        D3DKMT_QUERYSTATISTICS_0 {
+            QueryProcessSegmentGroup2: D3DKMT_QUERYSTATISTICS_QUERY_PROCESS_SEGMENT_GROUP2 {
+                PhysicalAdapterIndex: 0,
+                SegmentGroup: LOCAL,
+            },
+        },
+    )?;
+    let total = query(
+        D3DKMT_QUERYSTATISTICS_SEGMENT_GROUP_USAGE,
+        std::ptr::null_mut(),
+        D3DKMT_QUERYSTATISTICS_0 {
+            QuerySegmentGroupUsage: D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT_GROUP_USAGE {
+                PhysicalAdapterIndex: 0,
+                SegmentGroup: LOCAL,
+            },
+        },
+    )?;
+    // SAFETY: the query types above select these exact union arms.
+    let (ours, all) = unsafe {
+        (ours.ProcessSegmentGroupInformation, total.SegmentGroupUsageInformation.AllocatedBytes)
+    };
+    Ok(D3dkmtLocal::from_counters(ours.Requested, ours.Demoted, all))
+}
+
+/// Combines DXGI `CurrentUsage` with WDDM 3.1 local `Requested` bytes.
+/// Uses truthful `max(dxgi_used, requested)` so hidden WDDM demotions never
+/// under-report real local demand, without artificially inflating usage above
+/// `target` when Windows holds cold background allocations demoted.
+const fn effective_used(dxgi_used: u64, local: Option<D3dkmtLocal>) -> u64 {
+    match local {
+        Some(local) if local.requested > dxgi_used => local.requested,
+        _ => dxgi_used,
+    }
+}
+
+/// Latest WDDM 3.1 local-segment telemetry in MiB: `(requested, demoted, adapter_all)`.
+pub(crate) fn d3dkmt_summary_mb() -> Option<(u64, u64, u64)> {
+    let d = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).d3dkmt?;
+    Some((d.requested >> 20, d.demoted >> 20, d.all >> 20))
+}
+
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
@@ -240,11 +345,14 @@ struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
+    d3dkmt: Option<D3dkmtLocal>,
     heaps: u64,
     slabs: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, slabs: 0 });
+static LOOK: Mutex<Look> =
+    Mutex::new(Look { frame: 0, at: None, figures: None, d3dkmt: None, heaps: 0, slabs: 0 });
+static D3DKMT_LOGGED_ERR: AtomicBool = AtomicBool::new(false);
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -263,10 +371,24 @@ fn look() -> (Option<Figures>, u64, u64) {
     }
     let asked = ASKED.load(Relaxed);
     let vram_limit = VRAM_LIMIT.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: effective_budget(system, asked, vram_limit),
-        system,
-        used,
+    let d3dkmt = if d3dkmt_governor_on() {
+        match d3dkmt_local(&host.device) {
+            Ok(sample) => sample,
+            Err(status) => {
+                if !D3DKMT_LOGGED_ERR.swap(true, Relaxed) {
+                    tracing::debug!(status, "card memory: D3DKMTQueryStatistics unavailable; using DXGI only");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    l.d3dkmt = d3dkmt;
+    l.figures = host.video_memory().map(|[system, dxgi_used, ..]| {
+        let budget = effective_budget(system, asked, vram_limit);
+        let used = effective_used(dxgi_used, d3dkmt);
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.slabs = crate::ownedslab::stats().1;
@@ -442,9 +564,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let d3dkmt = LOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .d3dkmt
+        .map_or(String::new(), |d| {
+            format!(
+                "; d3dkmt local: req {} MB, demoted {} MB, adapter {} MB",
+                mb(d.requested),
+                mb(d.demoted),
+                mb(d.all)
+            )
+        });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{d3dkmt}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
@@ -467,8 +601,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_VRAM_LIMIT_MB, MIN_VRAM_LIMIT_MB, RESERVE_LEAST, RESERVE_TIGHT, clamp_vram_limit_mb,
-        effective_budget, parse_reserve_mb, reserve_for_budget,
+        D3dkmtLocal, MAX_VRAM_LIMIT_MB, MIN_VRAM_LIMIT_MB, RESERVE_LEAST, RESERVE_TIGHT,
+        clamp_vram_limit_mb, d3dkmt_local, effective_budget, effective_used, parse_reserve_mb,
+        reserve_for_budget,
     };
 
     #[test]
@@ -501,5 +636,69 @@ mod tests {
         assert_eq!(effective_budget(sys, cli, lim), lim);
         // Never raises above system DXGI budget.
         assert_eq!(effective_budget(4096u64 << 20, 0, 5632u64 << 20), 4096u64 << 20);
+    }
+
+    #[test]
+    fn d3dkmt_counters_validate_and_reject_torn_pairs() {
+        let sample = D3dkmtLocal::from_counters(1000, [1, 2, 4, 8, 16], 990).unwrap();
+        assert_eq!((sample.resident(), sample.demoted), (969, 31));
+        assert_eq!(D3dkmtLocal::from_counters(1000, [0; 5], 2000).unwrap().resident(), 1000);
+        assert_eq!(D3dkmtLocal::from_counters(0, [0; 5], 100), None);
+        assert_eq!(D3dkmtLocal::from_counters(100, [20; 5], 0), None);
+        assert_eq!(D3dkmtLocal::from_counters(100, [21; 5], 150), None);
+        assert_eq!(D3dkmtLocal::from_counters(100, [0; 5], 99), None);
+        assert_eq!(D3dkmtLocal::from_counters(100, [u64::MAX; 5], 150), None);
+    }
+
+    #[test]
+    fn d3dkmt_effective_used_surfaces_demoted_vram() {
+        // No D3DKMT sample: raw DXGI usage passes through.
+        assert_eq!(effective_used(4200 << 20, None), 4200 << 20);
+        // Uses truthful max(dxgi_used, requested) without artificial target inflation.
+        let clean = D3dkmtLocal { requested: 4400 << 20, demoted: 0, all: 5000 << 20 };
+        assert_eq!(effective_used(4200 << 20, Some(clean)), 4400 << 20);
+        assert_eq!(effective_used(4500 << 20, Some(clean)), 4500 << 20);
+        // Hidden demotion (dxgi_used < requested): surfaces full requested bytes.
+        let demoted = D3dkmtLocal { requested: 4820 << 20, demoted: 120 << 20, all: 5800 << 20 };
+        assert_eq!(effective_used(4700 << 20, Some(demoted)), 4820 << 20);
+    }
+
+    #[test]
+    fn d3dkmt_live_query_sees_local_heap_on_windows() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        const BYTES: u64 = 16 << 20;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf,
+            )
+        }
+        .expect("committed default buffer");
+        let _keep = buf.expect("buffer");
+        let local = d3dkmt_local(&host.device)
+            .expect("D3DKMTQueryStatistics call")
+            .expect("WDDM 3.1 local counters");
+        assert!(local.requested >= BYTES, "requested {} < {BYTES}", local.requested);
+        assert!(local.resident() <= local.all, "resident {} > all {}", local.resident(), local.all);
     }
 }

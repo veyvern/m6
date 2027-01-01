@@ -2691,9 +2691,12 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
 /// line (`crate::hostmem`).
 fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+    let d3dkmt = crate::cardmem::d3dkmt_summary_mb().map_or(String::new(), |(req, dem, all)| {
+        format!("; d3dkmt req {req} MB, demoted {dem} MB, adapter {all} MB")
+    });
     format!(
         "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
+         card in use {} MB of {} MB{d3dkmt}",
         own[1] >> 20,
         own[0] >> 20,
         shared[1] >> 20,
